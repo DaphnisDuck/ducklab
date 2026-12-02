@@ -1,0 +1,662 @@
+#!/usr/bin/env python3
+"""Follow enrolled Ducklab sessions without copying Claude transcripts."""
+
+import argparse
+from collections import deque
+from datetime import datetime
+import heapq
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+from select import select as ready
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import termios
+import time
+import tty
+from zoneinfo import ZoneInfo
+
+HOME = Path.home()
+TRANSCRIPTS = (HOME / ".claude/projects").resolve()
+STATE = HOME / ".local/state/ducklab"
+DEFAULT = "ddsonic"
+NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
+# Set by select() once the project checkout is verified.
+PROJECT = REPO = REPO_GIT = SESSIONS = BUILD = None
+GLOW_STYLE = HOME / ".local/share/ducklab/agent-output-glow.json"
+ZONE = ZoneInfo("America/Chicago")
+SESSION_ID = re.compile(r"[a-f0-9]{8}|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}")
+CHILD_ID = re.compile(r"agent-[\w-]+")
+LABEL = re.compile(r"[#A-Za-z0-9][#A-Za-z0-9_.-]{0,47}")
+CONTROLS = re.compile(r"\x1b\][^\a\x1b]*(?:\a|\x1b\\)|\x1b\[[0-?]*[ -/]*[@-~]|[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]")
+SENSITIVE = re.compile(
+    r"(?i)-----BEGIN [^-]*PRIVATE KEY-----|\b(?:github_pat_|gh[pousr]_|sk-)[\w-]{10,}"
+    r"|\b(?:authorization\s*:|bearer\s+\S+|(?:[\w-]*token|[\w-]*password|[\w-]*secret|api[_-]?key)\s*=)"
+)
+SENSITIVE_COMMAND = re.compile(
+    r"(?i)\b(?:gh\s+auth|op\s+(?:read|item)|pass\s+show|printenv|ssh-add)\b"
+    r"|(?:^|[;&|]\s*)(?:env|set|export)\s*(?:$|[;&|>])|(?:^|[\s/])\.env(?:\b|$)"
+    r"|/\.ssh/|\.netrc\b|/proc/[^\s]+/environ|\bcredentials?\.(?:json|toml|ya?ml)\b"
+    r"|\$\{?\w*(?:TOKEN|KEY|PASSWORD|SECRET)\b"
+)
+WRAPPER = re.compile(
+    r"(?:^|[\s/])ducklab-project[\x22\x27]?\s+(?:--project(?:=|\s+)[\x22\x27]?[\w.-]+[\x22\x27]?\s+)?log\s"
+)
+BUILD_MARKER = re.compile(
+    r"^\[(?P<time>[^\]]+)] (?P<issue>\S+) (?P<actor>\S+) (?P<run>[a-f0-9]{12}) (?P<body>.+)$"
+)
+RESULT = re.compile(r"^(?:PASS|FAIL) · exit \d+ · [\d.]+s$")
+PERSISTED = re.compile(r"(?:Full output saved to|were saved to): (/[^\n]+?)\s*$", re.M)
+# Complete entries replayed when the pane starts; everything older is one keypress away.
+STARTUP_ENTRIES = 65
+HISTORY_KEY = b"h"
+TRUNCATED = re.compile(r"Output exceeded the (\S+(?: \S+)?) persist limit")
+# Transcripts are scanned in chunks of this size; records themselves have no size limit.
+CHUNK = 1024 * 1024
+MARK = 64
+
+
+def config_path(name):
+    return STATE / "herdr-project.toml" if name == DEFAULT else STATE / "projects" / name / "herdr.toml"
+
+
+def session_project():
+    """The Ducklab project whose Herdr session this process runs in (same rule as ducklab-project)."""
+    value = os.getenv("HERDR_CONFIG_PATH") if os.getenv("HERDR_ENV") == "1" else None
+    if not value:
+        return None
+    path = Path(os.path.realpath(value))
+    if path == Path(os.path.realpath(config_path(DEFAULT))):
+        return DEFAULT
+    projects = Path(os.path.realpath(STATE / "projects"))
+    if not path.is_relative_to(projects):
+        return None
+    name = path.parent.name
+    if path.parent.parent != projects or not NAME.fullmatch(name) or name == DEFAULT or path.name != "herdr.toml":
+        raise ValueError(f"unrecognized Ducklab Herdr config {value}; relaunch the project with ducklab-project --project NAME")
+    return name
+
+
+def rev_parse(path, *args):
+    env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    try:
+        result = subprocess.run(["git", "-C", str(path), "rev-parse", "--path-format=absolute", *args],
+                                env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    lines = result.stdout.splitlines()
+    return [Path(line).resolve() for line in lines] if result.returncode == 0 and len(lines) == len(args) else None
+
+
+def select(name):
+    """Require a real primary Git checkout at ~/NAME before any state is touched."""
+    global PROJECT, REPO, REPO_GIT, SESSIONS, BUILD
+    if not NAME.fullmatch(name or ""):
+        raise ValueError(f"invalid project name {name!r}; expected the directory name of a checkout in {HOME}")
+    repo = HOME / name
+    identity = None if repo.is_symlink() else rev_parse(repo, "--show-toplevel", "--git-common-dir")
+    if identity is None or identity[0] != repo.resolve() or identity[1] != (repo / ".git").resolve() \
+            or not (repo / ".git").is_dir() or (repo / ".git").is_symlink():
+        raise ValueError(f"project {name!r} needs a primary Git checkout (not a symlink or linked worktree) at {repo}")
+    PROJECT, REPO, REPO_GIT = name, identity[0], identity[1]
+    SESSIONS = STATE / "projects" / name / "agent-output"
+    BUILD = STATE / "projects" / name / "build.log"
+
+
+def command(*args):
+    return shlex.join(["ducklab-project", "--project", PROJECT, "agent-output", *args])
+
+
+def session_cwd(path):
+    """The working directory Claude recorded for the session (its first recorded cwd)."""
+    with path.open("rb") as file:
+        for _ in range(1000):
+            line = file.readline()
+            if not line.endswith(b"\n"):
+                break  # end of file, possibly inside a record Claude is still writing
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(row, dict) and isinstance(row.get("cwd"), str) and row["cwd"].startswith("/"):
+                return Path(row["cwd"])
+    return None
+
+
+def belongs(cwd):
+    """The primary checkout or any worktree sharing its repository."""
+    identity = rev_parse(cwd, "--git-common-dir")
+    if identity is None:
+        # A removed worktree can no longer be inspected; accept only paths inside the checkout.
+        return not cwd.exists() and Path(os.path.normpath(cwd)).is_relative_to(REPO)
+    return identity[0] == REPO_GIT
+
+
+def style(text, code):
+    return f"\033[{code}m{text}\033[0m" if sys.stdout.isatty() else text
+
+
+def clean(text):
+    """Strip terminal controls and withhold possible credentials; never shorten an entry."""
+    text = CONTROLS.sub("", text).strip()
+    if SENSITIVE.search(text):
+        return "[output withheld: possible credential]"
+    return text
+
+
+def inside(path):
+    return path.resolve().is_relative_to(TRANSCRIPTS)
+
+
+def enroll(issue, actor, identifier):
+    if not LABEL.fullmatch(issue) or not LABEL.fullmatch(actor) or not SESSION_ID.fullmatch(identifier):
+        raise ValueError("expected ISSUE ACTOR and a native Claude session ID")
+    matches = [path for path in TRANSCRIPTS.glob("*/*.jsonl")
+               if path.stem.startswith(identifier) and SESSION_ID.fullmatch(path.stem) and inside(path)]
+    if len(matches) != 1:
+        raise ValueError("expected one matching transcript; rerun with the full ID after Claude records its first message")
+    path = matches[0]
+    cwd = session_cwd(path)
+    if cwd is None:
+        raise ValueError("the transcript has no recorded working directory yet; rerun after Claude records its first message")
+    if not belongs(cwd):
+        raise ValueError(f"session {path.stem[:8]} ran in {cwd}, not in the {PROJECT} checkout at {REPO}")
+    entry = SESSIONS / f"{path.stem}.json"
+    if entry.exists():
+        with entry.open() as existing:
+            if json.load(existing) != dict(issue=issue, actor=actor, transcript=str(path.relative_to(TRANSCRIPTS))):
+                raise ValueError("session already enrolled with a different assignment or actor")
+    else:
+        temporary = entry.with_suffix(f".{os.getpid()}.tmp")
+        temporary.write_text(json.dumps(dict(issue=issue, actor=actor, transcript=str(path.relative_to(TRANSCRIPTS)))))
+        temporary.replace(entry)
+    print(f"{issue}  {actor}  {path.stem[:8]}")
+
+
+def inventory():
+    for path in sorted(SESSIONS.glob("*.json")):
+        entry = json.loads(path.read_text())
+        transcript = TRANSCRIPTS / entry["transcript"]
+        if SESSION_ID.fullmatch(path.stem) and LABEL.fullmatch(entry["issue"]) and LABEL.fullmatch(entry["actor"]):
+            yield path.stem, entry["issue"], entry["actor"], transcript
+
+
+def child_name(path):
+    try:
+        metadata = json.loads(path.with_suffix(".meta.json").read_text())
+    except (FileNotFoundError, ValueError):
+        metadata = {}
+    name = metadata.get("name") or metadata.get("description") or metadata.get("agentType") or "subagent"
+    label = clean(str(name)).partition("\n")[0][:64] or "subagent"
+    return f"{label} · {path.stem}"
+
+
+def sources(entry):
+    identifier, issue, actor, transcript = entry
+    if not inside(transcript) or not transcript.is_file():
+        return
+    parent = f"{issue}  {actor} [{identifier[:8]}]"
+    yield transcript, parent, False
+    for path in sorted((transcript.with_suffix("") / "subagents").rglob("agent-*.jsonl")):
+        if CHILD_ID.fullmatch(path.stem) and inside(path):
+            yield path, f"{parent} › {child_name(path)}", True
+
+
+def recorded_time(value):
+    return datetime.fromisoformat(value).astimezone(ZONE)
+
+
+def tool_text(content):
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "\n".join(block["text"] for block in content if isinstance(block, dict)
+                         and block.get("type") == "text" and isinstance(block.get("text"), str))
+    return ""
+
+
+def saved(value, results):
+    """(bytes, None) for a file directly in this session's own tool-results folder, else (None, why not).
+
+    The folder must be the real SESSION/tool-results beside the transcript (no symlink anywhere on its
+    path, so it cannot stand in for another session or project), and the file a regular file in it,
+    opened without following a link.
+    """
+    path = Path(os.path.normpath(value))
+    if results is None or path.parent != results or not results.is_relative_to(TRANSCRIPTS):
+        return None, "is not in this session's tool results, so it was not read"
+    if os.path.realpath(results) != str(results):
+        return None, "is behind a symbolic link, not in this session's own tool results, so it was not read"
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return None, "is missing"
+    except OSError:
+        return None, "is a symbolic link or unreadable, so it was not read"
+    except ValueError:  # an embedded NUL: no such file can exist
+        return None, "has an invalid path, so it was not read"
+    try:
+        status = os.fstat(fd)
+        if not stat.S_ISREG(status.st_mode):
+            return None, "is not a regular file, so it was not read"
+        return whole(fd, 0, status.st_size), None
+    except OSError:
+        return None, "is unreadable"
+    finally:
+        os.close(fd)
+
+
+def saved_output(text, response, results):
+    """The whole stdout Claude saved for a large Bash output, and a note on what is missing from it.
+
+    Claude records the saved file as persistedOutputPath, with the output's full size as
+    persistedOutputSize, and names it in the tool_result content (the fallback); structured stdout holds
+    only an excerpt and, above Claude's in-memory limit, names a temporary task file that is never read.
+    Returns (body, note); body is None when no saved file can be read, and then the note says why.
+    Notes never quote the recorded path, and any transcript-derived text in them is cleaned.
+    """
+    recorded = response.get("persistedOutputPath")
+    total = response.get("persistedOutputSize")
+    total = total if isinstance(total, int) and not isinstance(total, bool) and total >= 0 else None
+    paths = [recorded] if isinstance(recorded, str) and recorded else []
+    # Claude's own marker opens the tool_result content; the same words elsewhere are ordinary output.
+    marker = PERSISTED.search(text) if text.startswith("<persisted-output>") else None
+    paths += [marker[1]] if marker else []
+    if not paths:
+        return None, None
+    failures = []
+    for path in paths:
+        data, reason = saved(path, results)
+        if data is not None:
+            break
+        failures.append(reason)
+    else:
+        reason = failures[0]  # for the recorded path, if Claude recorded one
+        size = f" ({total:,} bytes)" if total else ""
+        return None, f"[Full output{size} not retained: the saved file {reason} · transcript excerpt follows]"
+    if total is not None:
+        # Claude saves at most its persist limit of an output; the size it recorded shows whether this file is all of it.
+        note = f"[Claude kept only the first {len(data):,} of this output's {total:,} bytes]" if total > len(data) else None
+    elif marker and (limit := TRUNCATED.search(text, 0, marker.end())):
+        amount = CONTROLS.sub("", limit[1])
+        note = (f"[Claude recorded that this output exceeded its {amount} persist limit; only the first {amount} were kept]"
+                if amount and not SENSITIVE.search(amount) else "[Claude recorded that this output exceeded its persist limit]")
+    else:
+        note = None
+    return data.decode(errors="replace"), note
+
+
+def bash_result(command, item, response, results=None):
+    if SENSITIVE_COMMAND.search(command) or SENSITIVE.search(command):
+        return "[result withheld: credential-related command]"
+    text = tool_text(item.get("content"))
+    structured = response if isinstance(response, dict) else {}
+    stdout, stderr = (value if isinstance(value := structured.get(key), str) else ""
+                      for key in ("stdout", "stderr"))
+    full, note = saved_output(text, structured, results)
+    if WRAPPER.search(command):
+        output = full if full is not None else stdout or text
+        markers = [match for line in output.splitlines()
+                   if (match := BUILD_MARKER.fullmatch(line))]
+        matches = [match for match in markers if RESULT.fullmatch(match["body"])]
+        marker = matches[-1] if matches else next((match for match in markers if match["body"].startswith("$ ")), None)
+        if marker:
+            status = marker["body"] if matches else "see run"
+            return f"{status} · Build & Test {marker['run']}"
+        return "See Build & Test for the logged command and output."
+    if full is not None:
+        stdout = clean(full) + (f"\n{note}" if note and SENSITIVE.search(full) is None else "")
+    elif note:
+        stdout = f"{note}\n{clean(stdout or text)}"
+    elif stdout or stderr:
+        stdout = clean(stdout)
+    else:
+        return clean(text) or "(no output recorded)"
+    if not stderr:
+        return stdout or "(no output recorded)"
+    return "\n".join(([f"stdout\n{stdout}"] if stdout else []) + [f"stderr\n{clean(stderr)}"])
+
+
+def whole(fd, offset, size):
+    """Exactly `size` bytes at `offset`, or fewer only if the file ends first."""
+    parts = []
+    while size > 0 and (part := os.pread(fd, size, offset)):
+        parts.append(part)
+        offset += len(part)
+        size -= len(part)
+    return b"".join(parts)
+
+
+class Transcript:
+    """Read complete appended JSON lines, carrying Bash IDs to their results."""
+
+    def __init__(self, info):
+        self.path, self.label, self.child = info
+        # Claude keeps oversized tool output beside the session: SESSION/tool-results/.
+        session = next((folder.parent for folder in self.path.parents if folder.name == "subagents"), None) \
+            if self.child else self.path.with_suffix("")
+        self.results = session and session / "tool-results"
+        self.offset = 0  # end of the last complete record read
+        self.scanned = 0  # bytes from offset to here hold no newline
+        self.mark = b""  # the last bytes before offset, to notice contents rewritten in place
+        self.commands = {}
+        self.inode = None
+
+    def read(self):
+        """Every complete record after the last one read, whatever its size.
+
+        A record still being written stays unread; the bytes already searched for its end are not
+        searched again, and it is read once, in full, when its closing newline arrives.
+        """
+        with self.path.open("rb") as file:
+            fd = file.fileno()
+            stat = os.fstat(fd)
+            if self.inode not in (None, stat.st_ino) or self.scanned > stat.st_size \
+                    or whole(fd, self.offset - len(self.mark), len(self.mark)) != self.mark:
+                # Replaced, truncated or rewritten: start over and drop everything tied to the old contents.
+                self.offset = self.scanned = 0
+                self.mark = b""
+                self.commands.clear()
+            self.inode = stat.st_ino
+            position = self.scanned = max(self.scanned, self.offset)
+            # The current record's bytes held in memory, or None while some are known only by position.
+            pending = b"" if position == self.offset else None
+            while chunk := os.pread(fd, CHUNK, position):
+                start = 0
+                while (end := chunk.find(b"\n", start) + 1) > 0:
+                    if pending is None:
+                        pending = whole(fd, self.offset, position - self.offset)
+                    record, pending = pending + chunk[start:end], b""
+                    self.offset = self.scanned = position + end
+                    self.mark = (record if len(record) >= MARK else self.mark + record)[-MARK:]
+                    start = end
+                    try:
+                        yield from self.blocks(json.loads(record))
+                    except (ValueError, TypeError, AttributeError):
+                        continue
+                # Keep a short unfinished tail; a long one is reread only once it is complete.
+                pending = chunk[start:] if start and len(chunk) - start <= CHUNK // 4 else None
+                position += len(chunk)
+                self.scanned = position
+
+    def blocks(self, row):
+        if row.get("isMeta") or row.get("isCompactSummary") or row.get("type") not in ("assistant", "user"):
+            return
+        moment = recorded_time(row.get("timestamp"))
+        msg = row.get("message")
+        if not isinstance(msg, dict):
+            return
+        role = "Agent" if row["type"] == "assistant" else ("Task" if self.child else "Input")
+        items = msg.get("content")
+        if isinstance(items, str):
+            items = [{"type": "text", "text": items}]
+        for item in items if isinstance(items, list) else ():
+            if not isinstance(item, dict):
+                continue
+            kind = item.get("type")
+            if kind == "text" and isinstance(item.get("text"), str):
+                body = clean(item["text"])
+                if body:
+                    yield moment, self.label, self.child, role, body
+            elif kind == "tool_use":
+                tool = item.get("name")
+                args = item.get("input")
+                args = args if isinstance(args, dict) else {}
+                command = args.get("command")
+                if tool == "Bash" and isinstance(command, str):
+                    if len(self.commands) >= 128:
+                        self.commands.pop(next(iter(self.commands)))
+                    self.commands[item.get("id")] = command
+                    body = "[credential-related command withheld]" if SENSITIVE_COMMAND.search(command) else clean(command)
+                    yield moment, self.label, self.child, "$", body
+                elif tool in ("Agent", "Task", "Skill"):
+                    description = args.get("description") or args.get("skill") or args.get("subagent_type") or ""
+                    yield moment, self.label, self.child, "Delegate" if tool != "Skill" else "Skill", clean(str(description))
+                elif isinstance(tool, str):
+                    yield moment, self.label, self.child, "Tool", clean(tool)[:120]
+            elif kind == "tool_result":
+                command = self.commands.pop(item.get("tool_use_id"), None)
+                if command is not None:
+                    body = bash_result(command, item, row.get("toolUseResult"), self.results)
+                    yield moment, self.label, self.child, "Error" if item.get("is_error") else "Result", body
+
+
+def render(block, glow=True):
+    moment, label, child, kind, body = block
+    tone = "35" if child else ("33" if kind in ("$", "Build", "Error") else "36")
+    heading = f"\n{style(moment.strftime('%Y-%m-%d %H:%M:%S %Z') + '  ' + label, tone)}\n"
+    indent = "    " if child else "  "
+    if kind == "Agent" and glow and sys.stdout.isatty():
+        prefix = f"{indent}{kind}  "
+        if (rendered := render_agent_message(body, len(prefix))) is not None:
+            return heading + prefix + rendered.replace("\n", "\n" + " " * len(prefix)) + "\n"
+    return heading + f"{indent}{kind}  {body.replace(chr(10), chr(10) + indent + '   ')}\n"
+
+
+def show(block):
+    print(render(block), end="", flush=True)
+
+
+def render_agent_message(body, indent_width):
+    glow = shutil.which("glow")
+    width = shutil.get_terminal_size().columns - indent_width
+    if not glow or not GLOW_STYLE.is_file() or width < 12:
+        return None
+    try:
+        result = subprocess.run(
+            [glow, "--pager=false", "-s", str(GLOW_STYLE), "-w", str(width), "-"],
+            input=body, text=True, encoding="utf-8", capture_output=True, timeout=2,
+            env={**os.environ, "CLICOLOR_FORCE": "1"},
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if result.returncode != 0:
+        return None
+    return result.stdout.strip("\n") or None
+
+
+def build_updates(offset):
+    if not BUILD.exists():
+        return offset, []
+    blocks = []
+    with BUILD.open("rb") as file:
+        size = os.fstat(file.fileno()).st_size
+        offset = 0 if offset > size else offset
+        file.seek(offset)
+        while line := file.readline():
+            if not line.endswith(b"\n"):
+                break
+            offset = file.tell()
+            match = BUILD_MARKER.fullmatch(line.decode(errors="replace").rstrip())
+            if match and match["actor"].lower().startswith("codex"):
+                value = match["body"]
+                if value.startswith("$ ") or RESULT.fullmatch(value):
+                    stamp = datetime.strptime(match["time"].rsplit(" ", 1)[0], "%Y-%m-%d %H:%M:%S")
+                    stamp = stamp.replace(tzinfo=ZONE, fold=int(match["time"].endswith(" CST")))
+                    body = "[credential-related command withheld]" if SENSITIVE_COMMAND.search(value.removeprefix("$ ")) else clean(value)
+                    label = f"{match['issue']}  {match['actor']}"
+                    blocks.append((stamp, label, False, "Build", f"{body} · Build & Test {match['run']}"))
+    return offset, blocks
+
+
+def by_time(block):
+    return block[0].timestamp()
+
+
+class Live:
+    """Read positions in every enrolled source and the build log, so each entry is shown once."""
+
+    def __init__(self):
+        self.trackers = {}
+        self.build = 0
+
+    def poll(self, keep=None):
+        """New complete entries, oldest first.
+
+        With `keep`, only the newest `keep` entries are returned, with how many older ones were passed over;
+        every source is still read to its end so the next poll continues exactly where this one stopped.
+        """
+        blocks, total, trackers = [], 0, {}
+        for entry in inventory():
+            for info in sources(entry):
+                tracker = trackers[info[0]] = self.trackers.get(info[0]) or Transcript(info)
+                recent = deque(maxlen=keep)
+                try:
+                    for block in tracker.read():
+                        recent.append(block)
+                        total += 1
+                except FileNotFoundError:
+                    pass
+                blocks.extend(recent)
+        self.trackers = trackers
+        self.build, build = build_updates(self.build)
+        blocks.extend(build)
+        total += len(build)
+        blocks.sort(key=by_time)
+        if keep is not None:
+            blocks = blocks[-keep:]
+        return blocks, total - len(blocks)
+
+
+def retained():
+    """Every retained entry of every enrolled session and Build & Test, merged by time."""
+    feeds = [Transcript(info).read() for entry in inventory() for info in sources(entry)]
+    return heapq.merge(*feeds, build_updates(0)[1], key=by_time)
+
+
+class Keys:
+    """Single keypresses from the pane's terminal, if it has one; echo is off while following."""
+
+    def __init__(self):
+        self.fd = sys.stdin.fileno() if sys.stdin.isatty() else None
+        self.saved = None
+
+    def __enter__(self):
+        if self.fd is not None:
+            self.saved = termios.tcgetattr(self.fd)
+            tty.setcbreak(self.fd)
+        return self
+
+    def __exit__(self, *_):
+        self.pause()
+
+    def pause(self):
+        if self.saved is not None:
+            termios.tcsetattr(self.fd, termios.TCSADRAIN, self.saved)
+
+    def resume(self):
+        if self.saved is not None:
+            tty.setcbreak(self.fd)
+
+    def wait(self, seconds):
+        if self.fd is None:
+            time.sleep(seconds)
+            return b""
+        if ready([self.fd], [], [], seconds)[0]:
+            return os.read(self.fd, 64)
+        return b""
+
+
+def page(blocks):
+    """Show all retained output in a pager on the pane's own screen; q returns to live output."""
+    pager = shutil.which("less")
+    if pager is None:
+        print(f"\n[Full history needs less; in Terminal run {command('show', 'ID')}]", flush=True)
+        return
+    # LESSSECURE blocks shell escapes and saving to files; no search history is written either.
+    env = {**os.environ, "LESSSECURE": "1", "LESSHISTFILE": "-"}
+    process = subprocess.Popen([pager, "-R", "+G"], stdin=subprocess.PIPE, env=env)
+    previous = signal.signal(signal.SIGINT, signal.SIG_IGN)
+    try:
+        process.stdin.write(style(f"{PROJECT} Agent Output · all retained history · q returns to live output", "1")
+                            .encode() + b"\n")
+        for block in blocks:
+            process.stdin.write(render(block, glow=False).encode(errors="replace"))
+        process.stdin.close()
+    except BrokenPipeError:
+        pass
+    finally:
+        process.wait()
+        signal.signal(signal.SIGINT, previous)
+
+
+def follow():
+    live = Live()
+    print(f"{PROJECT} Agent Output · Central time · enrolled sessions", flush=True)
+    print(f"In Terminal: {command('list')}  |  {command('show', 'ID')}", flush=True)
+    with Keys() as keys:
+        if keys.fd is not None:
+            print(f"Keys: {HISTORY_KEY.decode()} all retained history (q returns here)", flush=True)
+        blocks, passed = live.poll(keep=STARTUP_ENTRIES)
+        if passed:
+            where = f"press {HISTORY_KEY.decode()}" if keys.fd is not None else f"run {command('show', 'ID')}"
+            print(f"\n[{passed} earlier entries · {where} for all retained history]", flush=True)
+        while True:
+            for block in blocks:
+                show(block)
+            if HISTORY_KEY in keys.wait(0.6):
+                keys.pause()
+                try:
+                    page(retained())
+                finally:
+                    keys.resume()
+            blocks, _ = live.poll()
+
+
+def history(identifier, child=None):
+    if not SESSION_ID.fullmatch(identifier) or (child and not CHILD_ID.fullmatch(child)):
+        raise ValueError("expected a session ID and optional agent-… ID")
+    matches = [entry for entry in inventory() if entry[0].startswith(identifier)]
+    if len(matches) != 1:
+        raise ValueError("expected one enrolled session ID; use agent-output list")
+    feeds = [Transcript(info).read() for info in sources(matches[0])
+             if child is None or info[0].stem == child]
+    if not feeds:
+        raise ValueError("transcript unavailable; it may have reached Claude's retention limit")
+    for block in heapq.merge(*feeds, key=by_time):
+        show(block)
+
+
+def main():
+    os.umask(0o077)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--project", help="checkout name in ~ (default: the open Ducklab Herdr project, otherwise ddsonic)")
+    commands = parser.add_subparsers(dest="action", required=True)
+    add = commands.add_parser("enroll")
+    add.add_argument("issue")
+    add.add_argument("actor")
+    add.add_argument("session")
+    commands.add_parser("list")
+    commands.add_parser("follow")
+    past = commands.add_parser("show")
+    past.add_argument("session")
+    past.add_argument("child", nargs="?")
+    args = parser.parse_args()
+    select(args.project if args.project is not None else session_project() or DEFAULT)
+    SESSIONS.mkdir(parents=True, exist_ok=True)
+    if args.action == "enroll":
+        enroll(args.issue, args.actor, args.session)
+    elif args.action == "list":
+        for identifier, issue, actor, transcript in inventory():
+            print(f"{identifier[:8]}  {issue}  {actor}" + ("" if transcript.exists() else "  (expired)"))
+    elif args.action == "show":
+        history(args.session, args.child)
+    else:
+        follow()
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        sys.exit(130)
+    except BrokenPipeError:
+        sys.exit(0)
+    except (ValueError, OSError) as error:
+        print(f"Ducklab: {error}", file=sys.stderr)
+        sys.exit(1)

@@ -1,0 +1,10 @@
+^deb\.debian\.org$
+^github\.com$
+^api\.github\.com$
+^api\.anthropic\.com$
+^platform\.claude\.com$
+^claude\.ai$
+^chatgpt\.com$
+^auth\.openai\.com$
+^proxy\.golang\.org$
+^sum\.golang\.org$

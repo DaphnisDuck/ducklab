@@ -1,0 +1,164 @@
+#!/usr/bin/env bash
+# Guest side of a fresh Ducklab guest. Guide: docs/fresh-guest.md
+#   admin   as root via the owner-admin account, with the egress forward up:
+#           apt proxy, packages, unattended upgrades, persistent journal, linger,
+#           then a restart of ducklab's user manager. Rerun only at a safe idle
+#           point: the restart stops every running ducklab user unit.
+#   user    as ducklab, in a new SSH session after admin: writes the agent
+#           environment for login shells and user services, loads it into the
+#           running user manager, then runs sanity.
+#   sanity  as ducklab, read-only: user-manager environment, then a systemd-run
+#           start/log/stop check. Use after reconnects and reboots.
+set -euo pipefail
+
+GUEST_USER=ducklab
+PROXY_PORT=${DUCKLAB_GUEST_PROXY_PORT:-18080}
+PROXY="http://127.0.0.1:$PROXY_PORT"
+PACKAGES=(
+    dbus-user-session libpam-systemd unattended-upgrades
+    ca-certificates curl file gh git jq less openssh-client procps python3 ripgrep tzdata unzip
+)
+ENV_FILE=.config/environment.d/50-ducklab.conf
+BEGIN_MARK='# >>> ducklab guest environment >>>'
+END_MARK='# <<< ducklab guest environment <<<'
+
+die() { printf 'ducklab-guest-setup: %s\n' "$*" >&2; exit 1; }
+step() { printf '== %s\n' "$*"; }
+
+# The one list of variables every ducklab process needs, interactive or detached.
+agent_environment() {
+    local name
+    for name in HTTPS_PROXY HTTP_PROXY https_proxy http_proxy; do printf '%s=%s\n' "$name" "$PROXY"; done
+    printf 'NO_PROXY=localhost,127.0.0.1,::1\nno_proxy=localhost,127.0.0.1,::1\n'
+    printf 'CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1\nENABLE_CLAUDEAI_MCP_SERVERS=false\n'
+    printf 'PATH=%s/.local/bin:/usr/local/bin:/usr/bin:/bin\n' "$HOME"
+}
+
+admin() {
+    [[ $EUID -eq 0 ]] || die "admin runs as root (sudo) from the owner-admin account"
+    [[ $PROXY_PORT =~ ^[0-9]+$ ]] || die "bad DUCKLAB_GUEST_PROXY_PORT"
+    id "$GUEST_USER" >/dev/null || die "no $GUEST_USER account; check the NoCloud seed"
+    if id -nG "$GUEST_USER" | tr ' ' '\n' | grep -qxE 'sudo|adm|root|wheel'; then
+        die "$GUEST_USER must stay an ordinary account"
+    fi
+
+    step "apt proxy (deb.debian.org only) and update policy"
+    cat >/etc/apt/apt.conf.d/90ducklab-proxy <<EOF
+Acquire::http::Proxy::deb.debian.org "$PROXY/";
+Acquire::https::Proxy::deb.debian.org "$PROXY/";
+EOF
+    cat >/etc/apt/apt.conf.d/20auto-upgrades <<'EOF'
+APT::Periodic::Update-Package-Lists "1";
+APT::Periodic::Unattended-Upgrade "1";
+EOF
+    cat >/etc/apt/apt.conf.d/91ducklab-updates <<'EOF'
+Unattended-Upgrade::Origins-Pattern:: "origin=Debian,codename=trixie-updates,label=Debian";
+Unattended-Upgrade::Automatic-Reboot "false";
+EOF
+    local other
+    other=$(grep -rhoE '^(URIs:|deb(-src)?) *[a-z]+://[^/ ]+' /etc/apt/sources.list /etc/apt/sources.list.d 2>/dev/null |
+        grep -oE '://[^/ ]+' | sort -u | grep -vx '://deb.debian.org' || true)
+    [[ -z $other ]] || die "apt sources use hosts other than deb.debian.org: ${other//:\/\//}"
+
+    step "packages"
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get update
+    apt-get -y upgrade
+    apt-get -y install --no-install-recommends "${PACKAGES[@]}"
+
+    step "persistent journal (user journals for systemd-run logs)"
+    mkdir -p /var/log/journal
+    systemd-tmpfiles --create --prefix /var/log/journal
+    systemctl restart systemd-journald
+
+    step "linger and a user manager that has the user bus"
+    loginctl enable-linger "$GUEST_USER"
+    [[ -e /var/lib/systemd/linger/$GUEST_USER ]] || die "linger not enabled"
+    # The manager may have started (first login, or linger) before
+    # dbus-user-session existed; restart it so it owns the user bus.
+    local uid
+    uid=$(id -u "$GUEST_USER")
+    systemctl restart "user@$uid.service"
+    systemctl is-active "user@$uid.service"
+    [[ -S /run/user/$uid/bus ]] || die "no user bus at /run/user/$uid/bus after restart"
+
+    step "checks"
+    systemctl is-enabled unattended-upgrades.service
+    unattended-upgrade --dry-run
+    sshd -T | grep -E '^(passwordauthentication|permitrootlogin|allowagentforwarding|x11forwarding|gatewayports|allowusers) '
+    printf 'admin setup done. Next: run "user" in a new %s SSH session.\n' "$GUEST_USER"
+}
+
+require_user() {
+    [[ $EUID -ne 0 && $(id -un) == "$GUEST_USER" ]] || die "run as $GUEST_USER"
+    [[ -n ${XDG_RUNTIME_DIR:-} && -S $XDG_RUNTIME_DIR/bus ]] ||
+        die "no user bus; run admin first, then use a new SSH session"
+}
+
+user() {
+    require_user
+    ! sudo -n true 2>/dev/null || die "$GUEST_USER must not have sudo"
+    local env_path=$HOME/$ENV_FILE profile=$HOME/.profile
+    local -a vars
+    mapfile -t vars < <(agent_environment)
+
+    step "agent environment: ~/$ENV_FILE (user services)"
+    mkdir -p "${env_path%/*}"
+    printf '%s\n' "${vars[@]}" >"$env_path"
+
+    step "agent environment: ~/.profile (login shells, from the same file)"
+    touch "$profile"
+    sed -i "/^$BEGIN_MARK\$/,/^$END_MARK\$/d" "$profile"
+    cat >>"$profile" <<EOF
+$BEGIN_MARK
+set -a; . "\$HOME/$ENV_FILE"; set +a
+$END_MARK
+EOF
+
+    step "agent environment: load into the running user manager"
+    systemctl --user set-environment "${vars[@]}"
+
+    sanity
+    printf 'user setup done.\n'
+}
+
+sanity() {
+    require_user
+    local -a vars
+    mapfile -t vars < <(agent_environment)
+
+    step "user manager"
+    systemctl --user is-system-running || true
+    [[ $(loginctl show-user "$GUEST_USER" -p Linger) == Linger=yes ]] || die "linger is off"
+    local shown line
+    shown=$(systemctl --user show-environment)
+    for line in "${vars[@]}"; do
+        grep -qxF -- "$line" <<<"$shown" || die "user manager environment lacks: ${line%%=*}"
+    done
+
+    step "systemd-run sanity (start, environment, log, stop)"
+    local unit marker i
+    unit="ducklab-sanity-$(date +%s)"
+    marker="ducklab-sanity-ok $unit"
+    # shellcheck disable=SC2016 # The unit's own shell expands these.
+    systemd-run --user --quiet --unit "$unit" -p RuntimeMaxSec=300 \
+        /bin/sh -c 'echo "$0 https_proxy=$https_proxy HTTPS_PROXY=$HTTPS_PROXY"; exec sleep 300' "$marker"
+    local want="$marker https_proxy=$PROXY HTTPS_PROXY=$PROXY"
+    for i in $(seq 20); do
+        systemctl --user is-active --quiet "$unit" &&
+            journalctl --user -u "$unit" -o cat --no-pager | grep -qxF -- "$want" && break
+        [[ $i -lt 20 ]] || die "$unit did not start and log: $want"
+        sleep 0.5
+    done
+    printf 'started, inherited the proxy, logged: %s\n' "$unit"
+    systemctl --user stop "$unit"
+    ! systemctl --user is-active --quiet "$unit" || die "$unit still active after stop"
+    printf 'stopped: %s\nsanity passed.\n' "$unit"
+}
+
+case ${1:-} in
+    admin) admin ;;
+    user) user ;;
+    sanity) sanity ;;
+    *) printf 'Usage: ducklab-guest-setup admin|user|sanity\n' >&2; exit 2 ;;
+esac

@@ -1,0 +1,305 @@
+#!/usr/bin/env bash
+# Host side of a fresh Ducklab guest: Debian 13 genericcloud on QEMU/KVM.
+# Guide: docs/fresh-guest.md
+set -euo pipefail
+umask 077
+
+GUEST_USER=ducklab
+ADMIN_USER=ducklab-admin
+HOSTNAME_GUEST=ducklab-guest
+IMAGE_NAME='debian-13-genericcloud-amd64*.qcow2'
+KEY_LINE='^(ssh-ed25519|ecdsa-sha2-nistp(256|384|521)|sk-ssh-ed25519@openssh.com) [A-Za-z0-9+/]+={0,3}( .*)?$'
+
+usage() {
+    cat <<'EOF'
+Usage:
+  ducklab-guest-host prepare STATE_DIR --image IMAGE --sums SHA512SUMS
+        --user-key USER_KEY.pub --admin-key ADMIN_KEY.pub
+        --ssh-port PORT --host-proxy-port PORT
+        [--guest-proxy-port 18080] [--disk-size 40G] [--cpus 4] [--memory 8G]
+  ducklab-guest-host boot STATE_DIR [--dry-run]
+  ducklab-guest-host pin STATE_DIR
+
+prepare  verifies the clean image and keys, then writes a new qcow2 overlay,
+         NoCloud seed and ssh_config into STATE_DIR (which must be new or empty).
+boot     starts QEMU in the background (user networking, restrict=on, SSH on
+         127.0.0.1:PORT only); --dry-run prints the command instead.
+pin      records the guest's SSH host key from the serial console log.
+EOF
+}
+
+die() { printf 'ducklab-guest-host: %s\n' "$*" >&2; exit 1; }
+need() { command -v "$1" >/dev/null || die "missing host command: $1"; }
+
+# Paths end up in QEMU options and ssh_config; keep them unambiguous for both.
+check_path() {
+    case "$1" in
+        *,* | *'"'* | *$'\n'* | *' '*) die "unsupported character (comma, quote, space or newline) in path: $1" ;;
+    esac
+}
+
+check_port() {
+    if ! [[ $1 =~ ^[0-9]+$ ]] || (( $1 < 1024 || $1 > 65535 )); then
+        die "port must be 1024-65535: $1"
+    fi
+}
+
+# Prints "TYPE BLOB" for a single-line public key file; drops the comment so no
+# host account or hostname reaches the guest.
+public_key() {
+    local file=$1 line
+    [[ $file == *.pub && -f $file ]] || die "public key file must exist and end in .pub: $file"
+    [[ -f ${file%.pub} ]] || die "matching private key not found beside $file"
+    [[ $(wc -l <"$file") -le 1 ]] || die "expected one key line in $file"
+    IFS= read -r line <"$file" || [[ -n $line ]] || die "empty key file: $file"
+    [[ $line =~ $KEY_LINE ]] || die "unsupported public key format in $file"
+    ssh-keygen -l -f "$file" >/dev/null || die "ssh-keygen cannot parse $file"
+    printf '%s\n' "$(cut -d' ' -f1-2 <<<"$line")"
+}
+
+image_digest() {
+    local image=$1 sums=$2 name expected
+    name=$(basename -- "$image")
+    # shellcheck disable=SC2053 # IMAGE_NAME is a deliberate glob.
+    [[ $name == $IMAGE_NAME ]] || die "image name must match $IMAGE_NAME: $name"
+    expected=$(awk -v f="$name" '$2 == f || $2 == "*" f { print $1 }' "$sums")
+    [[ $expected =~ ^[0-9a-f]{128}$ ]] || die "no single SHA-512 entry for $name in $sums"
+    [[ $(sha512sum -- "$image" | cut -d' ' -f1) == "$expected" ]] || die "SHA-512 mismatch for $image"
+    printf '%s\n' "$expected"
+}
+
+# A clean base image is a standalone qcow2: never an overlay of another disk.
+check_base_image() {
+    local info
+    info=$(qemu-img info -U -- "$1") || die "qemu-img cannot read $1"
+    grep -qx 'file format: qcow2' <<<"$info" || die "image is not qcow2: $1"
+    ! grep -q '^backing file' <<<"$info" || die "image has a backing file; use the clean downloaded image: $1"
+}
+
+load_state() {
+    STATE=$(realpath -e -- "$1") || die "no state directory: $1"
+    [[ -f $STATE/guest.env ]] || die "not a prepared guest state directory: $STATE"
+    # Sets IMAGE IMAGE_SHA512 USER_KEY ADMIN_KEY SSH_PORT HOST_PROXY_PORT GUEST_PROXY_PORT CPUS MEMORY.
+    # shellcheck source=/dev/null # Written by prepare with printf %q.
+    . "$STATE/guest.env"
+}
+
+cmd_prepare() {
+    local state=${1:-}; shift || true
+    [[ -n $state && $state != -* ]] || { usage >&2; exit 2; }
+    local image='' sums='' user_key='' admin_key='' ssh_port='' host_proxy_port=''
+    local guest_proxy_port=18080 disk_size=40G cpus=4 memory=8G
+    while (($#)); do
+        [[ $# -ge 2 ]] || die "missing value for $1"
+        case $1 in
+            --image) image=$2 ;;
+            --sums) sums=$2 ;;
+            --user-key) user_key=$2 ;;
+            --admin-key) admin_key=$2 ;;
+            --ssh-port) ssh_port=$2 ;;
+            --host-proxy-port) host_proxy_port=$2 ;;
+            --guest-proxy-port) guest_proxy_port=$2 ;;
+            --disk-size) disk_size=$2 ;;
+            --cpus) cpus=$2 ;;
+            --memory) memory=$2 ;;
+            *) die "unknown option: $1" ;;
+        esac
+        shift 2
+    done
+    for value in image sums user_key admin_key ssh_port host_proxy_port; do
+        [[ -n ${!value} ]] || die "--${value//_/-} is required"
+    done
+    need qemu-img; need sha512sum; need ssh-keygen
+    check_port "$ssh_port"; check_port "$host_proxy_port"; check_port "$guest_proxy_port"
+    [[ $ssh_port != "$host_proxy_port" ]] || die "SSH and proxy ports must differ"
+    [[ $disk_size =~ ^[0-9]+G$ && $cpus =~ ^[0-9]+$ && $memory =~ ^[0-9]+[MG]$ ]] ||
+        die "expected --disk-size NG, --cpus N, --memory N[M|G]"
+
+    image=$(realpath -e -- "$image") || die "image not found"
+    sums=$(realpath -e -- "$sums") || die "SHA512SUMS not found"
+    user_key=$(realpath -e -- "$user_key") || die "user key not found"
+    admin_key=$(realpath -e -- "$admin_key") || die "admin key not found"
+    for path in "$state" "$image" "$user_key" "$admin_key"; do check_path "$path"; done
+
+    local user_line admin_line digest
+    user_line=$(public_key "$user_key")
+    admin_line=$(public_key "$admin_key")
+    [[ $user_line != "$admin_line" ]] || die "the ducklab and owner-admin keys must be different keys"
+    check_base_image "$image"
+    digest=$(image_digest "$image" "$sums")
+
+    if [[ -e $state ]]; then
+        [[ -d $state && -z $(ls -A -- "$state") ]] || die "state directory must be new or empty: $state"
+    fi
+    mkdir -p -- "$state"
+    chmod 700 -- "$state"
+    state=$(realpath -e -- "$state")
+
+    {
+        printf 'IMAGE=%q\nIMAGE_SHA512=%q\n' "$image" "$digest"
+        printf 'USER_KEY=%q\nADMIN_KEY=%q\n' "${user_key%.pub}" "${admin_key%.pub}"
+        printf 'SSH_PORT=%q\nHOST_PROXY_PORT=%q\nGUEST_PROXY_PORT=%q\n' "$ssh_port" "$host_proxy_port" "$guest_proxy_port"
+        printf 'CPUS=%q\nMEMORY=%q\n' "$cpus" "$memory"
+    } >"$state/guest.env"
+
+    qemu-img create -q -f qcow2 -F qcow2 -b "$image" "$state/disk.qcow2" "$disk_size"
+
+    printf 'instance-id: ducklab-%s\nlocal-hostname: %s\n' "$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')" "$HOSTNAME_GUEST" \
+        >"$state/meta-data"
+    cat >"$state/user-data" <<EOF
+#cloud-config
+hostname: $HOSTNAME_GUEST
+disable_root: true
+ssh_pwauth: false
+ssh_deletekeys: true
+ssh_genkeytypes: [ed25519]
+package_update: false
+package_upgrade: false
+users:
+  - name: $GUEST_USER
+    gecos: Ducklab
+    shell: /bin/bash
+    lock_passwd: true
+    ssh_authorized_keys:
+      - "$user_line"
+  - name: $ADMIN_USER
+    gecos: Ducklab owner admin
+    shell: /bin/bash
+    lock_passwd: true
+    groups: [sudo]
+    sudo: "ALL=(ALL) NOPASSWD:ALL"
+    ssh_authorized_keys:
+      - "$admin_line"
+write_files:
+  - path: /etc/ssh/sshd_config.d/10-ducklab.conf
+    permissions: "0644"
+    content: |
+      PasswordAuthentication no
+      KbdInteractiveAuthentication no
+      PermitRootLogin no
+      AllowAgentForwarding no
+      X11Forwarding no
+      PermitTunnel no
+      AllowStreamLocalForwarding no
+      GatewayPorts no
+      AllowUsers $GUEST_USER $ADMIN_USER
+EOF
+
+    if command -v cloud-localds >/dev/null; then
+        cloud-localds "$state/seed.img" "$state/user-data" "$state/meta-data"
+    elif command -v xorriso >/dev/null; then
+        xorriso -as mkisofs -quiet -output "$state/seed.img" -volid cidata -joliet -rock \
+            "$state/user-data" "$state/meta-data"
+    elif command -v genisoimage >/dev/null; then
+        genisoimage -quiet -output "$state/seed.img" -volid cidata -joliet -rock \
+            "$state/user-data" "$state/meta-data"
+    else
+        die "need cloud-localds, xorriso or genisoimage to build the NoCloud seed"
+    fi
+
+    # -F STATE/ssh_config replaces the host's own SSH config and agent for these hosts.
+    cat >"$state/ssh_config" <<EOF
+Host $GUEST_USER
+    User $GUEST_USER
+    IdentityFile ${user_key%.pub}
+Host $ADMIN_USER
+    User $ADMIN_USER
+    IdentityFile ${admin_key%.pub}
+Host egress
+    User $GUEST_USER
+    IdentityFile ${user_key%.pub}
+    SessionType none
+    RemoteForward 127.0.0.1:$guest_proxy_port 127.0.0.1:$host_proxy_port
+    ExitOnForwardFailure yes
+    ServerAliveInterval 30
+Host *
+    HostName 127.0.0.1
+    Port $ssh_port
+    HostKeyAlias $HOSTNAME_GUEST
+    UserKnownHostsFile $state/known_hosts
+    StrictHostKeyChecking yes
+    UpdateHostKeys no
+    IdentitiesOnly yes
+    IdentityAgent none
+    ForwardAgent no
+    ForwardX11 no
+EOF
+
+    printf 'Prepared %s\nNext: %s boot %q\n' "$state" "$0" "$state"
+}
+
+qemu_command() {
+    # shellcheck disable=SC2054 # Commas belong to QEMU option values.
+    QEMU=(qemu-system-x86_64
+        -name "$HOSTNAME_GUEST,process=$HOSTNAME_GUEST"
+        -machine q35,accel=kvm -cpu host -smp "$CPUS" -m "$MEMORY"
+        -nodefaults -no-user-config -display none -monitor none
+        # Emulated VGA, still headless: without it the dated image resets at GRUB.
+        -vga std
+        -serial "file:$STATE/console.log"
+        -drive "if=virtio,file=$STATE/disk.qcow2,format=qcow2,discard=unmap"
+        -drive "if=virtio,file=$STATE/seed.img,format=raw,readonly=on"
+        -netdev "user,id=net0,restrict=on,hostfwd=tcp:127.0.0.1:$SSH_PORT-:22"
+        -device virtio-net-pci,netdev=net0
+        -device virtio-rng-pci
+        -pidfile "$STATE/qemu.pid" -daemonize)
+}
+
+cmd_boot() {
+    [[ $# -ge 1 ]] || { usage >&2; exit 2; }
+    local dry_run=false
+    case "$#:${2:-}" in
+        1:) ;;
+        2:--dry-run) dry_run=true ;;
+        *) die "usage: boot STATE_DIR [--dry-run]" ;;
+    esac
+    load_state "$1"
+    [[ $EUID -ne 0 ]] || die "run as an ordinary host user, not root"
+    need qemu-img; need sha512sum
+    local backing
+    backing=$(qemu-img info -U -- "$STATE/disk.qcow2" | sed -n 's/^backing file: //p')
+    # shellcheck disable=SC2153 # IMAGE comes from guest.env.
+    [[ $backing == "$IMAGE" ]] || die "overlay backing file is not the verified image: $backing"
+    [[ $(sha512sum -- "$IMAGE" | cut -d' ' -f1) == "$IMAGE_SHA512" ]] || die "base image changed since prepare: $IMAGE"
+    qemu_command
+    if $dry_run; then
+        printf '%q ' "${QEMU[@]}"; printf '\n'
+        return
+    fi
+    need qemu-system-x86_64
+    [[ -r /dev/kvm && -w /dev/kvm ]] || die "this user cannot open /dev/kvm"
+    if [[ -s $STATE/qemu.pid ]] && kill -0 "$(cat "$STATE/qemu.pid")" 2>/dev/null; then
+        die "guest already running (pid $(cat "$STATE/qemu.pid"))"
+    fi
+    "${QEMU[@]}"
+    printf 'Booted. Console log: %s/console.log\nNext, once cloud-init finishes: %s pin %q\n' "$STATE" "$0" "$STATE"
+}
+
+cmd_pin() {
+    [[ $# -eq 1 ]] || { usage >&2; exit 2; }
+    load_state "$1"
+    [[ ! -e $STATE/known_hosts ]] || die "host key already pinned: $STATE/known_hosts"
+    [[ -f $STATE/console.log ]] || die "no console log yet; boot the guest first"
+    local keys
+    keys=$(sed -n '/-----BEGIN SSH HOST KEY KEYS-----/,/-----END SSH HOST KEY KEYS-----/p' "$STATE/console.log" |
+        tr -d '\r' | grep -oE 'ssh-ed25519 [A-Za-z0-9+/]+={0,3}' | sort -u || true)
+    [[ -n $keys && $(wc -l <<<"$keys") -eq 1 ]] ||
+        die "expected one ed25519 host key in the console log; wait for cloud-init to finish"
+    printf '%s %s\n' "$HOSTNAME_GUEST" "$keys" >"$STATE/known_hosts"
+    ssh-keygen -l -f "$STATE/known_hosts"
+    printf 'Pinned. Connect with: ssh -F %q %s\n' "$STATE/ssh_config" "$GUEST_USER"
+}
+
+main() {
+    local command=${1:-}
+    shift || true
+    case $command in
+        prepare) cmd_prepare "$@" ;;
+        boot) cmd_boot "$@" ;;
+        pin) cmd_pin "$@" ;;
+        -h | --help | help) usage ;;
+        *) usage >&2; exit 2 ;;
+    esac
+}
+
+main "$@"

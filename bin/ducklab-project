@@ -1,0 +1,559 @@
+#!/usr/bin/env python3
+"""Persistent interactive views for one Ducklab project checkout (default: ddsonic)."""
+
+from collections import deque
+from datetime import datetime
+import base64
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import time
+import uuid
+from zoneinfo import ZoneInfo
+
+HOME = Path.home()
+STATE = HOME / ".local/state/ducklab"
+DEFAULT = "ddsonic"
+NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
+# Set by select() once the project checkout is verified.
+PROJECT = REPO = REPO_GIT = DATA = ACTIVITY = BUILD = RUNS = REPORTS = CONFIG = None
+LAUNCHER = str(Path(__file__).resolve())
+ZONE = "America/Chicago"
+VIEWS = ("Terminal", "Agent Output", "Activity", "Build & Test", "Reports")
+SIDEBAR_CONFIG = """
+[ui.sidebar.spaces]
+rows = [["state_icon", "workspace"]]
+
+[ui.sidebar.agents]
+rows = [["state_icon", "agent", "state_text"], ["workspace"]]
+"""
+COPY_CONFIG = """
+[[keys.command]]
+key = "prefix+y"
+type = "pane"
+description = "Copy pane scrollback to the desktop clipboard"
+command = '''
+set -eu
+herdr=\"${HERDR_BIN_PATH:-$HOME/.local/bin/herdr}\"
+pane=\"${HERDR_ACTIVE_PANE_ID:?Missing source pane}\"
+contents=$(\"$herdr\" pane read \"$pane\" --source recent-unwrapped --lines 100000) ||
+  contents=$(\"$herdr\" pane read \"$pane\" --source visible)
+[ -n \"$contents\" ] || exit 0
+printf '\\033]52;c;%s\\a' \"$(printf '%s' \"$contents\" | base64 -w0)\"
+'''
+"""
+EVENTS = ("started", "progress", "waiting", "resumed", "done", "report")
+LABEL = re.compile(r"[#A-Za-z0-9][#A-Za-z0-9_.-]{0,47}")
+ID = re.compile(r"[0-9a-f]{12}")
+
+
+def config_path(name):
+    """Each project owns one Herdr config; ddsonic keeps its original path."""
+    return STATE / "herdr-project.toml" if name == DEFAULT else STATE / "projects" / name / "herdr.toml"
+
+
+def session_project():
+    """The Ducklab project whose Herdr session this process runs in.
+
+    None outside Herdr or in a non-Ducklab Herdr config (legacy ddsonic default applies);
+    a malformed config path under the Ducklab projects directory is an error.
+    """
+    value = os.getenv("HERDR_CONFIG_PATH") if os.getenv("HERDR_ENV") == "1" else None
+    if not value:
+        return None
+    path = Path(os.path.realpath(value))
+    if path == Path(os.path.realpath(config_path(DEFAULT))):
+        return DEFAULT
+    projects = Path(os.path.realpath(STATE / "projects"))
+    if not path.is_relative_to(projects):
+        return None
+    name = path.parent.name
+    if path.parent.parent != projects or not NAME.fullmatch(name) or name == DEFAULT or path.name != "herdr.toml":
+        raise ValueError(f"unrecognized Ducklab Herdr config {value}; relaunch the project with ducklab-project --project NAME")
+    return name
+
+
+def rev_parse(path, *args):
+    env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    try:
+        result = subprocess.run(["git", "-C", str(path), "rev-parse", "--path-format=absolute", *args],
+                                env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    lines = result.stdout.splitlines()
+    return [Path(line).resolve() for line in lines] if result.returncode == 0 and len(lines) == len(args) else None
+
+
+def select(name):
+    """Require a real primary Git checkout at ~/NAME before any state is touched."""
+    global PROJECT, REPO, REPO_GIT, DATA, ACTIVITY, BUILD, RUNS, REPORTS, CONFIG
+    if not NAME.fullmatch(name or ""):
+        raise ValueError(f"invalid project name {name!r}; expected the directory name of a checkout in {HOME}")
+    repo = HOME / name
+    identity = None if repo.is_symlink() else rev_parse(repo, "--show-toplevel", "--git-common-dir")
+    if identity is None or identity[0] != repo.resolve() or identity[1] != (repo / ".git").resolve() \
+            or not (repo / ".git").is_dir() or (repo / ".git").is_symlink():
+        raise ValueError(f"project {name!r} needs a primary Git checkout (not a symlink or linked worktree) at {repo}")
+    PROJECT, REPO, REPO_GIT = name, identity[0], identity[1]
+    DATA = STATE / "projects" / name
+    ACTIVITY, BUILD, RUNS, REPORTS = DATA / "activity.jsonl", DATA / "build.log", DATA / "runs", DATA / "reports"
+    CONFIG = config_path(name)
+
+
+def command(*args):
+    return shlex.join(["ducklab-project", "--project", PROJECT, *args])
+
+
+def commands():
+    return (f"Launch:  {command()}\n"
+            f"Log:     {command('log', 'ISSUE', 'ACTOR', '--', 'COMMAND')} [ARGS...]\n"
+            f"Enroll:  {command('agent-output', 'enroll', 'ISSUE', 'ACTOR', 'SESSION_ID')}")
+
+
+def central(moment=None):
+    zone = ZoneInfo(ZONE)
+    value = datetime.now(zone) if moment is None else datetime.fromtimestamp(moment, zone)
+    return value.strftime("%Y-%m-%d %H:%M:%S %Z")
+
+
+def color(value, code):
+    return f"\033[{code}m{value}\033[0m" if sys.stdout.isatty() else value
+
+
+def initialize():
+    for directory in (DATA, RUNS, REPORTS):
+        directory.mkdir(parents=True, exist_ok=True)
+    for log in (ACTIVITY, BUILD):
+        log.touch(exist_ok=True)
+
+
+def append(path, record):
+    with path.open("ab", buffering=0) as file:
+        file.write(record)
+
+
+def event(issue, actor, kind, message):
+    record = json.dumps(dict(at=time.time(), issue=issue, actor=actor, kind=kind, message=message))
+    append(ACTIVITY, (record + "\n").encode())
+
+
+def print_event(item):
+    kind = item["kind"]
+    tone = {"waiting": "33", "done": "32", "report": "36"}.get(kind, "34")
+    prefix = f'{central(item["at"])}  {item["issue"]}  {item["actor"]}'
+    print(f'{prefix}  {color(kind.upper(), tone)}  {item["message"]}', flush=True)
+
+
+def activity_view():
+    print(f"{PROJECT} Activity · Central time", flush=True)
+    with ACTIVITY.open() as history:
+        recent = deque(maxlen=60)
+        waiting = {}
+        while True:
+            offset = history.tell()
+            line = history.readline()
+            if not line.endswith("\n"):
+                history.seek(offset)
+                break
+            item = json.loads(line)
+            recent.append(item)
+            key = (item["issue"], item["actor"])
+            if item["kind"] == "waiting":
+                waiting[key] = item
+            elif item["kind"] in ("resumed", "done"):
+                waiting.pop(key, None)
+        if waiting:
+            print("\nWaiting for your input")
+            for item in waiting.values():
+                print_event(item)
+        print("\nRecent activity", flush=True)
+        for item in recent:
+            print_event(item)
+        while True:
+            offset = history.tell()
+            line = history.readline()
+            if line.endswith("\n"):
+                print_event(json.loads(line))
+            else:
+                history.seek(offset)
+                time.sleep(0.4)
+
+
+def run_build(issue, actor, command, scoped):
+    # A selected project runs only in its own repository (any worktree), else in its primary checkout.
+    if scoped and (rev_parse(".", "--git-common-dir") or [None])[0] != REPO_GIT:
+        os.chdir(REPO)
+    identifier = uuid.uuid4().hex[:12]
+    prefix = f"{issue} {actor} {identifier}"
+    run = RUNS / f"{identifier}.log"
+
+    def marker(value):
+        record = f"[{central()}] {prefix} {value}\n".encode()
+        append(run, record)
+        append(BUILD, record)
+        sys.stdout.buffer.write(record)
+        sys.stdout.buffer.flush()
+
+    started = time.monotonic()
+    marker(f"$ {shlex.join(command)}")
+    try:
+        with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as child:
+            for line in child.stdout:
+                append(run, line)
+                append(BUILD, f"  {prefix} | ".encode() + line.rstrip(b"\n") + b"\n")
+                sys.stdout.buffer.write(line)
+                sys.stdout.buffer.flush()
+            status = child.wait()
+    except FileNotFoundError:
+        marker(f"Command not found: {command[0]}")
+        status = 127
+    except PermissionError:
+        marker(f"Could not execute: {command[0]}")
+        status = 126
+    if status < 0:
+        status = 128 - status
+    marker(f"{'PASS' if status == 0 else 'FAIL'} · exit {status} · {time.monotonic() - started:.1f}s")
+    return status
+
+
+def report_inventory():
+    return sorted(REPORTS.glob("*.md"), key=lambda path: path.stat().st_mtime_ns, reverse=True)
+
+
+def publish_report(issue, actor, source):
+    body = sys.stdin.read() if source == "-" else Path(source).read_text()
+    if not body.strip():
+        raise ValueError("report is empty")
+    if "\x1b" in body:
+        raise ValueError("report contains terminal escape codes")
+    identifier = uuid.uuid4().hex[:12]
+    temporary = REPORTS / f".{identifier}"
+    heading = f"> Report `{identifier}` · {issue} · {actor} · {central()}\n\n"
+    with temporary.open("x") as file:
+        file.write(heading + body.rstrip() + "\n")
+    temporary.replace(REPORTS / f"{identifier}.md")
+    event(issue, actor, "report", f"{identifier} · {report_heading(body)}")
+    print(identifier)
+
+
+def report_heading(body):
+    return next((line.lstrip("# ").strip() for line in body.splitlines() if line.strip()), "(untitled)")
+
+
+def render(report):
+    glow = shutil.which("glow")
+    if glow and sys.stdout.isatty():
+        width = min(100, shutil.get_terminal_size().columns)
+        if subprocess.run([glow, "-w", str(width), str(report)], check=False).returncode == 0:
+            return
+    print(report.read_text().rstrip(), flush=True)
+
+
+def reports_view():
+    last_report = None
+    notices, keep_screen = [], False
+    while True:
+        inventory = report_inventory()
+        recent = inventory[:12]
+        # Redraw the visible screen in place (scrollback is kept); escapes only go to a terminal.
+        # A report printed without a pager stays on screen with the menu below it.
+        print("\033[H\033[2J" if sys.stdout.isatty() and not keep_screen else "\n", end="")
+        keep_screen = False
+        print(f"{PROJECT} Reports")
+        for number, report in enumerate(recent, 1):
+            _, _, body = report.read_text().partition("\n\n")
+            print(f" {number:2}  {report.stem}  {report_heading(body)}")
+        if not recent:
+            print("Waiting for the first report.")
+        print(f"All report IDs: {command('reports')}")
+        print("Read: arrows/wheel scroll · / and ? search · n/N matches · g/G ends · q back")
+        print("Copy selection: Ctrl+B then [, v to select, y to copy")
+        for notice in notices:
+            print(notice)
+        notices = []
+        try:
+            choice = input("Number or ID · Enter newest · r refresh · c [ID] copy source · q exit\n> ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return
+        if choice == "q":
+            return
+        if choice == "r":
+            continue
+        copy = choice == "c" or choice.startswith("c ")
+        selected = choice[1:].strip() if copy else choice
+        if selected:
+            by_number = {str(number): report for number, report in enumerate(recent, 1)}
+            report = REPORTS / f"{selected}.md" if ID.fullmatch(selected) else by_number.get(selected)
+        else:
+            report = (last_report if copy else None) or next(iter(recent), None)
+        if report is None or not report.is_file():
+            notices.append("No matching report. Refresh or enter its report ID.")
+        elif copy:
+            notices = copy_report(report)
+        else:
+            last_report = report
+            keep_screen = not page_report(report)
+
+
+def copy_report(report):
+    """Request a clipboard copy and return the notice lines describing the outcome."""
+    # Keep OSC 52 within the size demonstrated through Herdr. Raw SSH has no OSC limit.
+    limit = 128 * 1024
+    with report.open("rb") as source:
+        data = source.read(limit + 1)
+    if sys.stdout.isatty() and len(data) <= limit:
+        sys.stdout.buffer.write(b"\x1b]52;c;" + base64.b64encode(data) + b"\x07")
+        sys.stdout.buffer.flush()
+        return [f"Clipboard copy requested for {report.stem}."]
+    remote = "~/.local/bin/" + command("report", report.stem, "--raw")
+    return ["Copy the full source from a local terminal (needs the ducklab SSH alias and wl-copy on Wayland):",
+            f"  {shlex.join(['ssh', '-T', 'ducklab', remote])} | wl-copy"]
+
+
+def page_report(report):
+    """Show a report in less when possible; return False if it was printed to the screen instead."""
+    less = shutil.which("less")
+    if not less or not sys.stdout.isatty():
+        if sys.stdout.isatty():
+            print("\033[H\033[2J", end="", flush=True)
+        render(report)
+        return False
+    flags = ["-RS", "--mouse"]
+    env = dict(os.environ, LESS="", LESSSECURE="1", LESSHISTFILE="-",
+               PAGER=shlex.join([less, *flags]))
+    # Terminal Ctrl+C reaches the whole process group. Ignoring it here is inherited by glow,
+    # which would otherwise exit; less installs its own handler (cancel search, keep browsing).
+    previous = signal.signal(signal.SIGINT, signal.SIG_IGN)
+    try:
+        glow = shutil.which("glow")
+        if glow:
+            width = min(100, shutil.get_terminal_size().columns)
+            if subprocess.run([glow, "-p", "-w", str(width), str(report)], env=env, check=False).returncode == 0:
+                return True
+        subprocess.run([less, *flags, str(report)], env=env, check=False)
+        return True
+    finally:
+        signal.signal(signal.SIGINT, previous)
+
+
+def require_session():
+    if session_project() != PROJECT:
+        raise ValueError(f"open the {PROJECT} project in Herdr first")
+
+
+def herdr(*args, capture=False):
+    require_session()
+    result = subprocess.run(["herdr", *args], check=True, text=True, stdout=subprocess.PIPE)
+    if capture:
+        return json.loads(result.stdout)["result"]
+
+
+def layout(*, agents=False):
+    require_session()
+    workspace = os.environ["HERDR_WORKSPACE_ID"]
+    with (DATA / "layout.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        tabs = herdr("tab", "list", "--workspace", workspace, capture=True)["tabs"]
+        labels = {tab["label"]: tab["tab_id"] for tab in tabs}
+        if agents:
+            if "Claude" in labels:
+                herdr("tab", "focus", labels["Claude"])
+            else:
+                create_tab(workspace, "Claude", focus=True)
+        else:
+            if not labels.keys() & set(VIEWS):
+                herdr("workspace", "rename", workspace, PROJECT)
+                herdr("tab", "rename", os.environ["HERDR_TAB_ID"], "Terminal")
+                labels["Terminal"] = os.environ["HERDR_TAB_ID"]
+            missing = [view for view in VIEWS if view not in labels]
+            for view in missing:
+                create_tab(workspace, view)
+            if missing or "Terminal" not in {tab["label"] for tab in tabs}:
+                tabs = herdr("tab", "list", "--workspace", workspace, capture=True)["tabs"]
+            order_tabs(tabs)
+        return next(
+            (label for label, tab_id in labels.items() if tab_id == os.getenv("HERDR_TAB_ID")),
+            "Terminal",
+        )
+
+
+def create_tab(workspace, view, *, focus=False):
+    herdr("tab", "create", "--workspace", workspace, "--label", view, "--cwd", str(REPO),
+          "--env", f"DUCKLAB_VIEW={view}", "--focus" if focus else "--no-focus")
+
+
+def order_tabs(tabs):
+    # Herdr 0.9.5 exposes tab.move on the socket, but has no matching CLI verb.
+    # Walk left to right so every move targets a position before the current tab.
+    for index, view in enumerate(VIEWS):
+        current = next(i for i in range(index, len(tabs)) if tabs[i]["label"] == view)
+        if current != index:
+            tab = tabs[current]
+            request = {"id": "ducklab-tab-order", "method": "tab.move",
+                       "params": {"tab_id": tab["tab_id"], "insert_index": index}}
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
+                connection.settimeout(5)
+                connection.connect(os.environ["HERDR_SOCKET_PATH"])
+                connection.sendall(json.dumps(request).encode() + b"\n")
+                with connection.makefile("rb") as reply:
+                    result = json.loads(reply.readline())
+            if "error" in result:
+                raise ValueError(result["error"]["message"])
+            tabs.insert(index, tabs.pop(current))
+
+
+def agent_view():
+    os.environ["TZ"] = ZONE
+    subprocess.run(["claude", "agents", "--cwd", str(REPO), "--model", "opus", "--effort", "medium"], cwd=REPO)
+
+
+def in_herdr():
+    view = os.environ.pop("DUCKLAB_VIEW", None)
+    if view is None:
+        view = layout()
+    if view == "Activity":
+        activity_view()
+    elif view == "Agent Output":
+        agent_output("follow")
+    elif view == "Build & Test":
+        build_view()
+    elif view == "Reports":
+        reports_view()
+    elif view == "Claude":
+        agent_view()
+    os.chdir(REPO)
+    if view == "Terminal":
+        print(f"{PROJECT} project shell · {command('agents')} opens Claude in its own tab", flush=True)
+        print(commands(), flush=True)
+    shell = os.environ.get("SHELL", "/bin/bash")
+    os.execv(shell, [shell, "-i"])
+
+
+def build_view():
+    print(f"{PROJECT} Build & Test · Central time", flush=True)
+    print(f"Watching for logged commands. In Terminal: {command('build-log', 'ID')}", flush=True)
+    os.execvp("tail", ["tail", "-n", "80", "-F", str(BUILD)])
+
+
+def agent_output(*arguments):
+    os.execvp("ducklab-agent-output", ["ducklab-agent-output", "--project", PROJECT, *arguments])
+
+
+def launch(setup_only=False):
+    try:
+        with CONFIG.open("x") as file:
+            file.write(f'onboarding = false\n\n[terminal]\nshell_mode = "non_login"\n'
+                       f'default_shell = {json.dumps(LAUNCHER)}\n{SIDEBAR_CONFIG}{COPY_CONFIG}')
+    except FileExistsError:
+        pass
+    if setup_only:
+        print(f"{PROJECT} workspace ready\n{commands()}")
+        return
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        raise ValueError("open the launcher in an interactive terminal")
+    os.chdir(REPO)
+    # A new Herdr server inherits this environment; keep only this project's context.
+    for variable in [key for key in os.environ if key.startswith(("HERDR_", "DUCKLAB_"))]:
+        del os.environ[variable]
+    os.environ["HERDR_CONFIG_PATH"] = str(CONFIG)
+    os.execvp("herdr", ["herdr", "--session", f"ducklab-{PROJECT}-project"])
+
+
+USAGE = """Usage: ducklab-project [--project NAME] COMMAND  (NAME is a checkout in ~; default:
+       the open Ducklab Herdr project, otherwise ddsonic)
+       ducklab-project [--setup-only|--layout|agents]
+       ducklab-project event ISSUE ACTOR started|progress|waiting|resumed|done MESSAGE
+       ducklab-project log ISSUE ACTOR -- COMMAND [ARGS...]
+       ducklab-project publish ISSUE ACTOR FILE.md|-
+       ducklab-project reports | report ID [--raw] | build-log ID
+       ducklab-project agent-output [enroll ISSUE ACTOR ID|list|show ID [CHILD_ID]|follow]
+       ducklab-project activity-view | build-view | reports-view | agent-view"""
+
+
+def main(args):
+    os.umask(0o077)
+    if args[:1] in (["--help"], ["-h"]):
+        print(USAGE)
+        return 0
+    explicit = None
+    if args[:1] == ["--project"]:
+        if len(args) < 2:
+            raise ValueError("--project needs a project name")
+        explicit, args = args[1], args[2:]
+    elif args and args[0].startswith("--project="):
+        explicit, args = args[0].partition("=")[2], args[1:]
+    current = session_project()
+    select(explicit if explicit is not None else current or DEFAULT)
+    scoped = explicit is not None or current is not None
+    os.environ["PATH"] = f"{HOME}/.local/bin:{HOME}/.local/opt/go1.27.4/bin:{os.environ['PATH']}"
+    for variable in ("HTTPS_PROXY", "HTTP_PROXY"):
+        os.environ.setdefault(variable, "http://127.0.0.1:18080")
+    initialize()
+    match args:
+        case []:
+            if os.getenv("HERDR_ENV") == "1":
+                if current != PROJECT:
+                    raise ValueError(f"launch {PROJECT} from outside the existing Herdr session")
+                in_herdr()
+            else:
+                launch()
+        case ["--setup-only"]:
+            launch(setup_only=True)
+        case ["--layout"]:
+            layout()
+        case ["agents"]:
+            layout(agents=True)
+        case ["agent-output", *arguments]:
+            if any(argument == "--project" or argument.startswith("--project=") for argument in arguments):
+                raise ValueError("put --project before the command: ducklab-project --project NAME agent-output ...")
+            agent_output(*(arguments or ["follow"]))
+        case ["agent-view"]:
+            agent_view()
+        case ["activity-view"]:
+            activity_view()
+        case ["build-view"]:
+            build_view()
+        case ["reports-view"]:
+            reports_view()
+        case ["reports"]:
+            for report in report_inventory():
+                header, _, body = report.read_text().partition("\n\n")
+                print(f"{report.stem}  {report_heading(body)}  ({header.rsplit(' · ', 1)[-1]})")
+        case ["report", identifier] if ID.fullmatch(identifier):
+            render(REPORTS / f"{identifier}.md")
+        case ["report", identifier, "--raw"] if ID.fullmatch(identifier):
+            with (REPORTS / f"{identifier}.md").open("rb") as report:
+                shutil.copyfileobj(report, sys.stdout.buffer)
+        case ["build-log", identifier] if ID.fullmatch(identifier):
+            with (RUNS / f"{identifier}.log").open("rb") as log:
+                shutil.copyfileobj(log, sys.stdout.buffer)
+        case [verb, issue, actor, *rest] if LABEL.fullmatch(issue) and LABEL.fullmatch(actor):
+            if verb == "event" and len(rest) >= 2 and rest[0] in EVENTS[:-1]:
+                event(issue, actor, rest[0], " ".join(rest[1:]).replace("\n", " "))
+            elif verb == "log" and len(rest) >= 2 and rest[0] == "--":
+                return run_build(issue, actor, rest[1:], scoped)
+            elif verb == "publish" and len(rest) == 1:
+                publish_report(issue, actor, rest[0])
+            else:
+                raise ValueError(USAGE)
+        case _:
+            raise ValueError(USAGE)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except KeyboardInterrupt:
+        sys.exit(130)
+    except (ValueError, OSError, subprocess.CalledProcessError) as error:
+        print(f"Ducklab: {error}", file=sys.stderr)
+        sys.exit(1)
