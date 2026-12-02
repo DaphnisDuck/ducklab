@@ -15,6 +15,7 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
 from zoneinfo import ZoneInfo
@@ -50,6 +51,7 @@ contents=$(\"$herdr\" pane read \"$pane\" --source recent-unwrapped --lines 1000
 printf '\\033]52;c;%s\\a' \"$(printf '%s' \"$contents\" | base64 -w0)\"
 '''
 """
+LOG_OPTIONS = ("--scratch", "--isolated-gocache")
 EVENTS = ("started", "progress", "waiting", "resumed", "done", "report")
 LABEL = re.compile(r"[#A-Za-z0-9][#A-Za-z0-9_.-]{0,47}")
 ID = re.compile(r"[0-9a-f]{12}")
@@ -81,15 +83,52 @@ def session_project():
     return name
 
 
-def rev_parse(path, *args):
-    env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+# Discovery sees only the real directory: no inherited GIT_* variable, no filesystem boundary,
+# and Git's untranslated messages, so "not a repository" can be told apart from every other failure.
+NOT_A_REPOSITORY = "fatal: not a git repository (or any of the parent directories): .git"
+# Inherited Git repository-location/state overrides that would point a logged command's Git
+# at a repository other than the one its directory was checked against. Presence alone is
+# refused, whatever the value: even an empty one can change behavior (an empty GIT_INDEX_FILE
+# makes git status compare against an empty index). Other GIT_* settings pass through.
+GIT_OVERRIDES = ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
+                 "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE", "GIT_IMPLICIT_WORK_TREE",
+                 "GIT_SHALLOW_FILE", "GIT_GRAFT_FILE", "GIT_REPLACE_REF_BASE")
+
+
+def git_rev_parse(path, *args):
+    """git rev-parse in PATH with a clean discovery environment; None if Git could not run or timed out."""
+    env = {key: value for key, value in os.environ.items()
+           if not key.startswith(("GIT_", "LC_")) and key not in ("LANG", "LANGUAGE")}
+    env.update(GIT_DISCOVERY_ACROSS_FILESYSTEM="1", LC_ALL="C")
     try:
-        result = subprocess.run(["git", "-C", str(path), "rev-parse", "--path-format=absolute", *args],
-                                env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10)
+        return subprocess.run(["git", "-C", str(path), "rev-parse", "--path-format=absolute", *args],
+                              env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10)
     except (OSError, subprocess.TimeoutExpired):
         return None
+
+
+def rev_parse(path, *args):
+    result = git_rev_parse(path, *args)
+    if result is None or result.returncode != 0:
+        return None
     lines = result.stdout.splitlines()
-    return [Path(line).resolve() for line in lines] if result.returncode == 0 and len(lines) == len(args) else None
+    return [Path(line).resolve() for line in lines] if len(lines) == len(args) else None
+
+
+def outside_every_checkout(path):
+    """True only when Git itself reports PATH is in no repository; anything ambiguous raises.
+
+    Missing or timed-out Git, an unsafe (dubious ownership) repository, a discovery boundary,
+    or any other error or output is not proof that PATH is outside every checkout, so it fails closed.
+    """
+    result = git_rev_parse(path, "--git-common-dir")
+    if result is not None and result.returncode == 0:
+        return False
+    if result is not None and result.returncode == 128 and result.stderr.strip() == NOT_A_REPOSITORY:
+        return True
+    reason = "Git could not run or timed out" if result is None else \
+        (result.stderr.strip().splitlines() or [f"exit {result.returncode}"])[0]
+    raise ValueError(f"--scratch cannot confirm {path} is outside every Git checkout: {reason}")
 
 
 def select(name):
@@ -187,10 +226,31 @@ def activity_view():
                 time.sleep(0.4)
 
 
-def run_build(issue, actor, command, scoped):
-    # A selected project runs only in its own repository (any worktree), else in its primary checkout.
-    if scoped and (rev_parse(".", "--git-common-dir") or [None])[0] != REPO_GIT:
-        os.chdir(REPO)
+def execution_directory(scratch):
+    """The real directory a logged command runs in; never changes directory on the caller's behalf.
+
+    Every run, whichever way its project was chosen (--project, the Herdr session, or the
+    default), must start inside this project's primary checkout or one of its linked worktrees.
+    --scratch instead requires a directory Git reports as outside every repository, so it can
+    never pick up a checkout by accident. Inherited Git repository-location/state overrides are
+    refused either way, since they would redirect the command's Git away from the checked directory.
+    """
+    overrides = [key for key in GIT_OVERRIDES if key in os.environ]
+    if overrides:
+        raise ValueError(f"refusing to log a command with inherited Git repository overrides: {', '.join(overrides)}; "
+                         f"unset them and run from the checkout itself")
+    cwd = Path(os.getcwd()).resolve()
+    if scratch:
+        if not outside_every_checkout(cwd):
+            raise ValueError(f"--scratch needs a directory outside every Git checkout; {cwd} is inside one")
+    elif (rev_parse(cwd, "--show-toplevel", "--git-common-dir") or [None, None])[1] != REPO_GIT:
+        raise ValueError(f"{cwd} is not in a {PROJECT} checkout or worktree; cd into one, "
+                         f"or pass --scratch from a directory outside every Git checkout")
+    return cwd
+
+
+def run_build(issue, actor, command, *, scratch=False, isolated_gocache=False):
+    cwd = execution_directory(scratch)
     identifier = uuid.uuid4().hex[:12]
     prefix = f"{issue} {actor} {identifier}"
     run = RUNS / f"{identifier}.log"
@@ -202,22 +262,39 @@ def run_build(issue, actor, command, scoped):
         sys.stdout.buffer.write(record)
         sys.stdout.buffer.flush()
 
+    environment = dict(os.environ)
+    gocache = None
+    if isolated_gocache:
+        # Go's native build cache, fresh and private (0700) for this run only. Children that inherit
+        # the environment use it; a child that builds its own environment from scratch does not.
+        (DATA / "gocache").mkdir(mode=0o700, exist_ok=True)
+        gocache = Path(tempfile.mkdtemp(prefix=f"{identifier}-", dir=DATA / "gocache"))
+        environment["GOCACHE"] = str(gocache)
     started = time.monotonic()
-    marker(f"$ {shlex.join(command)}")
     try:
-        with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as child:
-            for line in child.stdout:
-                append(run, line)
-                append(BUILD, f"  {prefix} | ".encode() + line.rstrip(b"\n") + b"\n")
-                sys.stdout.buffer.write(line)
-                sys.stdout.buffer.flush()
-            status = child.wait()
-    except FileNotFoundError:
-        marker(f"Command not found: {command[0]}")
-        status = 127
-    except PermissionError:
-        marker(f"Could not execute: {command[0]}")
-        status = 126
+        marker(f"cwd {shlex.quote(str(cwd))}")
+        if gocache:
+            marker(f"GOCACHE {shlex.quote(str(gocache))} (isolated, fresh, removed after the run)")
+        marker(f"$ {shlex.join(command)}")
+        try:
+            with subprocess.Popen(command, cwd=cwd, env=environment,
+                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as child:
+                for line in child.stdout:
+                    append(run, line)
+                    append(BUILD, f"  {prefix} | ".encode() + line.rstrip(b"\n") + b"\n")
+                    sys.stdout.buffer.write(line)
+                    sys.stdout.buffer.flush()
+                status = child.wait()
+        except FileNotFoundError:
+            marker(f"Command not found: {command[0]}")
+            status = 127
+        except PermissionError:
+            marker(f"Could not execute: {command[0]}")
+            status = 126
+    finally:
+        # Covers success, failure, a command that cannot start, and Ctrl+C; not a killed launcher.
+        if gocache:
+            shutil.rmtree(gocache, ignore_errors=True)
     if status < 0:
         status = 128 - status
     marker(f"{'PASS' if status == 0 else 'FAIL'} · exit {status} · {time.monotonic() - started:.1f}s")
@@ -472,7 +549,7 @@ USAGE = """Usage: ducklab-project [--project NAME] COMMAND  (NAME is a checkout 
        the open Ducklab Herdr project, otherwise ddsonic)
        ducklab-project [--setup-only|--layout|agents]
        ducklab-project event ISSUE ACTOR started|progress|waiting|resumed|done MESSAGE
-       ducklab-project log ISSUE ACTOR -- COMMAND [ARGS...]
+       ducklab-project log ISSUE ACTOR [--scratch] [--isolated-gocache] -- COMMAND [ARGS...]
        ducklab-project publish ISSUE ACTOR FILE.md|-
        ducklab-project reports | report ID [--raw] | build-log ID
        ducklab-project agent-output [enroll ISSUE ACTOR ID|list|show ID [CHILD_ID]|follow]
@@ -493,7 +570,6 @@ def main(args):
         explicit, args = args[0].partition("=")[2], args[1:]
     current = session_project()
     select(explicit if explicit is not None else current or DEFAULT)
-    scoped = explicit is not None or current is not None
     os.environ["PATH"] = f"{HOME}/.local/bin:{HOME}/.local/opt/go1.27.4/bin:{os.environ['PATH']}"
     for variable in ("HTTPS_PROXY", "HTTP_PROXY"):
         os.environ.setdefault(variable, "http://127.0.0.1:18080")
@@ -539,8 +615,17 @@ def main(args):
         case [verb, issue, actor, *rest] if LABEL.fullmatch(issue) and LABEL.fullmatch(actor):
             if verb == "event" and len(rest) >= 2 and rest[0] in EVENTS[:-1]:
                 event(issue, actor, rest[0], " ".join(rest[1:]).replace("\n", " "))
-            elif verb == "log" and len(rest) >= 2 and rest[0] == "--":
-                return run_build(issue, actor, rest[1:], scoped)
+            elif verb == "log" and "--" in rest and rest.index("--") < len(rest) - 1:
+                separator = rest.index("--")
+                options, command = rest[:separator], rest[separator + 1:]
+                for index, option in enumerate(options):
+                    if option not in LOG_OPTIONS:
+                        raise ValueError(f"unknown log option {option}; options go between ACTOR and --: "
+                                         f"log ISSUE ACTOR [--scratch] [--isolated-gocache] -- COMMAND")
+                    if option in options[:index]:
+                        raise ValueError(f"duplicate log option {option}")
+                return run_build(issue, actor, command, scratch="--scratch" in options,
+                                 isolated_gocache="--isolated-gocache" in options)
             elif verb == "publish" and len(rest) == 1:
                 publish_report(issue, actor, rest[0])
             else:
