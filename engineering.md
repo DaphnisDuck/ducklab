@@ -19,17 +19,52 @@ Scotty executes an individual merge only after the owner explicitly authorizes i
 
 ## Reasoning effort
 
-Run at medium reasoning effort. Use another level only with the owner's express approval.
+Run at medium reasoning effort. Use another level only under the owner's explicit prior written exception (see [Exceptions](#exceptions)).
 
 ## Methodology
 
-The prescribed methodology is mandatory; departing from it requires explicit owner authorization. When a prescribed Claude workflow is unavailable, stop and report the blocker, and wait for the owner's decision.
+The prescribed methodology is mandatory; departing from it requires the owner's explicit prior written exception (see [Exceptions](#exceptions)). When a prescribed Claude workflow is unavailable, stop and report the blocker, and wait for the owner's decision.
 
 ### Working guidance
 
 Focus grilling on the highest-risk behavior and lead with that behavior in the first TDD slices. Choose representative tests that check observable behavior.
 
 When work is expected to publish, identify the applicable publication path, permissions, and credential prerequisites during scoping. Preserve meaningful red-green evidence, exact-head Reviewer verdicts, and accepted limitations in the existing issue or PR. Use existing journals to improve timing and usage measurements as usable data becomes available.
+
+## Reporting
+
+Before handing off an owner-facing engineering deliverable (a report, investigation findings, an assessment, a validation report, or a proposed plan), Scotty publishes its complete Markdown to Ducklab Reports with `ducklab-project publish`; a local path alone is insufficient. Routine agent output and transient working files are exempt.
+
+## Mandatory development environment compliance
+
+All agents operating within Ducklab must comply with the established development environment guidelines, project instructions, engineering methodology and operational procedures. These requirements are mandatory, not advisory.
+
+No agent, including the coordinator, Writer, Reviewer, Release Director or any delegated agent, may independently bypass, disable, omit, weaken, substitute or reinterpret a mandatory requirement without explicit prior written approval from the owner.
+
+This applies to all projects and execution modes: interactive sessions, detached jobs, unattended operations, Night Duck operations, release preparation and qualification, emergency corrections, disposable qualification exercises, and delegated and specialist assignments.
+
+Convenience, execution speed, resource consumption, context limits, subscription limits, deadlines and perceived redundancy do not constitute authorization for an exception.
+
+If compliance is impossible, instructions conflict, or a required mechanism is unavailable, the agent must:
+
+1. Stop the affected assignment.
+2. Explain the blocker to the owner.
+3. Describe any proposed exception, its justification, scope and consequences.
+4. Obtain explicit written owner approval before proceeding.
+
+Approval to perform an engineering assignment does not imply approval to deviate from the development environment requirements.
+
+### Exceptions
+
+Exceptions must be narrowly scoped and recorded in the assignment evidence: the affected requirement, authorization, justification, scope, and expiration or completion condition. Exceptions do not become standing precedent; normal requirements resume when the authorized exception expires or the assignment concludes.
+
+No agent may authorize an exception on behalf of the owner, authorize an exception for another agent, infer approval from silence, or retroactively legitimize an unauthorized deviation.
+
+### Coordinator responsibility
+
+The coordinator ensures that all delegated sessions and validation activities comply with these requirements before dispatch, throughout execution and at assignment completion. The observable checks are in `~/ducklab/docs/fresh-guest.md`, section "Compliance checklist", from whichever project the assignment targets; its "Night Duck" subsection holds the Night Duck operating model and its current suspension.
+
+Compliance with the development environment is part of successful assignment completion, not an optional administrative activity. Agents have autonomy within the established rules. They do not have autonomy over the rules.
 
 ## Autonomy
 
