@@ -6,15 +6,34 @@ Ducklab is an experimental setup for owner-directed software work with Claude an
 
 [`docs/public-pr-publication.md`](docs/public-pr-publication.md) describes how public-project PRs are authorized for publication.
 
-[`docs/fresh-guest.md`](docs/fresh-guest.md) brings up a fresh, isolated Debian 13 guest from a verified clean image.
+[`docs/fresh-guest.md`](docs/fresh-guest.md) brings up a fresh, isolated Debian 13 guest from a verified clean image. Its [Compliance checklist](docs/fresh-guest.md#compliance-checklist) lists the preflight, during-execution and closeout checks for every assignment, including [Night Duck](docs/fresh-guest.md#night-duck).
 
 [The ddnetmirror v1.0.1 methodology evaluation](docs/methodology-evaluations/2026-11-30-ddnetmirror-v1.0.1.md) is the initial baseline for comparing development cycles.
 
 ## Install on a guest
 
-From the root of this checkout, copy the policy verbatim into both agents' user-level instruction files. This replaces any existing content in those files.
+Install only from the canonical Ducklab checkout `~/ducklab`, and only once it holds the owner-approved landed policy: the `engineering.md` merged to `main` with the owner's approval. A candidate worktree or unmerged branch is never the source. Before the first installation, and again before every recopy or update, verify that baseline against two approved identities, `COMMIT` (the landed full commit SHA) and `POLICY_SHA256` (the SHA-256 of the landed `engineering.md`), both taken from the owner's approval and the integration evidence:
+
+1. **Hosted `main`.** Through the existing authorized read-only GitHub path, confirm protected `main` on `DaphnisDuck/ducklab` is at `COMMIT`. Where the guest has no GitHub access, this runs on the coordinator host; the guest gets no credentials and receives that landed `main` through [Source handover](docs/fresh-guest.md#source-handover).
+
+   ```sh
+   gh api repos/DaphnisDuck/ducklab/branches/main --jq '"\(.protected) \(.commit.sha)"'   # true COMMIT
+   ```
+
+2. **Guest checkout.** Confirm `~/ducklab` is on `main` with a clean working tree, its `HEAD` is `COMMIT`, and its policy bytes hash to `POLICY_SHA256`. These are local reads; the guest fetches and authenticates nothing.
+
+   ```sh
+   git -C ~/ducklab status --short --branch   # one line: ## main, optionally with a tracking suffix (## main...origin/main)
+   git -C ~/ducklab rev-parse HEAD            # COMMIT
+   sha256sum ~/ducklab/engineering.md         # POLICY_SHA256
+   ```
+
+If any value differs, stop and report to the owner before copying.
+
+From `~/ducklab`, copy the policy verbatim into both agents' user-level instruction files. This replaces any existing content in those files.
 
 ```sh
+cd ~/ducklab
 mkdir -p ~/.codex ~/.claude
 cp engineering.md ~/.codex/AGENTS.md
 cp engineering.md ~/.claude/CLAUDE.md
@@ -27,7 +46,7 @@ cmp engineering.md ~/.codex/AGENTS.md
 cmp engineering.md ~/.claude/CLAUDE.md
 ```
 
-Re-run both steps whenever `engineering.md` changes.
+When `engineering.md` changes, re-run the baseline check, then both steps, only after the owner approves and the change lands in `~/ducklab`; a credential-free guest takes it in through [Existing offline guest](docs/fresh-guest.md#existing-offline-guest).
 
 ## Agent settings
 

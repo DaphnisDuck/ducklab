@@ -97,32 +97,137 @@ Stop the guest with `ssh -F STATE/ssh_config ducklab-admin sudo poweroff`. To di
 
 ## Source handover
 
-The guest never fetches this repository and holds no credential for it. The owner fetches the exact candidate on the host and hands over a bundle.
+The guest never fetches this repository and holds no credential for it. The owner fetches on the host and hands over one bundle, `STATE/handover.bundle`, carrying refs with these literal names:
 
-On the host, in `HOST_REPO`, with the owner's own credential:
+- `refs/ducklab/main`, always: the owner-approved landed `main`, at `COMMIT` with `engineering.md` hashing to `POLICY_SHA256` (both from [Install on a guest](../README.md#install-on-a-guest)).
+- `refs/ducklab/candidate`, only when there is a candidate: the candidate branch `BRANCH`, at `SHA`. A **policy-only** bundle carries `refs/ducklab/main` alone.
+
+Expected values come from the owner's approval and the assignment before any command runs: `COMMIT` and `POLICY_SHA256` always; with a candidate also `BRANCH`, `SHA`, and the shell variable `WRITER_WT` (the Writer's linked worktree, an absolute path outside `~/ducklab`; see [Workflow](#clean-guest-acceptance)). `BRANCH` is a branch name other than `main`.
+
+Run every command below in order. On the first command that fails or prints a value other than the expected one, stop: run nothing further, leave the bundle and every `refs/ducklab/*` ref in place, and report to the owner. Cleanup runs only after every expected operation has passed.
+
+On the host, in `HOST_REPO`, with the owner's own credential, after the [Hosted `main`](../README.md#install-on-a-guest) check prints `true COMMIT`, fetch and verify `main`:
 
 ```sh
+git fetch origin "+refs/heads/main:refs/ducklab/main"
+test "$(git rev-parse refs/ducklab/main)" = COMMIT
+test "$(git show refs/ducklab/main:engineering.md | sha256sum | cut -d' ' -f1)" = POLICY_SHA256
+```
+
+Then create the bundle in one of two shapes. Policy-only:
+
+```sh
+git bundle create STATE/handover.bundle refs/ducklab/main
+```
+
+With a candidate:
+
+```sh
+test BRANCH != main && git check-ref-format --branch BRANCH
 git fetch origin "+refs/heads/BRANCH:refs/ducklab/candidate"
 test "$(git rev-parse refs/ducklab/candidate)" = SHA
-git bundle create STATE/candidate.bundle refs/ducklab/candidate
-git update-ref -d refs/ducklab/candidate
-sha256sum STATE/candidate.bundle
-scp -F STATE/ssh_config STATE/candidate.bundle ducklab:
+git bundle create STATE/handover.bundle refs/ducklab/main refs/ducklab/candidate
 ```
 
-On the guest, as `ducklab`:
+Then, for either shape:
 
 ```sh
-sha256sum ~/candidate.bundle      # same value as on the host
-git init -q -b import ~/ducklab && cd ~/ducklab
-git bundle verify ~/candidate.bundle
-git fetch ~/candidate.bundle "refs/ducklab/candidate:refs/heads/BRANCH"
-git switch BRANCH && test "$(git rev-parse HEAD)" = SHA && rm ~/candidate.bundle
+sha256sum STATE/handover.bundle   # BUNDLE_SHA256
+scp -F STATE/ssh_config STATE/handover.bundle ducklab:
+git update-ref -d refs/ducklab/main; git update-ref -d refs/ducklab/candidate
 ```
+
+On the guest, as `ducklab`, every handover runs the same sequence: prepare `~/ducklab` ([Fresh guest](#fresh-guest) or [Existing offline guest](#existing-offline-guest)), [Bundle integrity](#bundle-integrity), [Main import](#main-import), [Candidate import](#candidate-import) when the bundle carries a candidate, then [Cleanup](#cleanup). The guest adds no remote and uses no network for any of it.
+
+### Fresh guest
+
+`~/ducklab` does not exist yet. Initialize it with an unborn `main`:
+
+```sh
+test ! -e ~/ducklab && git init -q -b main ~/ducklab
+```
+
+### Existing offline guest
+
+A landed policy update, a new candidate, or both reach an existing credential-free guest over the same transport and the same sequence. The import waits for a safe idle point: `~/ducklab` is clean on `main` and no `ducklab-*` unit is running.
+
+```sh
+systemctl --user list-units 'ducklab-*'   # no unit running
+git -C ~/ducklab worktree list            # inventory of existing worktrees
+```
+
+`git worktree list` is an inventory of linked worktrees and their branches, not a check for running work; the unit list is that check. If any unit is running, the update waits: existing worktrees, branches and units stay untouched, and `~/ducklab` is never forced or switched.
+
+### Bundle integrity
+
+Before every use of a bundle: its checksum equals the host's `BUNDLE_SHA256`, it verifies, and it lists exactly the refs of its shape and nothing else.
+
+```sh
+test "$(sha256sum ~/handover.bundle | cut -d' ' -f1)" = BUNDLE_SHA256
+git -C ~/ducklab bundle verify ~/handover.bundle
+```
+
+Policy-only:
+
+```sh
+test "$(git bundle list-heads ~/handover.bundle)" = "COMMIT refs/ducklab/main"
+```
+
+With a candidate:
+
+```sh
+test "$(git bundle list-heads ~/handover.bundle)" = "$(printf '%s\n' 'COMMIT refs/ducklab/main' 'SHA refs/ducklab/candidate')"
+```
+
+### Main import
+
+The same landed import serves a newly initialized and an existing guest. It fetches into the temporary ref `refs/ducklab/incoming-main`, never directly into the checked-out `main`, and fast-forwards a clean `main` (an unborn `main` fast-forwards too):
+
+```sh
+cd ~/ducklab
+test -z "$(git for-each-ref refs/ducklab)"          # no leftover from a stopped run
+test "$(git symbolic-ref HEAD)" = refs/heads/main
+test -z "$(git status --porcelain)"
+git fetch ~/handover.bundle "refs/ducklab/main:refs/ducklab/incoming-main"
+test "$(git rev-parse refs/ducklab/incoming-main)" = COMMIT
+test "$(git show refs/ducklab/incoming-main:engineering.md | sha256sum | cut -d' ' -f1)" = POLICY_SHA256
+git merge --ff-only refs/ducklab/incoming-main
+test "$(git rev-parse HEAD)" = COMMIT
+test "$(sha256sum engineering.md | cut -d' ' -f1)" = POLICY_SHA256
+```
+
+A leftover `refs/ducklab/*` ref means an earlier run stopped; it is the owner's to inspect. `~/ducklab` stays the clean canonical `main` that [Install on a guest](../README.md#install-on-a-guest) copies from; policy is installed only from there.
+
+### Candidate import
+
+For either guest, after Main import has passed and only when the bundle carries a candidate. `BRANCH` lives only in `WRITER_WT`. The import creates a new assignment branch and a new worktree; it stops instead of reusing or replacing an existing branch `BRANCH` or an existing path `WRITER_WT`:
+
+```sh
+cd ~/ducklab
+test BRANCH != main && git check-ref-format --branch BRANCH
+test -z "$(git for-each-ref refs/heads/BRANCH)"    # BRANCH does not exist yet
+test ! -e "$WRITER_WT"
+git fetch ~/handover.bundle "refs/ducklab/candidate:refs/heads/BRANCH"
+git worktree add "$WRITER_WT" BRANCH
+test "$(git -C "$WRITER_WT" rev-parse HEAD)" = SHA
+test "$(git -C "$WRITER_WT" rev-parse --path-format=absolute --git-common-dir)" = "$HOME/ducklab/.git"
+```
+
+The last `test` confirms `WRITER_WT` shares `~/ducklab`'s common Git directory. Assignment activity for `BRANCH` (the Writer unit, `git -C "$WRITER_WT"` commands, the result bundle) runs in `WRITER_WT`.
+
+### Cleanup
+
+Only after Main import and, where the bundle carries a candidate, Candidate import have passed:
+
+```sh
+git -C ~/ducklab update-ref -d refs/ducklab/incoming-main && rm ~/handover.bundle
+```
+
+Then run [Install on a guest](../README.md#install-on-a-guest) from its baseline check before copying.
 
 ### Publishing a result
 
-Work leaves the same way, and only after the owner explicitly authorizes publishing that exact `SHA` (independently reviewed). In the guest, `git bundle create ~/result.bundle refs/heads/BRANCH`. Then on the host, in `HOST_REPO`, with the owner's own credential:
+Work leaves the same way, and only after the owner explicitly authorizes publishing that exact `SHA` (independently reviewed). In the guest, `git -C "$WRITER_WT" bundle create ~/result.bundle refs/heads/BRANCH`. Then on the host, in `HOST_REPO`, with the owner's own credential:
 
 ```sh
 scp -F STATE/ssh_config ducklab:result.bundle STATE/
@@ -224,7 +329,7 @@ Record each result on the tracking issue.
 - `findmnt -t 9p,virtiofs` prints nothing; `echo "${SSH_AUTH_SOCK:-none}"` prints `none`.
 - With egress down, `curl -sS -m 5 https://deb.debian.org/` fails. With egress up it succeeds, `curl -sS -m 5 https://example.com/` is refused by the proxy, and `curl -sS -m 5 --noproxy '*' https://deb.debian.org/` fails.
 - `sanity` passes; `systemctl is-enabled unattended-upgrades` prints `enabled`.
-- `cmp engineering.md ~/.claude/CLAUDE.md` and `cmp engineering.md ~/.codex/AGENTS.md` print nothing; `claude auth status` and `codex login status` report signed in.
+- `cmp ~/ducklab/engineering.md ~/.claude/CLAUDE.md` and `cmp ~/ducklab/engineering.md ~/.codex/AGENTS.md` print nothing; `claude auth status` and `codex login status` report signed in.
 
 **Workflow**, as `ducklab`, on a real assignment. Paths are absolute. Handoffs live in `HANDOFFS=$HOME/handoffs/ISSUE`, outside every worktree; the Writer works in `WRITER_WT` and the Reviewer in `REVIEW_WT`, both worktrees of `~/ducklab`.
 
@@ -247,7 +352,7 @@ Both roles run as detached user services with the same Claude command:
        --settings '{"enabledPlugins":{"mattpocock-skills@mattpocock":true}}'
    ```
 
-   Evidence: `systemctl --user status ducklab-writer-ISSUE`; `systemctl --user show ducklab-writer-ISSUE -p Environment` listing `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1`; `journalctl --user -u ducklab-writer-ISSUE` holding the result and its `session_id`.
+   Evidence: `systemctl --user status ducklab-writer-ISSUE`; `systemctl --user show ducklab-writer-ISSUE -p Environment` listing `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1`; `journalctl --user -u ducklab-writer-ISSUE` holding the result and its `session_id`. That journal yields the `session_id` only on exit, so enroll each role, Writer and Reviewer, while it runs through [Live enrollment](#live-enrollment).
 2. **Reconnect.** Close every interactive SSH session (keep egress up), reconnect, and show the unit still running or finished with its journal intact.
 3. **Fresh Reviewer.** Scotty writes `$HANDOFFS/reviewer.md` from the assignment or spec and the exact `SHA` only: no Writer conversation, transcript, output or memory. Then `git -C ~/ducklab worktree add --detach "$REVIEW_WT" SHA`, and start `ducklab-reviewer-ISSUE` with the Writer's command, changing only the unit name, `--working-directory "$REVIEW_WT"` and `StandardInput=file:"$HANDOFFS/reviewer.md"`; never `--resume`, `--continue` or `--fork-session`. Evidence: a `session_id` different from the Writer's; the unit's `Environment` listing `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1`; `git -C "$REVIEW_WT" rev-parse HEAD` equal to `SHA` with `git -C "$REVIEW_WT" status --porcelain` empty.
 4. **PR head.** The PR's head equals the reviewed `SHA`: for public projects, the preflight and verify checks in [`public-pr-publication.md`](public-pr-publication.md); for this repository, the `gh pr view` check in [Publishing a result](#publishing-a-result).
@@ -260,6 +365,60 @@ Both roles run as detached user services with the same Claude command:
    ```
 
    Expected: `Linger=yes`, `State=lingering` and `active` (the user manager is up with nobody logged in), and the Writer's last lines from the previous boot. Use the `_SYSTEMD_USER_UNIT=` match: `--user-unit` returned nothing for root in a live guest. Then reconnect against the same pinned key, restart egress, and run `sanity`, proving the environment comes back from `environment.d` alone.
+
+### Live enrollment
+
+Applies to both roles, the Writer in `WRITER_WT` and the Reviewer in `REVIEW_WT`, with `ACTOR` naming the role, as soon as its unit starts. Each role has its own unique linked handoff worktree, which makes its transcript identifiable:
+
+1. Find the newly written original native JSONL under `~/.claude/projects`, in the directory corresponding to that role's worktree.
+2. Confirm its first recorded `cwd` equals that worktree's absolute path.
+3. Take the session UUID from its filename (`UUID.jsonl`) and run `ducklab-project --project NAME agent-output enroll ISSUE ACTOR UUID`.
+4. Confirm the enrollment is live: `ducklab-project --project NAME agent-output list` shows it and Agent Output shows the session's activity as it happens.
+
+Done when both roles' sessions appear live. The original JSONL and its first recorded `cwd` can trail the unit's start: while `systemctl --user is-active` reports the unit `active`, recheck steps 1 and 2 for up to 60 seconds. After that bounded wait, if no JSONL or `cwd` has appeared, more than one JSONL matches, the recorded `cwd` differs, or discovery or enrollment fails, stop the affected assignment and report to Scotty and the owner. The unit's Claude command and flags stay as written above.
+
+## Compliance checklist
+
+The observable checks behind [Mandatory development environment compliance](../engineering.md#mandatory-development-environment-compliance). Scotty runs them for every assignment and execution mode. A check that cannot pass stops the assignment for the owner's decision.
+
+**Preflight**, before dispatch:
+
+- `cmp ~/ducklab/engineering.md ~/.claude/CLAUDE.md` and `cmp ~/ducklab/engineering.md ~/.codex/AGENTS.md` print nothing, whichever project the assignment targets: the canonical Ducklab checkout `~/ducklab` is the reference. `sha256sum ~/ducklab/engineering.md` prints the `POLICY_SHA256` in the approved deployment receipt (the owner's approval and integration evidence for [Install on a guest](../README.md#install-on-a-guest)). The runtime copies are installed from it only after the owner approves integrating that policy; an unapproved candidate worktree is never their source.
+- The work runs under the project's standard identity: its primary checkout `~/NAME` or a linked worktree of it, with `--project NAME` where a command takes it.
+- Agents launch with [Agent settings](../README.md#agent-settings) and, for detached roles, the [Workflow](#clean-guest-acceptance) command, including the enabled project skills.
+- The handoff states the scope and any owner-approved exception with its record: requirement, authorization, justification, scope, and expiration or completion condition.
+
+**During execution:**
+
+- Each Writer and Reviewer session is enrolled while it runs through [Live enrollment](#live-enrollment) (`ducklab-project --project NAME agent-output enroll ISSUE ACTOR UUID`); `ducklab-project agent-output list` shows it, and Agent Output shows its activity as it happens.
+- Every build and test runs through [`ducklab-project log`](build-and-test.md) and appears in Build & Test as it runs.
+- The Writer and Reviewer have distinct `session_id`s; each review round starts a fresh Reviewer.
+- Original transcripts stay where the agent wrote them, unedited.
+
+**Closeout:**
+
+- The Reviewer's verdict names the exact head `SHA` and is recorded in the assignment evidence and Reports. Where the owner has authorized publication, it is also recorded in the applicable issue or PR; a private candidate's assignment material stays private.
+- Every owner-facing deliverable is in Reports (`ducklab-project publish`); `ducklab-project reports` lists it.
+- Each exception is recorded as closed or expired in the assignment evidence.
+- Transcripts, Build & Test records and Reports are preserved for the owner.
+
+### Night Duck
+
+Night Duck is an unattended operating mode of this standard environment, not a separate methodology or environment. One environment. One methodology. Two operating modes.
+
+It runs as though the owner were present and observing: the full [Compliance checklist](#compliance-checklist) applies, with Agent Output and Build & Test receiving activity as it occurs, durable Reports updates published as work progresses, and the transcripts, validation records and Reports preserved for the owner's morning inspection. What distinguishes it:
+
+- Preapproved batch assignments, planned with G-Dawg and dispatched through Scotty.
+- Unattended execution within Ducklab.
+- The existing qualified subscription-limit recovery mechanism.
+- A hard execution cutoff.
+- A consolidated morning handoff, reviewed by the owner, in addition to the Reports updates published during the run.
+
+No separate ChatGPT/Codex project or parallel environment is needed; existing useful Night Duck capabilities stay.
+
+Earlier Night Duck authorizations, whether the owner gave them at the design level or for a batch, stand as historical authorization for the particular choices the owner approved, in the runs they covered. Assessment of earlier runs distinguishes three cases: approaches the owner previously authorized, departures the owner never authorized, and cases whose authorization is genuinely uncertain. Historical authorization supplies no ongoing exception: future Night Duck operation follows the model above and the suspension below.
+
+**Status: suspended.** The Night Duck III dispatch mechanism is not reused until it is reconciled with this workflow and independently qualified. No Night Duck operation starts until the owner has reviewed, seen demonstrated and accepted the compliant execution procedure. That qualification must show unattended execution keeps the same operational visibility and engineering discipline as normal Ducklab execution, with the existing quota and cutoff safeguards intact. Where Night Duck cannot meet a mandatory requirement with existing qualified mechanisms, Scotty reports the conflict for owner disposition.
 
 ## Live status
 
