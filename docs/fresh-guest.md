@@ -404,21 +404,7 @@ The observable checks behind [Mandatory development environment compliance](../e
 
 ### Night Duck
 
-Night Duck is an unattended operating mode of this standard environment, not a separate methodology or environment. One environment. One methodology. Two operating modes.
-
-It runs as though the owner were present and observing: the full [Compliance checklist](#compliance-checklist) applies, with Agent Output and Build & Test receiving activity as it occurs, durable Reports updates published as work progresses, and the transcripts, validation records and Reports preserved for the owner's morning inspection. What distinguishes it:
-
-- Preapproved batch assignments, planned with G-Dawg and dispatched through Scotty.
-- Unattended execution within Ducklab.
-- The existing qualified subscription-limit recovery mechanism.
-- A hard execution cutoff.
-- A consolidated morning handoff, reviewed by the owner, in addition to the Reports updates published during the run.
-
-No separate ChatGPT/Codex project or parallel environment is needed; existing useful Night Duck capabilities stay.
-
-Earlier Night Duck authorizations, whether the owner gave them at the design level or for a batch, stand as historical authorization for the particular choices the owner approved, in the runs they covered. Assessment of earlier runs distinguishes three cases: approaches the owner previously authorized, departures the owner never authorized, and cases whose authorization is genuinely uncertain. Historical authorization supplies no ongoing exception: future Night Duck operation follows the model above and the suspension below.
-
-**Status: suspended.** The Night Duck III dispatch mechanism is not reused until it is reconciled with this workflow and independently qualified. No Night Duck operation starts until the owner has reviewed, seen demonstrated and accepted the compliant execution procedure. That qualification must show unattended execution keeps the same operational visibility and engineering discipline as normal Ducklab execution, with the existing quota and cutoff safeguards intact. Where Night Duck cannot meet a mandatory requirement with existing qualified mechanisms, Scotty reports the conflict for owner disposition.
+Defined in the shared policy: [Night Duck](../engineering.md#night-duck).
 
 ## Live status
 

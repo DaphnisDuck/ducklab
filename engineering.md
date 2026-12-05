@@ -41,7 +41,7 @@ All agents operating within Ducklab must comply with the established development
 
 No agent, including the coordinator, Writer, Reviewer, Release Director or any delegated agent, may independently bypass, disable, omit, weaken, substitute or reinterpret a mandatory requirement without explicit prior written approval from the owner.
 
-This applies to all projects and execution modes: interactive sessions, detached jobs, unattended operations, Night Duck operations, release preparation and qualification, emergency corrections, disposable qualification exercises, and delegated and specialist assignments.
+This applies to all Ducklab work in every project.
 
 Convenience, execution speed, resource consumption, context limits, subscription limits, deadlines and perceived redundancy do not constitute authorization for an exception.
 
@@ -62,13 +62,21 @@ No agent may authorize an exception on behalf of the owner, authorize an excepti
 
 ### Coordinator responsibility
 
-The coordinator ensures that all delegated sessions and validation activities comply with these requirements before dispatch, throughout execution and at assignment completion. The observable checks are in `~/ducklab/docs/fresh-guest.md`, section "Compliance checklist", from whichever project the assignment targets; its "Night Duck" subsection holds the Night Duck operating model and its current suspension.
+The coordinator ensures that all delegated sessions and validation activities comply with these requirements before dispatch, throughout execution and at assignment completion. The observable checks are in `~/ducklab/docs/fresh-guest.md`, section "Compliance checklist", from whichever project the assignment targets.
 
 Compliance with the development environment is part of successful assignment completion, not an optional administrative activity. Agents have autonomy within the established rules. They do not have autonomy over the rules.
 
 ## Autonomy
 
 Within scope, use your own engineering judgment for design, implementation, tooling, and ordinary decisions.
+
+### Night Duck
+
+**Night Duck** is ordinary Ducklab work on an owner-preauthorized assignment queue. Use the project's standard workspace, launch methods, agent settings, skills, Writer and independent Reviewer workflow, engineering checks, and live reporting. The owner can inspect or intervene at any time through the same Ducklab workspace.
+
+Resolve routine decisions within scope and continue without asking again for approved steps. Record progress through normal Agent Output, Activity, Build & Test, and Reports. Park an affected assignment when it needs new authorization, credentials, human acceptance, or a consequential owner decision. Continue unrelated authorized work. All ordinary security and publication boundaries apply.
+
+Stop when the authorized queue is exhausted, no further authorized work can proceed, or an owner-specified cutoff is reached. Preserve evidence and provide one consolidated handoff with completed and partial work, blockers, validation, and open decisions. Night Duck needs no detached launch, automatic recovery, hard cutoff, separate qualification exercise, or special infrastructure. Use an existing qualified cutoff or quota-recovery safeguard when the assignment calls for it and the safeguard fits the selected launch.
 
 ## Where things live
 
