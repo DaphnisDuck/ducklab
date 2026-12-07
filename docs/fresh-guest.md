@@ -243,7 +243,7 @@ test "$(git rev-parse refs/ducklab/result)" = SHA &&
 git update-ref -d refs/ducklab/result; rm -f STATE/result.bundle
 ```
 
-Expected last output: `true  BASE  SHA` (tab-separated). The push is never forced: a remote `BRANCH` that is not an ancestor of `SHA` rejects it. Any failed check stops before the next command; the last line cleans up either way. Report the PR link and that line to Scotty. Merging stays with [`engineering.md`](../engineering.md), run on the host.
+Expected last output: `true  BASE  SHA` (tab-separated). Then read the published commit identities back per the [attribution preflight](../engineering.md#owner-attribution). The push is never forced: a remote `BRANCH` that is not an ancestor of `SHA` rejects it. Any failed check stops before the next command; the last line cleans up either way. Report the PR link and that line to Scotty. Merging stays with [`engineering.md`](../engineering.md), run on the host.
 
 ## Vendor artifacts
 

@@ -23,7 +23,7 @@ Across Duck projects, owner attribution in development and publication materials
 
 **Attribution preflight**, before any external publication (push, PR, merge, release, tag, report or artifact leaving the host), check what the publication introduces, as applicable:
 
-- Git author and committer name and email of each introduced commit (`git log --format='%an <%ae> | %cn <%ce>' BASE..SHA`) and the tagger of any new tag.
+- Introduced Git metadata: each introduced commit's author and committer name and email, message title and body, and `Co-authored-by` and `Signed-off-by` trailers (`git log --format='%an <%ae> | %cn <%ce>%n%B' BASE..SHA`), and any new tag's tagger and annotation text (`git cat-file tag TAG`). Check this locally without printing a raw matching identity into logs, Reports or other evidence; keep only a sanitized receipt (the range or tag, the fields checked, and pass or a sanitized location).
 - The candidate tree: owner-authored copyright and license notices, manifest and listing metadata, docs, comments and examples.
 - The final issue, PR and release copy, reports, screenshots and attached artifacts, including metadata reconstructible from them.
 
