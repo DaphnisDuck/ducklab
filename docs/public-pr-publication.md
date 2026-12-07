@@ -23,9 +23,9 @@ Private repositories, other owners' repositories, owner credentials, tags, merge
 
 1. **Review.** A fresh, independent Reviewer approved the exact head commit `SHA`.
 2. **Authorization.** The owner authorized publication for this target. Publication runs only within that authorization.
-3. **Preflight.** The credential identifies the expected bot account. The upstream is public and belongs to the expected owner. The fork is the bot's fork of that upstream. The fork branch head equals `SHA`. No open PR already exists for the branch.
+3. **Preflight.** The credential identifies the expected bot account. The upstream is public and belongs to the expected owner. The fork is the bot's fork of that upstream. The fork branch head equals `SHA`. No open PR already exists for the branch. The commits `BASE..SHA` and the final PR title and body pass the [attribution preflight](../engineering.md#owner-attribution).
 4. **Publish.** The coordinator opens the PR from the fork branch to the upstream base branch.
-5. **Verify.** GitHub cannot pin the head commit at creation. So the coordinator reads the new PR back and confirms its author, base and head `SHA`.
+5. **Verify.** GitHub cannot pin the head commit at creation. So the coordinator reads the new PR back and confirms its author, base and head `SHA`, and the published commit identities.
 
 Any failed check stops publication. The coordinator then reports to the owner.
 
