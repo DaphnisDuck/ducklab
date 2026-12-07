@@ -227,7 +227,7 @@ Then run [Install on a guest](../README.md#install-on-a-guest) from its baseline
 
 ### Publishing a result
 
-Work leaves the same way, and only after the owner explicitly authorizes publishing that exact `SHA` (independently reviewed). In the guest, `git -C "$WRITER_WT" bundle create ~/result.bundle refs/heads/BRANCH`. Then on the host, in `HOST_REPO`, with the owner's own credential:
+Work leaves the same way, and only after the owner explicitly authorizes publishing that exact `SHA` (independently reviewed) and `BASE..SHA`, `TITLE` and `BODY_FILE` pass the [attribution preflight](../engineering.md#owner-attribution). In the guest, `git -C "$WRITER_WT" bundle create ~/result.bundle refs/heads/BRANCH`. Then on the host, in `HOST_REPO`, with the owner's own credential:
 
 ```sh
 scp -F STATE/ssh_config ducklab:result.bundle STATE/
@@ -399,6 +399,7 @@ The observable checks behind [Mandatory development environment compliance](../e
 
 - The Reviewer's verdict names the exact head `SHA` and is recorded in the assignment evidence and Reports. Where the owner has authorized publication, it is also recorded in the applicable issue or PR; a private candidate's assignment material stays private.
 - Every owner-facing deliverable is in Reports (`ducklab-project publish`); `ducklab-project reports` lists it.
+- Every external publication, merge and release passed the [attribution preflight](../engineering.md#owner-attribution), with emitted identities read back; each existing disclosure found is recorded at a sanitized location awaiting the owner's remediation decision.
 - Each exception is recorded as closed or expired in the assignment evidence.
 - Transcripts, Build & Test records and Reports are preserved for the owner.
 

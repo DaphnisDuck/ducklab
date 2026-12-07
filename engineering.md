@@ -15,7 +15,19 @@ Every review round, including each round after Writer corrections, runs in a fre
 
 ## Merging
 
-Scotty executes an individual merge only after the owner explicitly authorizes it. Before executing, Scotty verifies that the PR's current full head SHA matches the commit that was independently reviewed and owner-approved, and that all required CI checks have passed. Scotty merges with the native expected-head check (`gh pr merge --match-head-commit <sha>`) within branch protections, never bypassing them, then verifies the resulting merge. If the head differs or any requirement prevents the merge, Scotty stops and reports to the owner.
+Scotty executes an individual merge only after the owner explicitly authorizes it. Before executing, Scotty verifies that the PR's current full head SHA matches the commit that was independently reviewed and owner-approved, that the [attribution preflight](#owner-attribution) passed for it, and that all required CI checks have passed. Scotty merges with the native expected-head check (`gh pr merge --match-head-commit <sha>`) within branch protections, never bypassing them, then verifies the resulting merge. If the head differs or any requirement prevents the merge, Scotty stops and reports to the owner.
+
+## Owner attribution
+
+Across Duck projects, owner attribution in development and publication materials, including private engineering reports, is `DaphnisDuck`. In instructions, *owner* is a role label. Owner Git actions that need an email use the owner-approved privacy-preserving email. The owner's private identity, and any search terms that match it, stay out of every repository and agent material. Agents, bots and third-party contributors keep truthful credit as themselves; their authorship stays theirs. Credentials, Git defaults and existing history stay as they are.
+
+**Attribution preflight**, before any external publication (push, PR, merge, release, tag, report or artifact leaving the host), check what the publication introduces, as applicable:
+
+- Git author and committer name and email of each introduced commit (`git log --format='%an <%ae> | %cn <%ce>' BASE..SHA`) and the tagger of any new tag.
+- The candidate tree: owner-authored copyright and license notices, manifest and listing metadata, docs, comments and examples.
+- The final issue, PR and release copy, reports, screenshots and attached artifacts, including metadata reconstructible from them.
+
+After publishing, read the emitted identity back from the published result. Scope is the introduced metadata and material; unrelated history and artifacts are not a new release blocker. For an existing disclosure, record a sanitized location (path, commit or URL only) and obtain the owner's approval before any remediation. A failed check stops publication for the owner's decision. Authorization, publication and the Writer/Reviewer workflow are otherwise unchanged.
 
 ## Reasoning effort
 
