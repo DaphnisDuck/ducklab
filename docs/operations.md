@@ -109,7 +109,7 @@ Removal is demonstrably safe only when all three checks pass:
 - **Ownership**: the item belongs to your assignment or to closed work, and no running session, unit or guest is using it.
 - **References**: nothing else points at it. Check the following:
   - A worktree's exact head is in `main` or matches the head of a merged PR.
-  - A branch's tip is reachable from `main` (`git merge-base --is-ancestor BRANCH main`), or each commit it adds is verifiably preserved elsewhere, for example as squashed content already in `main` or in another kept ref. A merged PR alone does not prove this, because the branch may carry later or unique commits. No other ref, worktree, open PR, workflow or receipt depends on the branch.
+  - A branch's current exact tip is both integrated and preserved. Integrated: the tip is in `main`, or its whole change was checked against `main`; squashed content shows integration only and preserves none of the branch's commits. Preserved: every commit is reachable from `main` (`git merge-base --is-ancestor BRANCH main`) or from a durable ref kept for an independent reason, not the branch itself, another ref being retired, or a reflog. A merged PR alone proves neither, because the branch may carry later or unique commits. No other ref, worktree, open PR, workflow or receipt depends on the branch.
   - The disk is not a backing file for another image (`qemu-img info --backing-chain`) and is not referenced by any guest definition.
   - No handoff, Report or recovery record cites the item as the copy to keep.
 - **Unique state**: removing it loses nothing. Check for all of these:
@@ -119,22 +119,22 @@ Removal is demonstrably safe only when all three checks pass:
   - commits that exist nowhere else
   - active checkpoints
   - original session transcripts
-  - evidence or recovery material that exists in only one copy, unless it is a regenerable artifact whose durable evidence is recorded (see the table)
+  - evidence or recovery material that exists in only one copy
 
-When any check is uncertain, or the deletion would be irreversible and might lose unique state, keep the item. Record where it is in sanitized form, and ask the owner. Use native removal: `git worktree remove` without `--force`, `git worktree prune`, `git branch -d` (if it refuses, keep the branch and ask the owner), the toolchain's own cache commands (for example, `go clean -cache` and `apt-get clean`), and the hypervisor's own undefine and volume commands.
+When any check is uncertain, or the deletion would be irreversible and might lose unique state, keep the item. Record where it is in sanitized form, and ask the owner. Use native removal: `git worktree remove` without `--force`, `git worktree prune`, `git branch -d` as a final native check (if it refuses, keep the ref and ask the owner), the toolchain's own cache commands (for example, `go clean -cache` and `apt-get clean`), and the hypervisor's own undefine and volume commands.
 
 ### What to keep and what to remove
 
 | Item | Remove after the checks | Keep |
 | --- | --- | --- |
 | Worktrees | Clean, registered worktrees whose exact head is merged. | Unmerged, dirty, interrupted or unpublished work, and any worktree an active session uses. |
-| Branches | Redundant merged local branch refs that pass the branch check. A hosted branch only where the assignment's existing authorization already covers that remote action; this policy grants none. | Protected, default, release and active branches, and branches with unique or unmerged commits, an open PR, a dependent ref, worktree or workflow, or a recovery role. |
+| Branches | Redundant merged local branch refs that pass the branch check. A hosted branch only where the assignment's existing authorization already covers that remote action; this guidance grants none. | Protected, default, release and active branches, and branches with unique, unmerged or newer commits, an open PR, a dependent ref, worktree or workflow, or a recovery role. |
 | Build and dependency caches | Per-run and assignment-private caches, and cache copies inside handoffs. | Shared reusable caches that speed up later work. Trim them with native commands when space requires it. |
 | Temporary VM disks and media | Disposable guests and their overlays, seeds, ISOs and staging copies, at retirement. | Base images that still back something, and any image a persistent guest needs. |
 | Scratch and test environments | Throwaway directories, containers and test homes, once their results are recorded. | An environment needed to reproduce an open finding. |
 | Incoming payloads | Staged payloads once either a verified successful import or validation, or an independently verified identical retained copy, shows they are no longer needed. For example, a Git bundle is disposable after its import checks pass. The bundle file and the imported Git objects do not need to be byte-identical. | Payloads whose provenance or use is uncertain. |
 | Handoff artifacts | Duplicate copies of reproducible material, such as full environments, caches and rebuilt binaries. | The meaningful handoff itself, which should be compact evidence rather than a copied environment. |
-| Generated fixtures, recordings and diagnostics | Regenerable output once durable evidence for its run, finding, acceptance or review is recorded. Evidence is sufficient when it names the exact source (commit or artifact digest), the inputs and procedure that regenerate the output, and the meaningful result, as applicable. | Irreplaceable raw output, the only evidence of a result that cannot be reproduced, original sessions, review and acceptance evidence, and recovery assets. |
+| Generated fixtures, recordings and diagnostics | Regenerable artifacts once separate durable evidence for their run, finding, acceptance or review is recorded. The artifact is disposable output, not that evidence. Evidence is sufficient when it names the exact source (commit or artifact digest), the inputs and procedure that regenerate the output, and the meaningful result, as applicable. | Any artifact that itself carries unique evidence or has a recovery role, irreplaceable raw output, the only evidence of a result that cannot be reproduced, original sessions, review and acceptance evidence, and recovery assets. |
 | Recovery assets | Superseded generations, overlays and staging copies, only with the owner's approval (see below). | Verified current backup generations, the inventory and recovery configuration, and every asset a recovery path still depends on. |
 
 Always keep the following:
