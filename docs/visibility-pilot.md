@@ -100,7 +100,7 @@ The ledger, not any viewer's memory, decides what is new. Each record is keyed b
 | The same key twice in one snapshot with different content, not yet retained | `rejected … ambiguous`; neither is retained |
 | A retained key arrives again with different content | `conflict`; the retained record stands |
 | Another request, or another ACK, for an exchange that already has one retained, under a different native ID (in the same snapshot or a later one) | `duplicate` if the same sender, text and reference; otherwise `conflict`. Either way it is not retained, and the first record and its native IDs stand. Each exchange retains at most one request and one ACK. An ACK must reference that retained request. |
-| A viewer restarts or reopens, or `pilot show` runs again | Every retained record is shown exactly once. This is normal replay of the single retained record, not a duplicate. A reader also skips any later ledger line that repeats a native key or an exchange's request or ACK. |
+| A viewer restarts or reopens, or `pilot show` runs again | Every retained record is shown exactly once. This is normal replay of the single retained record, not a duplicate. A reader also skips any later ledger line that repeats a native key or an exchange's request or ACK. It skips a malformed line, and an ACK that doesn't reference its exchange's retained request from the other thread. A skipped ACK leaves the exchange's ACK slot free. |
 
 Ingest holds an exclusive lock and appends only whole lines. If a crash leaves a torn last line, it is skipped and never joined to a later record.
 

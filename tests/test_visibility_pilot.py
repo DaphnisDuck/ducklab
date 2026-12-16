@@ -240,6 +240,30 @@ class PilotTest(unittest.TestCase):
             for text in ("Different request", "ACK copy", "Second ACK", "wrong direction", "late copy"):
                 self.assertNotIn(text, shown)
 
+    def test_retained_ack_must_reference_the_retained_first_request(self):
+        # The observed legacy ledger: request h1, a suppressed copy h1b, and an ACK of the hidden copy.
+        self.fixture.deliver([self.handoff(SCOTTY, "s1", "h1", "G-Dawg", "Please assess")])
+        self.fixture.ingest()
+        ledger = self.fixture.pilot / "ledger.jsonl"
+        request = json.loads(ledger.read_text().splitlines()[0])
+        ack = dict(request, thread=GDAWG, turn="g1", item="a1", at=utc(2), text="ACK of the hidden copy",
+                   handoff=dict(kind="ack", exchange="DL9-11-COMMS-01", to="Scotty", ref=[SCOTTY, "s1", "h1b"]))
+        malformed = dict(ack, item="a0", text="malformed ACK", handoff=dict(ack["handoff"], ref=[SCOTTY, "s1"]))
+        with ledger.open("a") as file:
+            for record in (dict(request, item="h1b"), ack, malformed):
+                file.write(json.dumps(record) + "\n")
+        self.fixture.deliver([self.ack(GDAWG, "g2", "a2", "Scotty", dict(thread=SCOTTY, turn="s1", item="h1"),
+                                       "ACK DL9-11-COMMS-01", 3)], captured=utc(40))
+        self.assertIn("accepted 1", self.fixture.ingest().stdout)
+        for shown in (self.fixture.show(), self.fixture.show()):
+            self.assertEqual(shown.count("Handoff  "), 1)
+            self.assertEqual(shown.count("ACK  "), 1)
+            self.assertIn("re s1/h1\n", shown)
+            self.assertIn("ACK DL9-11-COMMS-01", shown)
+            self.assertNotIn("hidden copy", shown)
+            self.assertNotIn("malformed ACK", shown)
+            self.assertLess(shown.index("Please assess"), shown.index("ACK DL9-11-COMMS-01"))
+
     def test_ack_may_reference_a_request_retained_from_an_earlier_snapshot(self):
         self.fixture.deliver([self.handoff(SCOTTY, "s1", "h1", "G-Dawg", "Request")])
         self.fixture.ingest()

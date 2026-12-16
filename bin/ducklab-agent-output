@@ -746,23 +746,31 @@ class Pilot:
         An unfinished or unreadable line (such as one torn by a crash) is skipped.
         """
         raw = read_private(self.ledger, 64 * 1024 * 1024) or b""
-        records, exchanges = {}, set()
+        records, exchanges = {}, {}
         for line in raw.split(b"\n")[:-1]:
             try:
                 record = json.loads(line)
             except ValueError:
                 continue
             identity = raw_key(record)
-            if identity is not None and record["thread"] in self.labels and isinstance(record.get("text"), str) \
-                    and utc_time(record.get("at")) and well_formed(record.get("handoff")) and identity not in records \
-                    and logical(record) not in exchanges:
-                if record.get("handoff"):
-                    exchanges.add(logical(record))
-                # Labels always come from the current binding, never from stored or inbound text.
-                record["source"] = self.labels[record["thread"]]
-                if record["handoff"]:
-                    record["handoff"]["to"] = next(label for label in self.labels.values() if label != record["source"])
-                records[identity] = record
+            if identity is None or record["thread"] not in self.labels or not isinstance(record.get("text"), str) \
+                    or not utc_time(record.get("at")) or not isinstance(record.get("digest"), str) \
+                    or not well_formed(record.get("handoff")) or identity in records \
+                    or logical(record) in exchanges:
+                continue
+            handoff = record.get("handoff")
+            if handoff and handoff["kind"] == "ack":
+                # Kept only for the retained first request of its exchange, sent by the other thread;
+                # a skipped ACK does not take the exchange's ACK slot.
+                request = exchanges.get((handoff["exchange"], "request"))
+                if request is None or tuple(handoff["ref"]) != key(request) or request["thread"] == record["thread"]:
+                    continue
+            # Labels always come from the current binding, never from stored or inbound text.
+            record["source"] = self.labels[record["thread"]]
+            if handoff:
+                handoff["to"] = next(label for label in self.labels.values() if label != record["source"])
+                exchanges[logical(record)] = record
+            records[identity] = record
         return list(records.values())
 
     def ingest(self):
