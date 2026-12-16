@@ -38,6 +38,10 @@ if rest[0] != "ducklab" or mode == "fail":
     sys.exit(255)
 if mode == "hang":
     time.sleep(60)
+if mode == "revoke":  # the owner revokes every approval while this fetch is in flight
+    approvals = os.path.join(os.environ["HOME"], ".config/ducklab/report-stage.json")
+    with open(approvals, "w") as file:
+        file.write('{{"schema": "ducklab.report-approvals.v1", "ssh_alias": "ducklab", "approved": []}}')
 if mode == "flood":
     while True:
         sys.stdout.write("x" * 65536)
@@ -284,6 +288,18 @@ class StageTest(unittest.TestCase):
                 self.assertIn(f"{PROJECT}/{REPORT}: {reason}", result.stderr)
                 self.assertEqual(self.station.staged_json()["projects"], {})
                 self.assertNotIn("quietly", self.station.staged.read_text())
+
+    def test_approvals_changed_during_fetch_publish_no_fetched_body(self):
+        self.station.approve((PROJECT, REPORT, self.digest))
+        self.station.mode("revoke")
+        result = self.station.refresh(check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("approvals changed during refresh", result.stderr)
+        self.assertNotIn("Parked cleanly", result.stderr)
+        staged = self.station.staged_json()
+        self.assertEqual((staged["status"], staged["projects"]), ("withheld", {}))
+        self.assertNotIn("Parked cleanly", self.station.staged.read_text())
+        self.assertRefused(self.station.lookup(PROJECT, REPORT, check=False), f"no approved report {PROJECT}/{REPORT}")
 
     def test_linked_destination_and_concurrent_refresh_are_refused_without_writing(self):
         self.station.approve((PROJECT, REPORT, self.digest))

@@ -323,7 +323,9 @@ def locked_refresh(approvals_path, staged_path, timeout):
 
     An approved report whose fetch fails keeps its previously verified entry only if that entry has the
     same project, ID and approved digest; its checked_at then shows its age. Anything no longer approved,
-    or approved under another digest, is dropped even when every fetch fails.
+    or approved under another digest, is dropped even when every fetch fails. The approvals file is read
+    again just before publication; if its bytes changed or it became unreadable or invalid, this run
+    publishes the withheld view instead of anything it fetched.
     """
     try:
         alias, approved, approvals_digest = load_approvals(approvals_path)
@@ -344,6 +346,13 @@ def locked_refresh(approvals_path, staged_path, timeout):
             if entry is None or entry["sha256"] != digest:
                 continue
         projects.setdefault(project, {})[identifier] = entry
+    try:  # an owner edit during the fetches revokes what they fetched: serve nothing from this run
+        current = read_private(approvals_path, APPROVALS_BYTES)
+    except Refused:
+        current = None
+    if current is None or sha256(current) != approvals_digest:
+        publish(staged_path, withheld())
+        raise Refused("approvals changed during refresh; every staged report withheld")
     publish(staged_path, dict(schema=STAGE_SCHEMA, captured_at=now(), status="failed" if failures else "ok",
                               approvals_sha256=approvals_digest, failures=failures, projects=projects))
     for failure in failures:
