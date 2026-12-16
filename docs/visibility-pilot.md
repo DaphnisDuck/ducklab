@@ -196,6 +196,105 @@ Stage the output on the owner workstation by redirecting it into the approved pr
 ssh ducklab 'ducklab-agent-output --project ducklab projection --report ID --report-sha256 HEX' > APPROVED_FOLDER/ducklab-projection.json
 ```
 
+## Staged reports
+
+Owner-approved reports are staged on the owner workstation in one private file that G-Dawg reads by exact project and report ID. A systemd user timer runs a oneshot refresh. Nothing stays running, nothing asks a model, and nothing scans Reports or infers approval. Only the owner's private approvals file decides what is staged. Adding an entry needs the owner's explicit authorization and an amendment to that file. This changes neither the [projection](#projection-11) nor how it is staged.
+
+### VM export
+
+```sh
+ducklab-agent-output --project NAME report-export --report ID --report-sha256 HEX
+```
+
+The export prints one `ducklab.report-export.v1` document with the report's `header` and `body`, `sha256` (the canonical file, which is `header` + blank line + `body`), `body_sha256`, `published_at`, `issue`, `actor`, `title` and `exported_at`. It reads only `~/.local/state/ducklab/projects/NAME/reports/ID.md` and writes nothing. It works for any canonical project (a primary checkout at `~/NAME`). It refuses, with no output, in these cases: the project isn't explicit or canonical, the ID isn't 12 hex digits or isn't in that project, the digest is missing or doesn't match, the report or its directory is a link or isn't private, or the body is over 16 KiB, contains control codes or fails the privacy check (including the project's `withhold` terms when it has a binding).
+
+### Approvals (`ducklab.report-approvals.v1`)
+
+The owner keeps this private file at `~/.config/ducklab/report-stage.json` (mode `0600`, never committed):
+
+```json
+{
+ "schema": "ducklab.report-approvals.v1",
+ "ssh_alias": "ducklab",
+ "approved": [
+  {"project": "ducklab", "report_id": "0123456789ab", "sha256": "64 lowercase hex digits"}
+ ]
+}
+```
+
+`ssh_alias` names the existing SSH alias. Each entry is one exact (project, report ID, SHA-256) triple, with at most 32 entries and no duplicates. Any other key, a malformed value or an unsafe file makes the whole file invalid.
+
+### Staging file (`ducklab.report-stage.v1`)
+
+`ducklab-report-stage refresh` writes `~/.local/state/ducklab/report-stage/reports.json`. Create that directory beforehand with mode `0700`. The file has this shape:
+
+```json
+{
+ "schema": "ducklab.report-stage.v1",
+ "captured_at": "2026-01-01T18:45:00Z",
+ "status": "ok | failed | withheld",
+ "approvals_sha256": "digest of the approvals file used, or null",
+ "failures": [{"project": "ducklab", "report_id": "0123456789ab", "error": "fetch failed"}],
+ "projects": {"ducklab": {"0123456789ab": {
+   "project": "ducklab", "report_id": "0123456789ab", "sha256": "…", "body_sha256": "…",
+   "published_at": "2026-01-01T16:05:03Z", "exported_at": "…Z", "checked_at": "…Z",
+   "issue": "8", "actor": "Scotty", "title": "…", "bytes": 2116, "header": "> Report …", "body": "…"}}}
+}
+```
+
+- **Lookup.** Read `projects[PROJECT][ID]`. A missing project or ID means not approved, so there's no body. Recheck `sha256` over `header` + `"\n\n"` + `body`, and `body_sha256` over `body`. `ducklab-report-stage lookup --project NAME --report ID` does this and reads only the staging file. A wrong project, an unapproved ID and a missing ID all give the same `no approved report NAME/ID`.
+- **Freshness.** `published_at` is the canonical publication time observed in the source. `checked_at` is when the workstation last verified that entry against the VM, and `exported_at` is the VM's time for that export. `captured_at` is when this file was written by the latest run. Compare each field only with earlier values of the same field, because the clocks can differ.
+- **Failed runs.** A refresh that cannot verify an approved report exits non-zero and writes `status: failed` with that report in `failures`. The previous entry stays only if it has the same project, ID and approved digest, so it holds the same approved bytes, and its unchanged `checked_at` shows how old it is. A failed run never adds unverified content.
+- **Revocation and rollback.** Anything not in the current approvals file is dropped on the next refresh, even when every fetch fails. If the approvals file is missing or invalid, the refresh writes `status: withheld` with no reports. `ducklab-report-stage withhold` does the same at once, with no network. Each write replaces the file atomically (a reader sees the old or the new file), under one lock, `.reports.lock`. A refresh that finds the lock held changes nothing. A linked or foreign destination is refused. A refresh reads the approvals file again just before it publishes. If the bytes changed during its fetches, or the file became unreadable or invalid, it exits non-zero and writes `status: withheld` with no reports, not the bodies it fetched. This check is not a recall. An edit made after the recheck takes effect only at the next refresh, and a staging file a reader has already read stays read. So any edit to the approvals file follows the order in [Workstation install](#workstation-install-examples).
+- **Bounds.** Each fetch runs `ssh -T -o BatchMode=yes -- ALIAS 'exec "$HOME/.local/bin/ducklab-agent-output" …'`, the installed export named directly because a noninteractive login's `PATH` may lack `~/.local/bin`, with arguments that were validated first and quoted. Its output is capped at 64 KiB and its time at `--timeout` (default 30 seconds). Remote errors are reduced to `fetch failed`, `fetch timed out`, `fetch output too large` or `export failed verification`.
+
+### Workstation install (examples)
+
+Install only with the owner's approval. The VM needs a `ducklab-agent-output` that has `report-export`, installed as in [Install](#install). Copy `bin/ducklab-report-stage` from the approved commit to `~/.local/bin/` (mode `0755`). Then add these two user units:
+
+```ini
+# ~/.config/systemd/user/ducklab-report-stage.service
+[Unit]
+Description=Stage owner-approved Ducklab reports (read-only)
+
+[Service]
+Type=oneshot
+UMask=0077
+ExecStart=%h/.local/bin/ducklab-report-stage refresh
+```
+
+```ini
+# ~/.config/systemd/user/ducklab-report-stage.timer
+[Unit]
+Description=Refresh staged Ducklab reports
+
+[Timer]
+OnCalendar=*:0/15
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+```
+
+Qualify by hand before enabling the timer:
+
+```sh
+install -d -m 700 ~/.local/state/ducklab/report-stage
+ducklab-report-stage refresh; echo "exit $?"
+ducklab-report-stage lookup --project ducklab --report ID
+systemctl --user daemon-reload && systemctl --user enable --now ducklab-report-stage.timer
+systemctl --user list-timers ducklab-report-stage.timer; journalctl --user -u ducklab-report-stage.service -n 20
+```
+
+To revoke an approval or stop serving reports, follow this order. A staging file that a reader has already read can't be recalled, and a timer left running can refill the file after `withhold`. The order makes a deliberate revocation or rollback take effect without a latch, a daemon or another approval system:
+
+1. Stop the timer: `systemctl --user disable --now ducklab-report-stage.timer`.
+2. Run `ducklab-report-stage withhold`. It waits for any active refresh to finish, then serves nothing.
+3. Edit the approvals file atomically: write a private copy and rename it over the file.
+4. Only then run `ducklab-report-stage refresh` by hand or re-enable the timer. To stop serving altogether, skip this step.
+
+Keep the approvals file and the staging file as the pilot's evidence.
+
 ## Install
 
 Install only after the owner approves it, and only from the landed canonical `main` in `~/ducklab`. PR #12 changed two runtime files, `bin/ducklab-project` and `bin/ducklab-agent-output`. Install both together, because the launcher runs `ducklab-agent-output` from `PATH`.
@@ -260,4 +359,4 @@ If the block stops with an error or either line reads `FAILED`, the revert is ha
 
 ## Tests
 
-`tests/test_visibility_pilot.py` and `tests/test_agent_output_filters.py` use only synthetic bindings, snapshots, preferences and project stores in a throwaway `HOME`.
+`tests/test_visibility_pilot.py`, `tests/test_agent_output_filters.py` and `tests/test_report_staging.py` use only synthetic bindings, snapshots, preferences, approvals and project stores in a throwaway `HOME`. The staging tests reach the export through a fake `ssh` that runs it locally.
