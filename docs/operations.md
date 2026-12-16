@@ -6,7 +6,7 @@ Keep live operational identifiers out of this repository: domain and host names,
 
 ## VM lifecycle
 
-Use these rules on every host and hypervisor. The examples use libvirt with `virsh -c qemu:///system`. On another hypervisor, use the matching native command.
+Use these rules on every host and hypervisor. The examples use libvirt. Each abbreviated `virsh` example assumes the system connection, `virsh -c qemu:///system`, which holds the persistent guests. Inventory records and storage checks, including `virsh list --all`, target that same connection. A disposable guest on another connection, such as `qemu:///session`, is recorded, checked and retired with its own explicit `-c URI`. On another hypervisor, use the matching native command.
 
 ### Classify before provisioning
 
@@ -26,9 +26,13 @@ A guest's class changes only when the owner decides it should. Promoting a dispo
 
 ### Access, credentials and boundaries
 
-- The owner has a separate administrative account for normal owner access. Agents work in a restricted account that has no administrative rights. Keep a separate key-only recovery path for the owner.
-- Each guest gets credentials scoped to the work it does. Never copy owner credentials into a guest or an agent workspace. Keep private keys out of backup archives, and back them up in the owner's private credential backup.
-- Every guest stays isolated from the owner workstation and has restricted egress. The inventory records each guest's actual networking and security boundaries. The owner has accepted the current arrangements. To change networking, firewall, access or egress, make a separately authorized proposal that states the actual risk, benefits, costs and alternatives. The owner decides.
+These boundaries are required for every persistent guest. The inventory records how each guest meets them.
+
+- **Owner and agent access.** The owner has a separate administrative account for normal owner access. Agents work in a restricted account that has no administrative rights. The owner keeps a separate key-only recovery path.
+- **Credentials.** Each guest gets credentials scoped to the work it does. Never copy owner credentials into a guest or an agent workspace. Keep private keys out of backup archives, and back them up in the owner's private credential backup.
+- **Isolation and egress.** Every guest stays isolated from the owner workstation, and its egress stays restricted. The inventory records each guest's actual networking and security boundaries.
+
+The inventory records each boundary check separately as configured or as verified end to end, with the date of the last end-to-end check. A boundary that is configured but not exercised end to end is reported as configured, not verified. The owner has accepted the current arrangements. To change networking, firewall, access or egress, make a separately authorized proposal that states the actual risk, benefits, costs and alternatives. The owner decides.
 
 ### Inventory and provisioning
 
@@ -47,7 +51,7 @@ For disposable guests, the assignment evidence records the class, the location, 
 
 ### Startup and shutdown
 
-Each persistent guest's autostart setting follows the owner's recorded disposition:
+Each persistent guest's autostart setting follows the owner's recorded disposition. Ducklab and Ducknest are public service labels. The private inventory maps each label to its actual deployment identity, including the domain name, host and connection, and that identity takes the place of `VM` in the commands below.
 
 | Guest | Disposition |
 | --- | --- |
@@ -83,7 +87,7 @@ Recovery status: offline backup and checksum readback have been verified. A fres
 
 ### Retirement
 
-- **Disposable guest.** The owning assignment retires the guest when its evidence is recorded, or hands it on explicitly in the handoff. Retiring it covers four things. Stop and undefine the guest, including its firmware variables (`virsh undefine --nvram`). Remove its overlays, seeds, media and per-guest keys. Close any port forwards and proxy configuration that the assignment opened. Keep the evidence that the assignment needs. Before you delete any image, apply [Before removing anything](#before-removing-anything).
+- **Disposable guest.** The owning assignment retires the guest when its evidence is recorded, or hands it on explicitly in the handoff. Retiring it covers four things. First apply [Before removing anything](#before-removing-anything) to every item to be removed: the definition, firmware variables, disks, overlays, seeds, media and keys. Then stop and undefine the guest, including its firmware variables (`virsh undefine --nvram`), remove its overlays, seeds, media and per-guest keys, and close any port forwards and proxy configuration that the assignment opened. Keep the evidence that the assignment needs, and keep any item whose checks fail or are uncertain.
 - **Persistent guest.** The owner decides whether and when to retire it. First take a final verified backup generation. Then update the inventory and remove the guest's dependencies only once nothing else references them.
 
 ## Workspace retention
@@ -96,7 +100,7 @@ Keep what is unique or needed for recovery, and dispose of what can be reproduce
 - **At release or milestone closure**, Scotty also checks the release worktrees, branches, payloads and test environments that the release left behind.
 - **Periodically**, Scotty checks free space and growth on each host it uses (`df -h`, `du -sh`, `git worktree list`, `virsh list --all`). Good times are release closure, before a large batch or Night Duck queue, and whenever space runs low. Clean up whatever the check finds, under the same rules.
 
-Routine disposal that is demonstrably safe is authorized by this policy once the work it supported has been integrated or deployed, and it needs no further approval. Base retention on actual evidence and recovery needs, never on a fixed age limit for unique data. Report cleanup only when something was uncertain or escalated. Leave Build & Test logs and the launcher's own caches to [`build-and-test.md`](build-and-test.md).
+Routine disposal that is demonstrably safe is authorized by this policy and needs no further approval. It applies in two cases. The first is once the work an item supported has been integrated or deployed. The second is reproducible scratch owned by a completed assignment, at its closeout, even when that assignment integrated or deployed nothing. In both cases every check in [Before removing anything](#before-removing-anything) must pass. Uncertain or unique loss, and historical recovery assets, still need the owner's approval. Base retention on actual evidence and recovery needs, never on a fixed age limit for unique data. Report cleanup only when something was uncertain or escalated. Leave Build & Test logs and the launcher's own caches to [`build-and-test.md`](build-and-test.md).
 
 ### Before removing anything
 
@@ -126,7 +130,7 @@ When any check is uncertain, or the deletion would be irreversible and might los
 | Build and dependency caches | Per-run and assignment-private caches, and cache copies inside handoffs. | Shared reusable caches that speed up later work. Trim them with native commands when space requires it. |
 | Temporary VM disks and media | Disposable guests and their overlays, seeds, ISOs and staging copies, at retirement. | Base images that still back something, and any image a persistent guest needs. |
 | Scratch and test environments | Throwaway directories, containers and test homes, once their results are recorded. | An environment needed to reproduce an open finding. |
-| Incoming payloads | Processed payloads once a byte-for-byte match with the installed or imported copy is confirmed (for example, bundles after their import passes). | Payloads whose provenance or use is uncertain. |
+| Incoming payloads | Staged payloads once either a verified successful import or validation, or an independently verified identical retained copy, shows they are no longer needed. For example, a Git bundle is disposable after its import checks pass. The bundle file and the imported Git objects do not need to be byte-identical. | Payloads whose provenance or use is uncertain. |
 | Handoff artifacts | Duplicate copies of reproducible material, such as full environments, caches and rebuilt binaries. | The meaningful handoff itself, which should be compact evidence rather than a copied environment. |
 | Generated fixtures, recordings and diagnostics | Regenerable output that is superseded or already summarized in evidence. | Any item that documents a distinct run, a finding, acceptance or review evidence. |
 | Recovery assets | Superseded generations, overlays and staging copies, only with the owner's approval (see below). | Verified current backup generations, the inventory and recovery configuration, and every asset a recovery path still depends on. |
