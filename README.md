@@ -8,6 +8,8 @@ Ducklab is an experimental setup for owner-directed software work with Claude an
 
 [`docs/fresh-guest.md`](docs/fresh-guest.md) brings up a fresh, isolated Debian 13 guest from a verified clean image. Its [Compliance checklist](docs/fresh-guest.md#compliance-checklist) lists the preflight, during-execution and closeout checks for every assignment, including [Night Duck](docs/fresh-guest.md#night-duck).
 
+[`docs/operations.md`](docs/operations.md) covers running VMs and cleaning up workspaces across hosts. Read it before you provision, start, back up, restore or retire a guest, and before you clean up at the end of an assignment or a release.
+
 [The ddnetmirror v1.0.1 methodology evaluation](docs/methodology-evaluations/2026-11-30-ddnetmirror-v1.0.1.md) is the initial baseline for comparing development cycles.
 
 ## Install on a guest
