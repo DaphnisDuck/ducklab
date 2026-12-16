@@ -1,0 +1,163 @@
+# Visibility pilot (#9, #11)
+
+A one-project pilot that adds two bound Codex threads to the existing **Agent Output** timeline (#9) and gives an advisor a finite, read-only JSON projection of the project's stores (#11). Both are opt-in. They run only for project `ducklab`. With the pilot off, Agent Output behaves as before.
+
+Nothing here starts a turn, sends a message, raises a notification, or dispatches work. A handoff or ACK is something a person reads in the timeline. It is never an instruction. Codex threads stay canonical; the pilot keeps only small, completed, sanitized excerpts.
+
+## Files
+
+All pilot state lives in one private directory under the project's runtime state. That directory and every file in it must be owned by the `ducklab` user, writable by no one else, and must not be a symbolic link.
+
+```text
+~/.local/state/ducklab/projects/ducklab/pilot/
+  binding.json    private binding (written by the coordinator; never committed)
+  snapshot.json   the latest delivered snapshot (replaced atomically on each delivery)
+  ledger.jsonl    accepted records, appended once each (written by ingest)
+  ledger.lock     ingest lock
+```
+
+### Binding (`ducklab.pilot-binding.v1`)
+
+```json
+{
+  "schema": "ducklab.pilot-binding.v1",
+  "project": "ducklab",
+  "issue": "9-11",
+  "threads": {
+    "Scotty": "00000000-0000-4000-8000-00000000000a",
+    "G-Dawg": "00000000-0000-4000-8000-00000000000b"
+  },
+  "withhold": ["optional private term"]
+}
+```
+
+- `threads` maps exactly two labels to two distinct native thread IDs (UUIDs). Each label comes only from this file. Inbound text never chooses a label, a project or a recipient. If you change a label, already retained records show the new label.
+- `withhold` (optional, at most 64 terms of 3 to 128 characters) lists private names, hostnames or addresses. Text containing any of them, ignoring case, is rejected or withheld. Keep the real terms only in this private file.
+
+### Snapshot (`ducklab.pilot-snapshot.v1`)
+
+The coordinator reads completed, visible items from the two approved threads with the Desktop typed thread reader. It normalizes them by hand or with a local script into this envelope. Any other key is rejected:
+
+```json
+{
+  "schema": "ducklab.pilot-snapshot.v1",
+  "project": "ducklab",
+  "captured_at": "2026-01-01T18:30:00Z",
+  "items": [
+    {"thread": "THREAD_ID", "turn": "TURN_ID", "item": "ITEM_ID",
+     "type": "agentMessage", "status": "completed", "completed_at": "2026-01-01T18:01:00Z",
+     "text": "Routine progress."},
+    {"thread": "SCOTTY_THREAD_ID", "turn": "T2", "item": "I2", "type": "agentMessage", "status": "completed",
+     "completed_at": "2026-01-01T18:02:00Z", "text": "Please assess the plan.",
+     "handoff": {"kind": "request", "exchange": "DL9-11-COMMS-01", "to": "G-Dawg"}},
+    {"thread": "GDAWG_THREAD_ID", "turn": "T3", "item": "I3", "type": "agentMessage", "status": "completed",
+     "completed_at": "2026-01-01T18:05:00Z", "text": "ACK DL9-11-COMMS-01",
+     "handoff": {"kind": "ack", "exchange": "DL9-11-COMMS-01", "to": "Scotty",
+                 "ref": {"thread": "SCOTTY_THREAD_ID", "turn": "T2", "item": "I2"}}}
+  ]
+}
+```
+
+An item is accepted only if every one of these holds:
+
+- `type` is `agentMessage` and `status` is `completed`. Reasoning, tool calls, user prompts and in-progress items are rejected.
+- It has no keys beyond those shown and no nested objects other than `handoff`.
+- `thread` is one of the two bound threads. `turn` and `item` are native IDs (`[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}`).
+- `completed_at` (and the envelope's `captured_at`) is UTC (`Z` or `+00:00`).
+- `text` is non-empty, at most 2,000 characters and fewer than 40 lines. It has no terminal or control codes and nothing that looks like a credential, an email address, a home directory, an IP or MAC address, or a `withhold` term.
+- A `handoff` `request` is addressed `to` the other bound label. Its `exchange` matches `[A-Z0-9][A-Z0-9-]{2,47}`.
+- A handoff `ack` is addressed `to` the other bound label. It references, by `ref`, a request that is already retained or is in the same snapshot, with the same `exchange`, sent by that other thread and addressed to this one. An ACK with no reference, a wrong reference or a wrong recipient is rejected.
+
+The whole snapshot is rejected if it is for another project, if it is over 256 KiB or 200 items, or if it doesn't match the schema. Text that only looks like an approval or a command, such as `$(...)` or `APPROVED: run it`, is shown as plain text and never run.
+
+### Delivery
+
+From the owner workstation, over the existing owner SSH route, write the snapshot beside its target and rename it into place:
+
+```sh
+ssh ducklab 'umask 077 && cat > ~/.local/state/ducklab/projects/ducklab/pilot/.snapshot.incoming &&
+  mv ~/.local/state/ducklab/projects/ducklab/pilot/.snapshot.incoming ~/.local/state/ducklab/projects/ducklab/pilot/snapshot.json' < snapshot.json
+```
+
+## Agent Output (#9)
+
+```sh
+ducklab-project --project ducklab agent-output follow --pilot   # live timeline with the bound threads
+ducklab-project --project ducklab agent-output pilot ingest     # merge snapshot.json into the ledger; prints counts
+ducklab-project --project ducklab agent-output pilot show       # finite readback of every retained pilot record
+```
+
+`follow --pilot` ingests each new delivery it sees and shows new records in the existing chronological timeline, in Central time like every other entry. Pressing `h` shows them in the full history. Labels read `9-11  Scotty [codex 0123abcd]`. Kinds are `Agent` for routine output, `Handoff` (`→ G-Dawg · EXCHANGE · advisory`) and `ACK` (`→ Scotty · EXCHANGE · re TURN/ITEM`). Rejections and conflicts appear once each as `Notice` lines. Without `--pilot`, nothing from the pilot directory is read.
+
+### Deduplication
+
+The ledger, not any viewer's memory, decides what is new. Each record is keyed by thread, turn and item and stores a digest of its time, text and handoff.
+
+| Case | Result |
+| --- | --- |
+| The same snapshot read again, or a replacement that repeats retained items | `replayed`; nothing new is shown |
+| The same key twice in one snapshot with identical content | `duplicate`; retained once |
+| The same key twice in one snapshot with different content, not yet retained | `rejected … ambiguous`; neither is retained |
+| A retained key arrives again with different content | `conflict`; the retained record stands |
+| A viewer restarts or reopens, or `pilot show` runs again | Every retained record is shown exactly once. This is normal replay of the single retained record, not a duplicate. |
+
+Ingest holds an exclusive lock and appends only whole lines. If a crash leaves a torn last line, it is skipped and never joined to a later record.
+
+## Projection (#11)
+
+```sh
+ducklab-agent-output --project ducklab projection --report ID [--report-sha256 HEX] [--report-body] [--run RUN_ID ...]
+ducklab-project --project ducklab agent-output projection --report ID ...   # same command through the launcher
+```
+
+The projection prints one JSON document to standard output and writes nothing. It refuses, with no output, in these cases:
+
+- the project isn't given explicitly or isn't `ducklab`;
+- the report ID isn't 12 hex digits or doesn't exist;
+- the report doesn't match `--report-sha256`;
+- the report, a store or the state directory is a symbolic link or isn't private;
+- a selected `--run` isn't among recent runs;
+- `--report-body` is given and the body is over 16 KiB, contains control codes, or fails the privacy check.
+
+The command takes no path arguments. The launcher's read commands (`agent-output …`, `reports`, `report`, `build-log`) no longer run the state initialization, so reading changes no file in the project state.
+
+```json
+{
+ "schema": "ducklab.projection.v1",
+ "project": "ducklab",
+ "captured_at": "2026-01-01T18:40:00Z",
+ "generator": {"tool": "ducklab-agent-output", "sha256": "SHA-256 of the tool file that produced this"},
+ "limits": {"report_bytes": 65536, "report_body_bytes": 16384, "activity_events": 20, "build_runs": 10,
+            "agent_output_entries": 20, "agent_output_text": 500, "tail_bytes": 2097152},
+ "report": {"id": "0123456789ab", "issue": "8", "actor": "Scotty", "published_at": "2026-01-01T16:05:03Z",
+            "title": "…", "bytes": 2116, "sha256": "…", "body": "only with --report-body"},
+ "activity": {"latest_at": "…Z", "events": [{"at": "…Z", "issue": "…", "actor": "…", "kind": "report", "report_id": "…"}]},
+ "build": {"latest_at": "…Z", "runs": [{"run": "…", "issue": "…", "actor": "…", "started_at": "…Z",
+                                         "finished_at": "…Z", "result": "PASS", "exit": 0, "seconds": 2.1}]},
+ "agent_output": {"latest_at": "…Z", "snapshot_captured_at": "…Z",
+                  "entries": [{"at": "…Z", "source": "Scotty", "kind": "message|handoff|ack", "turn": "…", "item": "…",
+                               "text": "…", "exchange": "…", "to": "…", "ref": {"turn": "…", "item": "…"}}]}
+}
+```
+
+- **Identity and version.** `report.id` and `report.sha256` identify the exact report. `schema` and `generator.sha256` identify the format and the code that produced it.
+- **Freshness.** `captured_at` is when the projection ran. Each section's `latest_at` is its newest record. `agent_output.snapshot_captured_at` is the freshest snapshot whose records are retained.
+- **Safe fields only.** Activity carries time, issue, actor, kind and, for report events, the report ID. It never carries the message body. Build & Test carries run metadata, never commands, working directories or output. Agent Output omits native thread IDs; `source` comes from the binding. Its text is the already-accepted excerpt, at most 500 characters, checked again. `agent_output` is `null` when no binding exists.
+
+Stage the output on the owner workstation by redirecting it into the approved private folder, for example:
+
+```sh
+ssh ducklab 'ducklab-agent-output --project ducklab projection --report ID --report-sha256 HEX' > APPROVED_FOLDER/ducklab-projection.json
+```
+
+## Rollback
+
+1. Stop any `follow --pilot` pane. Run plain `follow`, or reopen Agent Output.
+2. Remove the pilot directory, `~/.local/state/ducklab/projects/ducklab/pilot/`. That removes the binding, snapshot and ledger, and turns the pilot off.
+3. Delete any staged projection file from the approved workstation folder.
+
+Canonical Codex threads, Claude transcripts, Activity, Build & Test and Reports are never written by the pilot and need no change. To roll back the code, reinstall the previous `bin/ducklab-agent-output` and `bin/ducklab-project`.
+
+## Tests
+
+`tests/test_visibility_pilot.py` uses only synthetic bindings, snapshots and project stores in a throwaway `HOME`.

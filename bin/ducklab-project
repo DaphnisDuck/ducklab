@@ -552,7 +552,8 @@ USAGE = """Usage: ducklab-project [--project NAME] COMMAND  (NAME is a checkout 
        ducklab-project log ISSUE ACTOR [--scratch] [--isolated-gocache] -- COMMAND [ARGS...]
        ducklab-project publish ISSUE ACTOR FILE.md|-
        ducklab-project reports | report ID [--raw] | build-log ID
-       ducklab-project agent-output [enroll ISSUE ACTOR ID|list|show ID [CHILD_ID]|follow]
+       ducklab-project agent-output [enroll ISSUE ACTOR ID|list|show ID [CHILD_ID]|follow [--pilot]]
+       ducklab-project --project ducklab agent-output pilot ingest|show | projection --report ID [...]
        ducklab-project activity-view | build-view | reports-view | agent-view"""
 
 
@@ -573,7 +574,9 @@ def main(args):
     os.environ["PATH"] = f"{HOME}/.local/bin:{HOME}/.local/opt/go1.27.4/bin:{os.environ['PATH']}"
     for variable in ("HTTPS_PROXY", "HTTP_PROXY"):
         os.environ.setdefault(variable, "http://127.0.0.1:18080")
-    initialize()
+    # Read commands never create or touch project state (initialize() would refresh log mtimes).
+    if args[:1] not in (["agent-output"], ["reports"], ["report"], ["build-log"]):
+        initialize()
     match args:
         case []:
             if os.getenv("HERDR_ENV") == "1":

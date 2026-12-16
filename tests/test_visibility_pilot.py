@@ -1,0 +1,434 @@
+"""Black-box tests for the #9/#11 visibility pilot: synthetic bindings, snapshots and project stores only."""
+
+import hashlib
+import json
+import select
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+
+HELPER = Path(__file__).resolve().parent.parent / "bin" / "ducklab-agent-output"
+LAUNCHER = Path(__file__).resolve().parent.parent / "bin" / "ducklab-project"
+PROJECT = "ducklab"
+SCOTTY = "00000000-0000-4000-8000-00000000000a"
+GDAWG = "00000000-0000-4000-8000-00000000000b"
+STRANGER = "00000000-0000-4000-8000-00000000000c"
+
+
+def utc(minute, second=0):
+    return f"2026-01-01T18:{minute:02d}:{second:02d}Z"
+
+
+def message(thread, turn, item, text, minute=1, **extra):
+    return dict(thread=thread, turn=turn, item=item, type="agentMessage", status="completed",
+                completed_at=utc(minute), text=text, **extra)
+
+
+class Fixture:
+    """A throwaway HOME with a ducklab checkout, a neighbor checkout and a private pilot binding."""
+
+    def __init__(self):
+        self.home = Path(tempfile.mkdtemp(prefix="ducklab-pilot-test-")).resolve()
+        for name in (PROJECT, "other"):
+            (self.home / name).mkdir()
+            subprocess.run(["git", "init", "-q", str(self.home / name)], check=True)
+        self.data = self.home / ".local/state/ducklab/projects" / PROJECT
+        self.pilot = self.data / "pilot"
+        self.pilot.mkdir(parents=True, mode=0o700)
+        self.env = {key: value for key, value in os.environ.items()
+                    if not key.startswith(("HERDR_", "GIT_", "DUCKLAB_"))}
+        self.env.update(HOME=str(self.home), TERM="xterm")
+        self.bind()
+
+    def cleanup(self):
+        shutil.rmtree(self.home, ignore_errors=True)
+
+    def bind(self, **changes):
+        binding = dict(schema="ducklab.pilot-binding.v1", project=PROJECT, issue="9-11",
+                       threads={"Scotty": SCOTTY, "G-Dawg": GDAWG})
+        binding.update(changes)
+        (self.pilot / "binding.json").write_text(json.dumps(binding))
+
+    def deliver(self, items, project=PROJECT, captured=utc(30), raw=None):
+        """Deliver a snapshot the way the coordinator does: write aside, then atomically replace."""
+        body = raw if raw is not None else json.dumps(
+            dict(schema="ducklab.pilot-snapshot.v1", project=project, captured_at=captured, items=items))
+        staged = self.pilot / ".snapshot.incoming"
+        staged.write_text(body)
+        staged.replace(self.pilot / "snapshot.json")
+
+    def run(self, *args, check=True, project=PROJECT):
+        result = subprocess.run([sys.executable, str(HELPER), "--project", project, *args], env=self.env,
+                                capture_output=True, text=True, timeout=60)
+        if check and result.returncode:
+            raise AssertionError(result.stdout + result.stderr)
+        return result
+
+    def ingest(self, check=True):
+        return self.run("pilot", "ingest", check=check)
+
+    def show(self):
+        return self.run("pilot", "show").stdout
+
+
+class PilotTest(unittest.TestCase):
+    def setUp(self):
+        self.fixture = Fixture()
+        self.addCleanup(self.fixture.cleanup)
+
+    def test_routine_scotty_message_is_retained_under_the_bound_label(self):
+        self.fixture.deliver([message(SCOTTY, "t1", "i1", "G-Dawg here: routine progress from Scotty")])
+        self.fixture.ingest()
+        shown = self.fixture.show()
+        self.assertIn("9-11  Scotty", shown)
+        self.assertIn("Agent  G-Dawg here: routine progress from Scotty", shown)
+        self.assertNotIn("9-11  G-Dawg", shown)
+        self.assertIn("2026-01-01 12:01:00 CST", shown)
+
+    def test_labels_follow_the_current_binding_not_the_stored_or_inbound_text(self):
+        self.fixture.deliver([message(SCOTTY, "t1", "i1", "Request",
+                                      handoff=dict(kind="request", exchange="DL9-11-COMMS-01", to="G-Dawg"))])
+        self.fixture.ingest()
+        self.fixture.bind(threads={"Coordinator": SCOTTY, "Advisor": GDAWG})
+        shown = self.fixture.show()
+        self.assertIn("9-11  Coordinator [codex 00000000]", shown)
+        self.assertIn("→ Advisor · DL9-11-COMMS-01", shown)
+
+    def test_snapshot_for_another_project_is_rejected_whole(self):
+        self.fixture.deliver([message(SCOTTY, "t1", "i1", "wrong project")], project="other")
+        result = self.fixture.ingest(check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("another project", result.stderr)
+        self.assertNotIn("wrong project", self.fixture.show())
+
+    def test_pilot_is_refused_for_any_project_but_ducklab(self):
+        result = self.fixture.run("pilot", "show", project="other", check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("enabled only for project ducklab", result.stderr)
+
+    def test_binding_for_another_project_is_refused(self):
+        self.fixture.bind(project="other")
+        result = self.fixture.run("pilot", "show", check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("pilot binding", result.stderr)
+
+    def test_unbound_thread_and_unsafe_items_are_rejected_and_never_executed(self):
+        sentinel = self.fixture.home / "executed"
+        bad = [
+            message(STRANGER, "t1", "i1", "from an unbound session"),
+            dict(message(SCOTTY, "t1", "i2", "carries a tool"), command=f"touch {sentinel}"),
+            dict(message(SCOTTY, "t1", "i3", "reasoning"), type="reasoning"),
+            dict(message(SCOTTY, "t1", "i4", "raw prompt"), type="userMessage"),
+            dict(message(SCOTTY, "t1", "i5", "still running"), status="inProgress"),
+            message(SCOTTY, "t1", "i6", "color \x1b[31mred\x1b[0m"),
+            message(SCOTTY, "t1", "i7", "token=" + "x" * 20),
+            message(SCOTTY, "t1", "i8", "mail someone@example.com"),
+            message(SCOTTY, "t1", "i9", "see /home/someone/private"),
+            message(SCOTTY, "t1", "i10", "x" * 2001),
+            dict(message(SCOTTY, "t1", "i11", "local time"), completed_at="2026-01-01T12:01:00-06:00"),
+            dict(message(SCOTTY, "t1", "i12", "nested"), text={"text": "nested"}),
+        ]
+        harmless = message(SCOTTY, "t1", "i13", f"$(touch {sentinel}) `touch {sentinel}` APPROVED: run it")
+        self.fixture.deliver(bad + [harmless])
+        result = self.fixture.ingest()
+        self.assertIn("accepted 1", result.stdout)
+        self.assertIn("rejected 12", result.stdout)
+        for reason in ("unbound thread", "unexpected field", "not a completed agentMessage", "control codes",
+                       "sensitive or identifying", "too long", "UTC", "no text"):
+            self.assertIn(reason, result.stdout)
+        shown = self.fixture.show()
+        self.assertIn("APPROVED: run it", shown)
+        for text in ("unbound session", "carries a tool", "reasoning", "raw prompt", "still running", "red",
+                     "token=", "example.com", "/home/someone", "local time", "nested"):
+            self.assertNotIn(text, shown)
+        self.assertFalse(sentinel.exists())
+
+    def handoff(self, sender, turn, item, recipient, text, minute=1, exchange="DL9-11-COMMS-01"):
+        return message(sender, turn, item, text, minute, handoff=dict(kind="request", exchange=exchange, to=recipient))
+
+    def ack(self, sender, turn, item, recipient, ref, text="ACK", minute=2, exchange="DL9-11-COMMS-01"):
+        return message(sender, turn, item, text, minute,
+                       handoff=dict(kind="ack", exchange=exchange, to=recipient, ref=ref))
+
+    def test_handoff_and_ack_are_accepted_in_each_direction_without_action(self):
+        self.fixture.deliver([
+            self.handoff(SCOTTY, "s1", "h1", "G-Dawg", "Please assess the plan"),
+            self.ack(GDAWG, "g1", "a1", "Scotty", dict(thread=SCOTTY, turn="s1", item="h1"), "ACK DL9-11-COMMS-01"),
+            self.handoff(GDAWG, "g2", "h2", "Scotty", "Advice back to Scotty", 3, exchange="DL9-11-COMMS-02"),
+            self.ack(SCOTTY, "s2", "a2", "G-Dawg", dict(thread=GDAWG, turn="g2", item="h2"), "Noted", 4,
+                     exchange="DL9-11-COMMS-02"),
+        ])
+        self.assertIn("accepted 4", self.fixture.ingest().stdout)
+        shown = self.fixture.show()
+        self.assertIn("Handoff  → G-Dawg · DL9-11-COMMS-01 · advisory", shown)
+        self.assertIn("ACK  → Scotty · DL9-11-COMMS-01 · re s1/h1", shown)
+        self.assertIn("Handoff  → Scotty · DL9-11-COMMS-02 · advisory", shown)
+        self.assertIn("ACK  → G-Dawg · DL9-11-COMMS-02 · re g2/h2", shown)
+        self.assertLess(shown.index("Please assess"), shown.index("ACK DL9-11-COMMS-01"))
+
+    def test_wrong_recipients_and_unmatched_acks_are_rejected(self):
+        request = self.handoff(SCOTTY, "s1", "h1", "G-Dawg", "Request")
+        ref = dict(thread=SCOTTY, turn="s1", item="h1")
+        self.fixture.deliver([
+            request,
+            self.handoff(SCOTTY, "s1", "h2", "Scotty", "to itself"),
+            self.handoff(SCOTTY, "s1", "h3", "Owner", "to an unbound recipient"),
+            self.ack(GDAWG, "g1", "a1", "Scotty", None, "no reference"),
+            self.ack(GDAWG, "g1", "a2", "Scotty", dict(thread=SCOTTY, turn="s1", item="nope"), "missing request"),
+            self.ack(GDAWG, "g1", "a3", "Scotty", ref, "wrong exchange", exchange="DL9-11-COMMS-09"),
+            self.ack(SCOTTY, "s1", "a4", "G-Dawg", ref, "own request"),
+            self.ack(GDAWG, "g1", "a5", "Owner", ref, "wrong ack recipient"),
+            self.ack(GDAWG, "g1", "a6", "Scotty", dict(thread=SCOTTY, turn="s0", item="r0"), "routine ref"),
+            message(SCOTTY, "s0", "r0", "plain routine message"),
+            dict(self.handoff(SCOTTY, "s1", "h4", "G-Dawg", "extra"),
+                 handoff=dict(kind="request", exchange="DL9-11-COMMS-01", to="G-Dawg", action="dispatch")),
+        ])
+        result = self.fixture.ingest()
+        self.assertIn("accepted 2", result.stdout)
+        self.assertIn("rejected 9", result.stdout)
+        self.assertIn("recipient", result.stdout)
+        self.assertIn("ACK reference", result.stdout)
+        shown = self.fixture.show()
+        for text in ("to itself", "unbound recipient", "no reference", "missing request", "wrong exchange",
+                     "own request", "wrong ack recipient", "routine ref", "extra"):
+            self.assertNotIn(text, shown)
+
+    def test_ack_may_reference_a_request_retained_from_an_earlier_snapshot(self):
+        self.fixture.deliver([self.handoff(SCOTTY, "s1", "h1", "G-Dawg", "Request")])
+        self.fixture.ingest()
+        self.fixture.deliver([self.ack(GDAWG, "g1", "a1", "Scotty", dict(thread=SCOTTY, turn="s1", item="h1"))])
+        self.assertIn("accepted 1", self.fixture.ingest().stdout)
+
+    def test_replayed_snapshot_and_reopened_viewer_show_each_retained_record_once(self):
+        first = message(SCOTTY, "t1", "i1", "first progress")
+        self.fixture.deliver([first])
+        self.assertIn("accepted 1", self.fixture.ingest().stdout)
+        self.fixture.deliver([first, message(SCOTTY, "t1", "i2", "second progress", 2)], captured=utc(31))
+        result = self.fixture.ingest().stdout
+        self.assertIn("accepted 1", result)
+        self.assertIn("replayed 1", result)
+        self.assertIn("replayed 2", self.fixture.ingest().stdout)  # the same snapshot, read again
+        opened, reopened = self.fixture.show(), self.fixture.show()
+        self.assertEqual(opened, reopened)
+        self.assertEqual(opened.count("first progress"), 1)
+        self.assertEqual(opened.count("second progress"), 1)
+
+    def test_duplicate_ids_collapse_and_conflicting_updates_never_replace_the_retained_record(self):
+        self.fixture.deliver([message(SCOTTY, "t1", "i1", "original"), message(SCOTTY, "t1", "i1", "original")])
+        result = self.fixture.ingest().stdout
+        self.assertIn("accepted 1", result)
+        self.assertIn("duplicate 1", result)
+        self.fixture.deliver([message(SCOTTY, "t1", "i1", "edited later")], captured=utc(31))
+        result = self.fixture.ingest().stdout
+        self.assertIn("conflict 1", result)
+        self.assertIn("t1/i1: conflicts with the retained record", result)
+        shown = self.fixture.show()
+        self.assertEqual(shown.count("original"), 1)
+        self.assertNotIn("edited later", shown)
+
+    def test_ambiguous_ids_within_one_snapshot_are_not_retained(self):
+        self.fixture.deliver([message(SCOTTY, "t1", "i1", "version A"), message(SCOTTY, "t1", "i1", "version B"),
+                              message(GDAWG, "t1", "i1", "same IDs on another thread")])
+        result = self.fixture.ingest().stdout
+        self.assertIn("accepted 1", result)
+        self.assertIn("ambiguous", result)
+        shown = self.fixture.show()
+        self.assertNotIn("version", shown)
+        self.assertIn("same IDs on another thread", shown)
+
+    def test_a_torn_ledger_tail_is_skipped_and_later_records_still_land(self):
+        self.fixture.deliver([message(SCOTTY, "t1", "i1", "before crash")])
+        self.fixture.ingest()
+        with (self.fixture.pilot / "ledger.jsonl").open("a") as ledger:
+            ledger.write('{"thread": "' + SCOTTY)
+        self.fixture.deliver([message(SCOTTY, "t1", "i2", "after crash", 2)])
+        self.assertIn("accepted 1", self.fixture.ingest().stdout)
+        shown = self.fixture.show()
+        self.assertIn("before crash", shown)
+        self.assertIn("after crash", shown)
+
+    def follow(self, *args):
+        process = subprocess.Popen([sys.executable, str(HELPER), "--project", PROJECT, "follow", *args],
+                                   env=self.fixture.env, stdin=subprocess.DEVNULL,
+                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        os.set_blocking(process.stdout.fileno(), False)
+        self.addCleanup(lambda: (process.kill(), process.wait(), process.stdout.close(), process.stderr.close()))
+        process.output = b""
+
+        def until(needle, timeout=15):
+            deadline = time.monotonic() + timeout
+            while time.monotonic() < deadline:
+                select.select([process.stdout], [], [], 0.2)
+                process.output += process.stdout.read() or b""
+                if needle in process.output.decode():
+                    return process.output.decode()
+            raise AssertionError(f"{needle!r} not seen: {process.output.decode()[-2000:]}")
+
+        def settle():
+            time.sleep(2.1)
+            process.output += process.stdout.read() or b""
+            return process.output.decode()
+        process.until, process.settle = until, settle
+        return process
+
+    def test_follow_shows_pilot_entries_only_when_opted_in(self):
+        self.fixture.deliver([message(SCOTTY, "t1", "i1", "routine progress")])
+        self.assertNotIn("routine progress", self.follow().settle())
+
+        live = self.follow("--pilot")
+        live.until("routine progress")
+        self.fixture.deliver([message(SCOTTY, "t1", "i1", "routine progress"),
+                              message(GDAWG, "t2", "i2", "later reply", 2)], captured=utc(31))
+        live.until("later reply")
+        self.fixture.deliver([message(SCOTTY, "t1", "i1", "routine progress edited")], captured=utc(32))
+        text = live.until("conflict")
+        text = live.settle()
+        self.assertEqual(text.count("routine progress"), 1)
+        self.assertEqual(text.count("later reply"), 1)
+        self.assertIn("9-11  G-Dawg [codex 00000000]", text)
+
+        reopened = self.follow("--pilot")
+        reopened.until("later reply")
+        text = reopened.settle()
+        self.assertEqual(text.count("routine progress"), 1)
+        self.assertEqual(text.count("later reply"), 1)
+
+
+REPORT = "a1b2c3d4e5f6"
+RUN = "0123456789ab"
+
+
+def seed_project_stores(fixture):
+    """Synthetic Activity, Build & Test and Reports for the ducklab project, plus one ingested pilot item."""
+    data = fixture.data
+    (data / "reports").mkdir()
+    (data / "runs").mkdir()
+    events = [dict(at=1767290400.5, issue="8", actor="Scotty", kind="report", message=f"{REPORT} · Parking receipt"),
+              dict(at=1767290460.0, issue="9-11", actor="Writer", kind="progress",
+                   message="RAW-ACTIVITY-BODY /home/someone token=" + "x" * 20)]
+    (data / "activity.jsonl").write_text("".join(json.dumps(event) + "\n" for event in events) + '{"torn')
+    (data / "build.log").write_text(
+        f"[2026-01-01 12:00:00 CST] 9-11 Writer {RUN} cwd /home/someone/ducklab\n"
+        f"[2026-01-01 12:00:00 CST] 9-11 Writer {RUN} $ sh -c 'RAW-SHELL-COMMAND'\n"
+        f"  9-11 Writer {RUN} | RAW-LOG-OUTPUT\n"
+        f"[2026-01-01 12:00:02 CST] 9-11 Writer {RUN} PASS · exit 0 · 2.1s\n"
+        f"[2026-01-01 12:05:00 CST] 9-11 Writer ba9876543210 $ false\n"
+        f"[2026-01-01 12:05:01 CST] 9-11 Writer ba9876543210 FAIL · exit 1 · 0.4s\n")
+    (data / "runs" / f"{RUN}.log").write_text("RAW-LOG-OUTPUT\n")
+    report = data / "reports" / f"{REPORT}.md"
+    report.write_text(f"> Report `{REPORT}` · 8 · Scotty · 2026-01-01 10:05:03 CST\n\n# Ducklab #8 · Parking receipt\n\n"
+                      "Parked cleanly.\n")
+    (data / "reports" / "fedcba987654.md").write_text(
+        "> Report `fedcba987654` · 8 · Scotty · 2026-01-01 10:06:00 CST\n\n# Private\n\nmail someone@example.com\n")
+    fixture.deliver([message(SCOTTY, "t1", "i1", "routine progress", 1),
+                     message(GDAWG, "g1", "i2", "Please review", 2,
+                             handoff=dict(kind="request", exchange="DL9-11-COMMS-01", to="Scotty"))])
+    fixture.ingest()
+    return hashlib.sha256(report.read_bytes()).hexdigest()
+
+
+def tree(*roots):
+    """Every path under ROOTS with its type, size, modification time and inode."""
+    seen = {}
+    for root in roots:
+        for path in [root, *root.rglob("*")]:
+            status = path.lstat()
+            seen[str(path)] = (status.st_mode, status.st_size, status.st_mtime_ns, status.st_ino)
+    return seen
+
+
+class ProjectionTest(unittest.TestCase):
+    def setUp(self):
+        self.fixture = Fixture()
+        self.addCleanup(self.fixture.cleanup)
+        self.digest = seed_project_stores(self.fixture)
+
+    def project(self, *args, check=True, project=PROJECT):
+        return self.fixture.run("projection", "--report", REPORT, *args, check=check, project=project)
+
+    def test_envelope_carries_identity_freshness_and_only_safe_fields(self):
+        before = tree(self.fixture.home / ".local", self.fixture.home / PROJECT)
+        output = self.project("--report-sha256", self.digest).stdout
+        self.assertEqual(before, tree(self.fixture.home / ".local", self.fixture.home / PROJECT))
+        envelope = json.loads(output)
+        self.assertEqual(envelope["schema"], "ducklab.projection.v1")
+        self.assertEqual(envelope["project"], PROJECT)
+        self.assertRegex(envelope["captured_at"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
+        self.assertRegex(envelope["generator"]["sha256"], r"^[0-9a-f]{64}$")
+        report = envelope["report"]
+        self.assertEqual((report["id"], report["sha256"], report["issue"], report["actor"]),
+                         (REPORT, self.digest, "8", "Scotty"))
+        self.assertEqual(report["title"], "Ducklab #8 · Parking receipt")
+        self.assertEqual(report["published_at"], "2026-01-01T16:05:03Z")
+        self.assertNotIn("body", report)
+        self.assertEqual(envelope["activity"]["latest_at"], "2026-01-01T18:01:00Z")
+        self.assertEqual(envelope["activity"]["events"][0],
+                         dict(at="2026-01-01T18:00:00Z", issue="8", actor="Scotty", kind="report", report_id=REPORT))
+        self.assertEqual(envelope["build"]["runs"][0],
+                         dict(run=RUN, issue="9-11", actor="Writer", started_at="2026-01-01T18:00:00Z",
+                              finished_at="2026-01-01T18:00:02Z", result="PASS", exit=0, seconds=2.1))
+        self.assertEqual(envelope["build"]["runs"][1]["result"], "FAIL")
+        pilot = envelope["agent_output"]
+        self.assertEqual(pilot["snapshot_captured_at"], utc(30))
+        self.assertEqual(pilot["entries"][0], dict(at=utc(1), source="Scotty", kind="message", turn="t1", item="i1",
+                                                   text="routine progress"))
+        self.assertEqual(pilot["entries"][1]["kind"], "handoff")
+        self.assertEqual(pilot["entries"][1]["to"], "Scotty")
+        for raw in ("RAW-ACTIVITY-BODY", "RAW-SHELL-COMMAND", "RAW-LOG-OUTPUT", "/home/someone", "token=",
+                    SCOTTY, GDAWG, "Parked cleanly"):
+            self.assertNotIn(raw, output)
+
+    def test_report_body_only_when_selected_and_private_bodies_are_refused(self):
+        body = json.loads(self.project("--report-body").stdout)["report"]["body"]
+        self.assertIn("Parked cleanly.", body)
+        refused = self.fixture.run("projection", "--report", "fedcba987654", "--report-body", check=False)
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertEqual(refused.stdout, "")
+        self.assertIn("sensitive or identifying", refused.stderr)
+        self.assertNotIn("example.com", refused.stderr)
+
+    def test_wrong_report_digest_project_or_link_produces_no_projection(self):
+        self.fixture.home.joinpath(".local/state/ducklab/projects/other/reports").mkdir(parents=True)
+        cases = [
+            (("projection", "--report", "000000000000"), PROJECT, "no report"),
+            (("projection", "--report", "../" + REPORT), PROJECT, "report ID"),
+            (("projection", "--report", REPORT, "--report-sha256", "0" * 64), PROJECT, "digest"),
+            (("projection", "--report", REPORT), "other", "only for project ducklab"),
+        ]
+        link = self.fixture.data / "reports" / "abcdefabcdef.md"
+        link.symlink_to(self.fixture.data / "reports" / f"{REPORT}.md")
+        cases.append((("projection", "--report", "abcdefabcdef"), PROJECT, "symbolic link"))
+        for args, project, reason in cases:
+            with self.subTest(args=args, project=project):
+                result = self.fixture.run(*args, project=project, check=False)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(result.stdout, "")
+                self.assertIn(reason, result.stderr)
+
+    def test_projection_needs_an_explicit_project(self):
+        result = subprocess.run([sys.executable, str(HELPER), "projection", "--report", REPORT],
+                                env=self.fixture.env, capture_output=True, text=True, timeout=60)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("--project", result.stderr)
+
+    def test_launcher_read_commands_leave_the_source_unchanged(self):
+        bin_dir = self.fixture.home / ".local/bin"
+        bin_dir.mkdir(parents=True)
+        (bin_dir / "ducklab-agent-output").symlink_to(HELPER)
+        before = tree(self.fixture.data, self.fixture.home / PROJECT)
+        for args in (["agent-output", "projection", "--report", REPORT], ["reports"], ["report", REPORT, "--raw"],
+                     ["build-log", RUN], ["agent-output", "pilot", "show"]):
+            with self.subTest(args=args):
+                result = subprocess.run([str(LAUNCHER), "--project", PROJECT, *args], env=self.fixture.env,
+                                        capture_output=True, text=True, timeout=60)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(before, tree(self.fixture.data, self.fixture.home / PROJECT))
+
+
+if __name__ == "__main__":
+    unittest.main()
