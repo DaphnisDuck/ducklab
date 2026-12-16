@@ -746,7 +746,7 @@ class Pilot:
         An unfinished or unreadable line (such as one torn by a crash) is skipped.
         """
         raw = read_private(self.ledger, 64 * 1024 * 1024) or b""
-        records = {}
+        records, exchanges = {}, set()
         for line in raw.split(b"\n")[:-1]:
             try:
                 record = json.loads(line)
@@ -754,7 +754,10 @@ class Pilot:
             except (ValueError, TypeError, KeyError):
                 continue
             if record.get("thread") in self.labels and isinstance(record.get("text"), str) \
-                    and utc_time(record.get("at")) and well_formed(record.get("handoff")) and identity not in records:
+                    and utc_time(record.get("at")) and well_formed(record.get("handoff")) and identity not in records \
+                    and logical(record) not in exchanges:
+                if record.get("handoff"):
+                    exchanges.add(logical(record))
                 # Labels always come from the current binding, never from stored or inbound text.
                 record["source"] = self.labels[record["thread"]]
                 if record["handoff"]:
@@ -781,6 +784,7 @@ class Pilot:
         with (self.dir / "ledger.lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             known = {key(record): record for record in self.retained()}
+            exchanges = {logical(record): record for record in known.values() if record.get("handoff")}
             before = set(known)
             new = []
             # Requests and routine messages first, so an ACK can reference a request in the same snapshot.
@@ -795,9 +799,20 @@ class Pilot:
                     summary["rejected"] += 1
                     notes.append(f"rejected {reference(item)}: {reason}")
                 elif (retained := known.get(identity)) is None:
-                    known[identity] = record
-                    new.append(record)
-                    summary["accepted"] += 1
+                    # One request and at most one ACK per exchange, whatever native IDs later copies carry.
+                    first = exchanges.get(logical(record)) if record["handoff"] else None
+                    if first is None:
+                        known[identity] = record
+                        if record["handoff"]:
+                            exchanges[logical(record)] = record
+                        new.append(record)
+                        summary["accepted"] += 1
+                    elif logical_content(first) == logical_content(record):
+                        summary["duplicate"] += 1
+                    else:
+                        summary["conflict"] += 1
+                        notes.append(f"conflict {reference(item)}: another {record['handoff']['kind']} for exchange "
+                                     f"{record['handoff']['exchange']} is retained, which stands")
                 elif retained["digest"] != record["digest"]:
                     summary["conflict"] += 1
                     notes.append(f"conflict {reference(item)}: conflicts with the retained record, which stands")
@@ -876,6 +891,17 @@ def well_formed(handoff):
         and isinstance(handoff.get("exchange"), str) and EXCHANGE.fullmatch(handoff["exchange"]) is not None \
         and (handoff["kind"] == "request" or (isinstance(handoff.get("ref"), list) and len(handoff["ref"]) == 3
                                               and all(isinstance(part, str) for part in handoff["ref"])))
+
+
+def logical(record):
+    """The logical identity of a handoff, (exchange, kind); None for routine output."""
+    handoff = record.get("handoff")
+    return (handoff["exchange"], handoff["kind"]) if handoff else None
+
+
+def logical_content(record):
+    """What makes two copies of one logical handoff the same: sender, text and the referenced request."""
+    return record["source"], record["text"], record["handoff"].get("ref")
 
 
 def key(record):

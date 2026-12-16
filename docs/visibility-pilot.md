@@ -91,7 +91,7 @@ ducklab-project --project ducklab agent-output pilot show       # finite readbac
 
 ### Deduplication
 
-The ledger, not any viewer's memory, decides what is new. Each record is keyed by thread, turn and item and stores a digest of its time, text and handoff.
+The ledger, not any viewer's memory, decides what is new. Each record is keyed by thread, turn and item and stores a digest of its time, text and handoff. A handoff also has a logical identity: its exchange and kind (request or ACK).
 
 | Case | Result |
 | --- | --- |
@@ -99,7 +99,8 @@ The ledger, not any viewer's memory, decides what is new. Each record is keyed b
 | The same key twice in one snapshot with identical content | `duplicate`; retained once |
 | The same key twice in one snapshot with different content, not yet retained | `rejected … ambiguous`; neither is retained |
 | A retained key arrives again with different content | `conflict`; the retained record stands |
-| A viewer restarts or reopens, or `pilot show` runs again | Every retained record is shown exactly once. This is normal replay of the single retained record, not a duplicate. |
+| Another request, or another ACK, for an exchange that already has one retained, under a different native ID (in the same snapshot or a later one) | `duplicate` if the same sender, text and reference; otherwise `conflict`. Either way it is not retained, and the first record and its native IDs stand. Each exchange retains at most one request and one ACK. An ACK must reference that retained request. |
+| A viewer restarts or reopens, or `pilot show` runs again | Every retained record is shown exactly once. This is normal replay of the single retained record, not a duplicate. A reader also skips any later ledger line that repeats a native key or an exchange's request or ACK. |
 
 Ingest holds an exclusive lock and appends only whole lines. If a crash leaves a torn last line, it is skipped and never joined to a later record.
 

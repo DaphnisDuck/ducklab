@@ -198,6 +198,48 @@ class PilotTest(unittest.TestCase):
                      "own request", "wrong ack recipient", "routine ref", "extra"):
             self.assertNotIn(text, shown)
 
+    def test_one_request_and_one_ack_per_exchange_despite_new_native_ids(self):
+        ref = dict(thread=SCOTTY, turn="s1", item="h1")
+        self.fixture.deliver([
+            self.handoff(SCOTTY, "s1", "h1", "G-Dawg", "Please assess"),
+            self.handoff(SCOTTY, "s1", "h1b", "G-Dawg", "Please assess"),
+            self.handoff(SCOTTY, "s2", "h1c", "G-Dawg", "Different request, same exchange"),
+            self.ack(GDAWG, "g1", "a1", "Scotty", ref, "ACK DL9-11-COMMS-01"),
+            self.ack(GDAWG, "g1", "a1b", "Scotty", ref, "ACK DL9-11-COMMS-01"),
+            self.ack(GDAWG, "g2", "a1c", "Scotty", dict(thread=SCOTTY, turn="s2", item="h1c"), "ACK copy"),
+        ])
+        result = self.fixture.ingest().stdout
+        self.assertIn("accepted 2", result)
+        self.assertIn("duplicate 2", result)
+        self.assertIn("conflict 1", result)
+        self.assertIn("rejected 1", result)  # the ACK of the unretained copy
+        self.assertIn("s2/h1c: another request for exchange DL9-11-COMMS-01 is retained", result)
+
+        # A refresh with new native IDs, plus a native replay, adds nothing.
+        self.fixture.deliver([
+            self.handoff(SCOTTY, "s1", "h1", "G-Dawg", "Please assess"),
+            self.handoff(SCOTTY, "s9", "h9", "G-Dawg", "Please assess", 9),
+            self.ack(GDAWG, "g9", "a9", "Scotty", ref, "Second ACK", 9),
+            self.ack(SCOTTY, "s9", "a10", "G-Dawg", ref, "wrong direction", 9),
+        ], captured=utc(40))
+        result = self.fixture.ingest().stdout
+        self.assertIn("accepted 0", result)
+        self.assertIn("replayed 1", result)
+        self.assertIn("duplicate 1", result)
+        self.assertIn("conflict 1", result)
+        self.assertIn("rejected 1", result)
+
+        # Even a ledger that somehow holds a later logical copy shows only the first on reopen.
+        ledger = self.fixture.pilot / "ledger.jsonl"
+        first = json.loads(ledger.read_text().splitlines()[0])
+        ledger.write_text(ledger.read_text() + json.dumps(dict(first, item="h-late", text="late copy")) + "\n")
+        for shown in (self.fixture.show(), self.fixture.show()):
+            self.assertEqual(shown.count("Handoff  "), 1)
+            self.assertEqual(shown.count("ACK  "), 1)
+            self.assertIn("re s1/h1", shown)
+            for text in ("Different request", "ACK copy", "Second ACK", "wrong direction", "late copy"):
+                self.assertNotIn(text, shown)
+
     def test_ack_may_reference_a_request_retained_from_an_earlier_snapshot(self):
         self.fixture.deliver([self.handoff(SCOTTY, "s1", "h1", "G-Dawg", "Request")])
         self.fixture.ingest()
