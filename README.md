@@ -10,7 +10,7 @@ Ducklab is an experimental setup for owner-directed software work with Claude an
 
 [`docs/operations.md`](docs/operations.md) covers running VMs and cleaning up workspaces across hosts. Read it before you provision, start, back up, restore or retire a guest, and before you clean up at the end of an assignment or a release.
 
-[`docs/visibility-pilot.md`](docs/visibility-pilot.md) describes the opt-in, `ducklab`-only visibility pilot: bound Codex threads in Agent Output and a read-only JSON projection of the project's stores.
+[`docs/visibility-pilot.md`](docs/visibility-pilot.md) describes the opt-in, `ducklab`-only visibility pilot: bound Codex threads in Agent Output, a read-only JSON projection of the project's stores, the established Scotty and G-Dawg communication boundary, and installation.
 
 [The ddnetmirror v1.0.1 methodology evaluation](docs/methodology-evaluations/2026-11-30-ddnetmirror-v1.0.1.md) is the initial baseline for comparing development cycles.
 

@@ -2,7 +2,22 @@
 
 A one-project pilot that adds two bound Codex threads to the existing **Agent Output** timeline (#9) and gives an advisor a finite, read-only JSON projection of the project's stores (#11). Both are opt-in. They run only for project `ducklab`. With the pilot off, Agent Output behaves as before.
 
-Nothing here starts a turn, sends a message, raises a notification, or dispatches work. A handoff or ACK is something a person reads in the timeline. It is never an instruction. Codex threads stay canonical; the pilot keeps only small, completed, sanitized excerpts.
+Nothing here starts a turn, sends a message, raises a notification, or dispatches work. A handoff or ACK is something a person reads in the timeline. It is never an instruction. Codex threads stay canonical; the pilot keeps only small, completed, sanitized excerpts. [Communication](../engineering.md#communication) sets who sends what and what a handoff, receipt or ACK means.
+
+## Established boundary
+
+Ducklab Reports `0f4271360f05`, `f21804cecac0`, `5238e85e5e15` and `35a341c35115` establish the following. Anything beyond them needs its own owner-approved proof.
+
+| Path | Established |
+| --- | --- |
+| Scotty → G-Dawg | Authorized. In an authorized Scotty turn, a native send to the existing G-Dawg Work chat starts one conversational turn there. Scotty reads the reply back from that chat. |
+| G-Dawg → Scotty | No direct send. Two direct reverse sends failed, and the Work environment cannot reach the VM. G-Dawg replies in its own chat, and Scotty reads the reply back. |
+| G-Dawg reads Ducklab | Through the approved read-only [projection](#projection-11), staged as a private workstation file. G-Dawg opened it, matched its digests and saw `captured_at` advance after a refresh. Refresh is operator-initiated: someone reruns and restages the projection. Compare each freshness field only with earlier values from the same source, because workstation and VM clocks can differ by seconds. |
+| Handoffs and ACKs | Passive and directed. Agent Output showed an addressed request and its correlated ACK in each direction, kept one of each per exchange, and replayed them without adding entries. This covers display and correlation. It does not cover live dispatch or provider-level exactly-once delivery. |
+| Activation | None. The pilot starts no agent and sends no notification or dispatch, and no automated activation is approved. |
+| Owner authorship | Chat input cannot prove it. A message the owner typed and the same text sent programmatically produced records with identical exposed fields and no human-origin field. |
+| Codex App Server | An isolated, ephemeral Codex receiver woke on one explicit `turn/start` and returned a no-op ACK. That receiver was not the live Scotty session. The result qualifies neither that session nor any route to it from G-Dawg. |
+| External or plugin routes | Workspace Agent channels and custom MCP apps remain research only. This installation does not need them, and none was created. |
 
 ## Files
 
@@ -152,13 +167,42 @@ Stage the output on the owner workstation by redirecting it into the approved pr
 ssh ducklab 'ducklab-agent-output --project ducklab projection --report ID --report-sha256 HEX' > APPROVED_FOLDER/ducklab-projection.json
 ```
 
+## Install
+
+Install only after the owner approves it, and only from the landed canonical `main` in `~/ducklab`. PR #12 changed two runtime files, `bin/ducklab-project` and `bin/ducklab-agent-output`. Install both together, because the launcher runs `ducklab-agent-output` from `PATH`.
+
+1. **Record the rollback point.** Before updating `~/ducklab`, record its `HEAD` as `PREVIOUS`. Confirm the installed copies match it:
+
+   ```sh
+   git -C ~/ducklab rev-parse HEAD   # PREVIOUS
+   cmp ~/ducklab/bin/ducklab-project ~/.local/bin/ducklab-project
+   cmp ~/ducklab/bin/ducklab-agent-output ~/.local/bin/ducklab-agent-output
+   ```
+
+   If either copy differs, stop and report to the owner.
+2. **Bring in the landed source.** Run the baseline check in [Install on a guest](../README.md#install-on-a-guest) against the owner-approved `COMMIT`, which contains PR #12. A credential-free guest takes that commit through [Existing offline guest](fresh-guest.md#existing-offline-guest).
+3. **Install and verify.** Stop any `follow` pane. From `~/ducklab`, run the [Project viewers](fresh-guest.md#agent-tooling) install. Repeat both `cmp` checks from step 1, which should print nothing, and confirm the launcher resolves the installed copy:
+
+   ```sh
+   command -v ducklab-agent-output   # ~/.local/bin/ducklab-agent-output
+   ```
+
+4. **Opt in.** The coordinator writes the [binding](#binding-ducklabpilot-bindingv1), then uses the existing entrypoint, `ducklab-project --project ducklab agent-output follow --pilot`. Until then, Agent Output behaves as before.
+
 ## Rollback
 
 1. Stop any `follow --pilot` pane. Run plain `follow`, or reopen Agent Output.
 2. Remove the pilot directory, `~/.local/state/ducklab/projects/ducklab/pilot/`. That removes the binding, snapshot and ledger, and turns the pilot off.
 3. Delete any staged projection file from the approved workstation folder.
 
-Canonical Codex threads, Claude transcripts, Activity, Build & Test and Reports are never written by the pilot and need no change. To roll back the code, reinstall the previous `bin/ducklab-agent-output` and `bin/ducklab-project`.
+Canonical Codex threads, Claude transcripts, Activity, Build & Test and Reports are never written by the pilot and need no change. To roll back the code, reinstall both files as they were at `PREVIOUS` from [Install](#install). The `cmp` lines print nothing when the copies match:
+
+```sh
+git -C ~/ducklab show PREVIOUS:bin/ducklab-project > ~/.local/bin/ducklab-project
+git -C ~/ducklab show PREVIOUS:bin/ducklab-agent-output > ~/.local/bin/ducklab-agent-output
+git -C ~/ducklab show PREVIOUS:bin/ducklab-project | cmp - ~/.local/bin/ducklab-project
+git -C ~/ducklab show PREVIOUS:bin/ducklab-agent-output | cmp - ~/.local/bin/ducklab-agent-output
+```
 
 ## Tests
 
