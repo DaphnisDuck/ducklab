@@ -118,4 +118,5 @@ Stop when the authorized queue is exhausted, no further authorized work can proc
 - **Repo configuration**: the repo's `AGENTS.md`.
 - **Skills**: see [Methodology](#methodology).
 - **Publication routes**: [Public PR publication](docs/public-pr-publication.md) in the Ducklab checkout; the private owner-workstation runbook is the procedure authority.
+- **VM lifecycle and workspace retention**: `~/ducklab/docs/operations.md` in the canonical Ducklab checkout, from whichever project the work targets.
 - **Durable decisions**: GitHub.

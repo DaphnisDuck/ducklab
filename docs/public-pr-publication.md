@@ -27,7 +27,7 @@ Private repositories, other owners' repositories, owner credentials, tags, merge
 
 Each step follows the runbook and stops on any failure:
 
-1. **Before the fork push.** A fresh, independent Reviewer approved the exact head commit `SHA`; the owner authorized publication of that exact `SHA` to this target; `BASE..SHA` passed the [attribution preflight](../engineering.md#owner-attribution); and the coordinator gave the runbook's pre-push go/no-go, including the push credential's Workflows permission when the change touches workflow files.
+1. **Before the fork push.** A fresh, independent Reviewer approved the exact head commit `SHA`; the owner authorized publication of that exact `SHA` to this target; `BASE..SHA` passed the [attribution preflight](../engineering.md#owner-attribution); and the coordinator gave the runbook's pre-push go/no-go on the owner workstation, including the push credential's Workflows permission when the change touches workflow files.
 2. **Before the PR opens.** The coordinator revalidates on the owner workstation: the fork branch head still equals `SHA`, the repositories match the approved IDs, and the final PR title and body pass the attribution preflight.
 3. **After publication.** GitHub cannot pin the head commit at creation, so the coordinator reads the public PR back and confirms the bot author, base and head `SHA`, and the published commit identities.
 

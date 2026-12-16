@@ -402,6 +402,7 @@ The observable checks behind [Mandatory development environment compliance](../e
 - Every owner-facing deliverable is in Reports (`ducklab-project publish`); `ducklab-project reports` lists it.
 - Every external publication, merge and release passed the [attribution preflight](../engineering.md#owner-attribution), with emitted identities read back; each existing disclosure found is recorded at a sanitized location awaiting the owner's remediation decision.
 - Each exception is recorded as closed or expired in the assignment evidence.
+- Workspaces meet the [Workspace retention](operations.md#workspace-retention) obligation; interrupted or parked work keeps everything it needs to resume.
 - Transcripts, Build & Test records and Reports are preserved for the owner.
 
 ### Night Duck
