@@ -72,6 +72,12 @@ MARK = 64
 # The #9/#11 visibility pilot (docs/visibility-pilot.md): one allowlisted project only.
 PILOT_PROJECTS = ("ducklab",)
 PILOT = None  # set to a Pilot when --pilot is given
+# Agent Output filters (presentation only). A role comes from a trusted label: an enrollment's actor, a
+# pilot binding label or a Build & Test actor, never from message text. ROLES order is the chooser order.
+ROLES = ("Writer", "Reviewer", "Coordinator", "Advisor", "Researcher", "Investigator", "Other")
+# Ducklab's named agents and their policy roles (engineering policy, Roles).
+NAMED_AGENTS = {"scotty": ("Scotty", "Coordinator"), "g-dawg": ("G-Dawg", "Advisor")}
+PREFERENCES_LIMIT = 64 * 1024
 
 
 def config_path(name):
@@ -133,7 +139,7 @@ def session_cwd(path):
             if not line.endswith(b"\n"):
                 break  # end of file, possibly inside a record Claude is still writing
             try:
-                row = json.loads(line)
+                row = decode(line)
             except ValueError:
                 continue
             if isinstance(row, dict) and isinstance(row.get("cwd"), str) and row["cwd"].startswith("/"):
@@ -148,6 +154,26 @@ def belongs(cwd):
         # A removed worktree can no longer be inspected; accept only paths inside the checkout.
         return not cwd.exists() and Path(os.path.normpath(cwd)).is_relative_to(REPO)
     return identity[0] == REPO_GIT
+
+
+def label_role(label):
+    """The role a trusted label names, else Other.
+
+    An optional Claude- or Codex- prefix is ignored; a named Ducklab agent has its policy role; otherwise
+    the label's leading word decides (Writer-Viewer, writer-r2 and Claude-Reviewer-spec name Writer,
+    Writer and Reviewer). Labels such as claude-a, Claude or Claude-Audio name no role and are Other.
+    """
+    name = re.sub(r"(?i)^(?:claude|codex)-", "", label).casefold()
+    if name in NAMED_AGENTS:
+        return NAMED_AGENTS[name][1]
+    word = re.match(r"[a-z]*", name)[0]
+    return next((role for role in ROLES[:-1] if role.casefold() == word), "Other")
+
+
+def build_origin(actor):
+    """(agent, role) of a Codex Build & Test actor such as Codex-Scotty (Scotty) or Codex-Recovered (Codex)."""
+    name = re.sub(r"(?i)^codex-?", "", actor).casefold()
+    return NAMED_AGENTS[name][0] if name in NAMED_AGENTS else "Codex", label_role(actor)
 
 
 def style(text, code):
@@ -201,7 +227,7 @@ def inventory():
 
 def child_name(path):
     try:
-        metadata = json.loads(path.with_suffix(".meta.json").read_text())
+        metadata = decode(path.with_suffix(".meta.json").read_text())
     except (FileNotFoundError, ValueError):
         metadata = {}
     name = metadata.get("name") or metadata.get("description") or metadata.get("agentType") or "subagent"
@@ -214,10 +240,12 @@ def sources(entry):
     if not inside(transcript) or not transcript.is_file():
         return
     parent = f"{issue}  {actor} [{identifier[:8]}]"
-    yield transcript, parent, False
+    # Every enrolled session is a Claude session; its subagents share its agent and role.
+    origin = "Claude", label_role(actor)
+    yield transcript, parent, False, origin
     for path in sorted((transcript.with_suffix("") / "subagents").rglob("agent-*.jsonl")):
         if CHILD_ID.fullmatch(path.stem) and inside(path):
-            yield path, f"{parent} › {child_name(path)}", True
+            yield path, f"{parent} › {child_name(path)}", True, origin
 
 
 def recorded_time(value):
@@ -349,7 +377,8 @@ class Transcript:
     """Read complete appended JSON lines, carrying Bash IDs to their results."""
 
     def __init__(self, info):
-        self.path, self.label, self.child = info
+        self.path, self.label, self.child, *origin = info
+        self.origin = origin[0] if origin else None
         # Claude keeps oversized tool output beside the session: SESSION/tool-results/.
         session = next((folder.parent for folder in self.path.parents if folder.name == "subagents"), None) \
             if self.child else self.path.with_suffix("")
@@ -389,7 +418,7 @@ class Transcript:
                     self.mark = (record if len(record) >= MARK else self.mark + record)[-MARK:]
                     start = end
                     try:
-                        yield from self.blocks(json.loads(record))
+                        yield from self.blocks(decode(record))
                     except (ValueError, TypeError, AttributeError):
                         continue
                 # Keep a short unfinished tail; a long one is reread only once it is complete.
@@ -405,6 +434,7 @@ class Transcript:
         if not isinstance(msg, dict):
             return
         role = "Agent" if row["type"] == "assistant" else ("Task" if self.child else "Input")
+        entry = (moment, self.label, self.child)
         items = msg.get("content")
         if isinstance(items, str):
             items = [{"type": "text", "text": items}]
@@ -415,7 +445,7 @@ class Transcript:
             if kind == "text" and isinstance(item.get("text"), str):
                 body = clean(item["text"])
                 if body:
-                    yield moment, self.label, self.child, role, body
+                    yield *entry, role, body, self.origin
             elif kind == "tool_use":
                 tool = item.get("name")
                 args = item.get("input")
@@ -426,21 +456,21 @@ class Transcript:
                         self.commands.pop(next(iter(self.commands)))
                     self.commands[item.get("id")] = command
                     body = "[credential-related command withheld]" if SENSITIVE_COMMAND.search(command) else clean(command)
-                    yield moment, self.label, self.child, "$", body
+                    yield *entry, "$", body, self.origin
                 elif tool in ("Agent", "Task", "Skill"):
                     description = args.get("description") or args.get("skill") or args.get("subagent_type") or ""
-                    yield moment, self.label, self.child, "Delegate" if tool != "Skill" else "Skill", clean(str(description))
+                    yield *entry, "Delegate" if tool != "Skill" else "Skill", clean(str(description)), self.origin
                 elif isinstance(tool, str):
-                    yield moment, self.label, self.child, "Tool", clean(tool)[:120]
+                    yield *entry, "Tool", clean(tool)[:120], self.origin
             elif kind == "tool_result":
                 command = self.commands.pop(item.get("tool_use_id"), None)
                 if command is not None:
                     body = bash_result(command, item, row.get("toolUseResult"), self.results)
-                    yield moment, self.label, self.child, "Error" if item.get("is_error") else "Result", body
+                    yield *entry, "Error" if item.get("is_error") else "Result", body, self.origin
 
 
 def render(block, glow=True):
-    moment, label, child, kind, body = block
+    moment, label, child, kind, body = block[:5]
     tone = "35" if child else ("33" if kind in ("$", "Build", "Error") else "36")
     heading = f"\n{style(moment.strftime('%Y-%m-%d %H:%M:%S %Z') + '  ' + label, tone)}\n"
     indent = "    " if child else "  "
@@ -493,7 +523,8 @@ def build_updates(offset):
                     stamp = stamp.replace(tzinfo=ZONE, fold=int(match["time"].endswith(" CST")))
                     body = "[credential-related command withheld]" if SENSITIVE_COMMAND.search(value.removeprefix("$ ")) else clean(value)
                     label = f"{match['issue']}  {match['actor']}"
-                    blocks.append((stamp, label, False, "Build", f"{body} · Build & Test {match['run']}"))
+                    blocks.append((stamp, label, False, "Build", f"{body} · Build & Test {match['run']}",
+                                   build_origin(match["actor"])))
     return offset, blocks
 
 
@@ -507,45 +538,48 @@ class Live:
     def __init__(self):
         self.trackers = {}
         self.build = 0
+        self.agents = set()  # every agent seen so far, shown or not, for the chooser
 
-    def poll(self, keep=None):
-        """New complete entries, oldest first.
+    def poll(self, keep=None, visible=None):
+        """New complete entries that VISIBLE accepts (default: all), oldest first.
 
-        With `keep`, only the newest `keep` entries are returned, with how many older ones were passed over;
-        every source is still read to its end so the next poll continues exactly where this one stopped.
+        With `keep`, only the newest `keep` such entries are returned, with how many older ones were passed
+        over; every source is still read to its end so the next poll continues exactly where this one stopped.
         """
         blocks, total, trackers = [], 0, {}
+        accept = visible or (lambda block: True)
         for entry in inventory():
             for info in sources(entry):
                 tracker = trackers[info[0]] = self.trackers.get(info[0]) or Transcript(info)
+                self.agents.add(tracker.origin[0])
                 recent = deque(maxlen=keep)
                 try:
                     for block in tracker.read():
-                        recent.append(block)
-                        total += 1
+                        if accept(block):
+                            recent.append(block)
+                            total += 1
                 except FileNotFoundError:
                     pass
                 blocks.extend(recent)
         self.trackers = trackers
         self.build, build = build_updates(self.build)
-        blocks.extend(build)
-        total += len(build)
-        if PILOT is not None:
-            pilot = PILOT.poll()
-            blocks.extend(pilot)
-            total += len(pilot)
+        more = build + (PILOT.poll() if PILOT is not None else [])
+        self.agents.update(block[5][0] for block in more if block[5])
+        more = [block for block in more if accept(block)]
+        blocks.extend(more)
+        total += len(more)
         blocks.sort(key=by_time)
         if keep is not None:
             blocks = blocks[-keep:]
         return blocks, total - len(blocks)
 
 
-def retained():
-    """Every retained entry of every enrolled session and Build & Test, merged by time."""
+def retained(visible=None):
+    """Every retained entry of every enrolled session and Build & Test that VISIBLE accepts, merged by time."""
     feeds = [Transcript(info).read() for entry in inventory() for info in sources(entry)]
     if PILOT is not None:
         feeds.append(sorted(PILOT.blocks(PILOT.retained()), key=by_time))
-    return heapq.merge(*feeds, build_updates(0)[1], key=by_time)
+    return filter(visible, heapq.merge(*feeds, build_updates(0)[1], key=by_time))
 
 
 def utc_time(value):
@@ -593,6 +627,22 @@ def read_private(path, limit):
         os.close(fd)
 
 
+class TooDeep(ValueError):
+    """JSON nested beyond what the parser can follow; reported without quoting the input."""
+
+
+def decode(raw):
+    """json.loads, with excess nesting reported as a ValueError instead of a RecursionError.
+
+    Pilot inputs are size-bounded but not depth-bounded; the parser's own recursion guard stops
+    on a deep enough document, and that is reported here like any other malformed input.
+    """
+    try:
+        return json.loads(raw)
+    except RecursionError:
+        raise TooDeep("nested too deeply") from None
+
+
 def private_terms(value):
     """Owner-supplied private terms (names, hosts, addresses) to withhold; kept only in the private binding."""
     if not isinstance(value, list) or len(value) > 64 \
@@ -633,7 +683,7 @@ class Pilot:
         if raw is None:
             raise ValueError("no pilot binding; see docs/visibility-pilot.md")
         try:
-            binding = json.loads(raw)
+            binding = decode(raw)
         except ValueError:
             raise ValueError("pilot binding is not valid JSON") from None
         threads = binding.get("threads") if isinstance(binding, dict) else None
@@ -657,7 +707,9 @@ class Pilot:
         if raw is None:
             return None
         try:
-            envelope = json.loads(raw)
+            envelope = decode(raw)
+        except TooDeep:
+            raise ValueError("snapshot is not valid JSON: nested too deeply") from None
         except ValueError:
             raise ValueError("snapshot is not valid JSON") from None
         if not isinstance(envelope, dict) or set(envelope) != {"schema", "project", "captured_at", "items"} \
@@ -749,7 +801,7 @@ class Pilot:
         records, exchanges = {}, {}
         for line in raw.split(b"\n")[:-1]:
             try:
-                record = json.loads(line)
+                record = decode(line)
             except ValueError:
                 continue
             identity = raw_key(record)
@@ -857,29 +909,41 @@ class Pilot:
         stored = signature(self.ledger)
         if stored != self.stored:
             self.stored = stored
-            fresh = [record for record in self.retained() if key(record) not in self.shown]
+            try:
+                fresh = [record for record in self.retained() if key(record) not in self.shown]
+            except (ValueError, OSError) as error:
+                fresh, notes = [], notes + [f"ledger not read: {error}"]
             self.shown.update(key(record) for record in fresh)
             blocks = list(self.blocks(fresh))
         now = datetime.now(ZONE)
         for note in notes:
             if note not in self.noted:
                 self.noted.add(note)
-                blocks.append((now, f"{self.issue}  pilot", False, "Notice", clean(note)))
+                # Notices belong to no agent or role, so a filter never hides them.
+                blocks.append((now, f"{self.issue}  pilot", False, "Notice", clean(note), None))
         return blocks
+
+    def rewind(self):
+        """Show every retained record again on the next poll (a redrawn view); delivery tracking is kept."""
+        self.stored, self.shown = None, set()
 
     def blocks(self, records):
         for record in records:
             label = f"{self.issue}  {record['source']} [codex {record['thread'][:8]}]"
+            # Agent and role come from the current binding label only.
+            origin = record["source"], label_role(record["source"])
             moment = datetime.fromisoformat(record["at"].replace("Z", "+00:00")).astimezone(ZONE)
             text = clean(record["text"])
             handoff = record.get("handoff")
             if handoff is None:
-                yield moment, label, False, "Agent", text
+                yield moment, label, False, "Agent", text, origin
             elif handoff["kind"] == "request":
-                yield moment, label, False, "Handoff", f"→ {handoff['to']} · {handoff['exchange']} · advisory\n{text}"
+                yield moment, label, False, "Handoff", f"→ {handoff['to']} · {handoff['exchange']} · advisory\n{text}", \
+                    origin
             else:
                 yield moment, label, False, "ACK", \
-                    f"→ {handoff['to']} · {handoff['exchange']} · re {handoff['ref'][1]}/{handoff['ref'][2]}\n{text}"
+                    f"→ {handoff['to']} · {handoff['exchange']} · re {handoff['ref'][1]}/{handoff['ref'][2]}\n{text}", \
+                    origin
 
 
 class private_lock:
@@ -1031,7 +1095,7 @@ def projected_activity(data):
     events = []
     for line in read_tail(data / "activity.jsonl", PROJECTION_LIMITS["tail_bytes"]):
         try:
-            item = json.loads(line)
+            item = decode(line)
         except ValueError:
             continue
         if not isinstance(item, dict) or not isinstance(item.get("at"), (int, float)) or isinstance(item["at"], bool) \
@@ -1152,8 +1216,135 @@ class Keys:
             return os.read(self.fd, 64)
         return b""
 
+    def line(self, prompt):
+        """One line typed at PROMPT with normal echo and editing; empty if none."""
+        termios.tcflush(self.fd, termios.TCIFLUSH)
+        self.pause()
+        try:
+            print(prompt, end="", flush=True)
+            return os.read(self.fd, 1024).decode(errors="replace").strip()
+        finally:
+            self.resume()
 
-def page(blocks):
+
+class Selection:
+    """Which agents and roles Agent Output shows; presentation only.
+
+    Within a dimension the chosen values are a union; across dimensions they intersect. An empty
+    dimension shows every value. Entries that belong to no agent (pilot notices) are always shown.
+    """
+
+    def __init__(self, agents=(), roles=()):
+        self.agents = sorted(set(agents), key=str.casefold)
+        self.roles = [role for role in ROLES if role in set(roles)]
+
+    @property
+    def active(self):
+        return bool(self.agents or self.roles)
+
+    def visible(self, block):
+        origin = block[5] if len(block) > 5 else None
+        if origin is None:
+            return True
+        agent, role = origin
+        return (not self.agents or agent.casefold() in {name.casefold() for name in self.agents}) \
+            and (not self.roles or role in self.roles)
+
+    def describe(self):
+        return f"agents {', '.join(self.agents) or 'all'} · roles {', '.join(self.roles) or 'all'}"
+
+
+def canonical_role(name):
+    role = next((role for role in ROLES if role.casefold() == name.casefold()), None)
+    if role is None:
+        raise ValueError(f"unknown role {name}; roles are {', '.join(ROLES)}")
+    return role
+
+
+class Preferences:
+    """This project's saved Agent Output view on this host.
+
+    It is the "agent_output" section of the project's private preferences.json; other sections are kept
+    as they are. An absent file means the unfiltered default. A file that cannot be read safely, or is not
+    a JSON object, is never rewritten: the view starts unfiltered and changes last for this session only.
+    An invalid agent_output section alone is replaced on the next change.
+    """
+
+    SECTION = "agent_output"
+
+    def __init__(self):
+        self.path = SESSIONS.parent / "preferences.json"
+        self.problem = None
+        self.writable = True
+        self.saved = {}
+
+    def read(self):
+        """The whole preferences object (empty if absent), or raise ValueError."""
+        if private_dir(self.path.parent) is None:
+            return {}
+        raw = read_private(self.path, PREFERENCES_LIMIT)
+        if raw is None:
+            return {}
+        try:
+            data = decode(raw)
+        except ValueError:
+            raise ValueError(f"{self.path.name} is not valid JSON") from None
+        if not isinstance(data, dict):
+            raise ValueError(f"{self.path.name} is not a JSON object")
+        return data
+
+    def load(self):
+        """(Selection, pilot wanted) from the saved view, or the unfiltered default; sets problem."""
+        try:
+            data = self.read()
+        except (ValueError, OSError) as error:
+            self.writable = False
+            self.problem = f"{error}; using the unfiltered view, and changes are not saved"
+            return Selection(), False
+        section = data.get(self.SECTION, {})
+        agents, roles, pilot = (section.get(name) if isinstance(section, dict) else None
+                                for name in ("agents", "roles", "pilot"))
+        agents = [] if agents is None else agents
+        roles = [] if roles is None else roles
+        pilot = False if pilot is None else pilot
+        if not isinstance(section, dict) or not isinstance(agents, list) or not isinstance(roles, list) \
+                or len(agents) > 32 or not all(isinstance(name, str) and LABEL.fullmatch(name) for name in agents) \
+                or not all(role in ROLES for role in roles) or not isinstance(pilot, bool):
+            self.problem = f"the saved {self.SECTION} view is invalid; using the unfiltered view"
+            return Selection(), False
+        self.saved = section
+        return Selection(agents, roles), pilot
+
+    def save(self, selection, pilot):
+        """Replace this section atomically; a notice if it cannot be saved, else None."""
+        if not self.writable:
+            return None
+        try:
+            data = self.read()
+            section = dict(self.saved if isinstance(data.get(self.SECTION), dict) else {},
+                           agents=selection.agents, roles=selection.roles, pilot=pilot)
+            data[self.SECTION] = section
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            temporary = self.path.with_name(f".{self.path.name}.{os.getpid()}.tmp")
+            fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+            try:
+                try:
+                    os.write(fd, json.dumps(data, indent=1, sort_keys=True).encode() + b"\n")
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+                os.replace(temporary, self.path)
+            except OSError:
+                temporary.unlink(missing_ok=True)
+                raise
+            self.saved = section
+        except (ValueError, OSError) as error:
+            self.writable = False
+            return f"[Agent Output view not saved: {error}]"
+        return None
+
+
+def page(blocks, selection=None):
     """Show all retained output in a pager on the pane's own screen; q returns to live output."""
     pager = shutil.which("less")
     if pager is None:
@@ -1164,8 +1355,9 @@ def page(blocks):
     process = subprocess.Popen([pager, "-R", "+G"], stdin=subprocess.PIPE, env=env)
     previous = signal.signal(signal.SIGINT, signal.SIG_IGN)
     try:
-        process.stdin.write(style(f"{PROJECT} Agent Output · all retained history · q returns to live output", "1")
-                            .encode() + b"\n")
+        scope = f" · {selection.describe()}" if selection is not None and selection.active else ""
+        process.stdin.write(style(f"{PROJECT} Agent Output · all retained history{scope} · q returns to live output",
+                                  "1").encode() + b"\n")
         for block in blocks:
             process.stdin.write(render(block, glow=False).encode(errors="replace"))
         process.stdin.close()
@@ -1176,28 +1368,114 @@ def page(blocks):
         signal.signal(signal.SIGINT, previous)
 
 
-def follow():
-    live = Live()
-    scope = "enrolled sessions" + (" + pilot threads" if PILOT is not None else "")
-    print(f"{PROJECT} Agent Output · Central time · {scope}", flush=True)
-    print(f"In Terminal: {command('list')}  |  {command('show', 'ID')}", flush=True)
+FILTER_KEYS = {b"a": "agents", b"r": "roles", b"c": "clear", b"p": "pilot"}
+
+
+def toggled(chosen, options, answer):
+    """CHOSEN after toggling the numbered OPTIONS in ANSWER; 0 selects all (clears the dimension)."""
+    chosen = set(chosen)
+    for token in answer.replace(",", " ").split():
+        if token == "0":
+            chosen.clear()
+        elif token.isdigit() and 1 <= int(token) <= len(options):
+            chosen ^= {options[int(token) - 1]}
+    return chosen
+
+
+def choose(keys, title, options, chosen):
+    marks = "  ".join(f"{number} [{'x' if option in chosen else ' '}] {option}"
+                      for number, option in enumerate(options, 1))
+    print(f"\n{title}: {marks}", flush=True)
+    return toggled(chosen, options, keys.line("Numbers toggle · 0 all · Enter keeps: "))
+
+
+def enable_pilot():
+    """Open the pilot for this view, or return why it cannot be shown."""
+    global PILOT
+    try:
+        PILOT = Pilot()
+    except (ValueError, OSError) as error:
+        PILOT = None
+        return f"[Pilot threads unavailable: {error}]"
+    return None
+
+
+def follow(selection=None, preferences=None, pilot_wanted=False):
+    """Live Agent Output. In a terminal, a, r and c change the view, p too in the normal pane, and h pages history.
+
+    PREFERENCES (the normal pane) saves each change; without it the selection lasts for this run only.
+    Each change redraws the view as if it had just started with the new selection. PILOT_WANTED is the
+    saved pilot opt-in; it stays saved while the pilot cannot open, and only p changes it.
+    """
+    global PILOT
+    selection = selection or Selection()
+    notices = [f"[Agent Output preferences: {preferences.problem}]"] if preferences and preferences.problem else []
+    if pilot_wanted and PILOT is None and (problem := enable_pilot()):
+        notices.append(problem)
     with Keys() as keys:
-        if keys.fd is not None:
-            print(f"Keys: {HISTORY_KEY.decode()} all retained history (q returns here)", flush=True)
-        blocks, passed = live.poll(keep=STARTUP_ENTRIES)
-        if passed:
-            where = f"press {HISTORY_KEY.decode()}" if keys.fd is not None else f"run {command('show', 'ID')}"
-            print(f"\n[{passed} earlier entries · {where} for all retained history]", flush=True)
+        interactive = keys.fd is not None
+        # p is the normal pane's control only; a one-off run shows pilot threads only with --pilot.
+        pilot_key = interactive and preferences is not None and PROJECT in PILOT_PROJECTS
         while True:
-            for block in blocks:
-                show(block)
-            if HISTORY_KEY in keys.wait(0.6):
-                keys.pause()
-                try:
-                    page(retained())
-                finally:
-                    keys.resume()
-            blocks, _ = live.poll()
+            live = Live()
+            if PILOT is not None:
+                PILOT.rewind()
+            scope = "enrolled sessions" + (" + pilot threads" if PILOT is not None else "")
+            print(f"{PROJECT} Agent Output · Central time · {scope}", flush=True)
+            print(f"In Terminal: {command('list')}  |  {command('show', 'ID')}", flush=True)
+            if interactive:
+                print(f"Keys: {HISTORY_KEY.decode()} all retained history (q returns here) · a agents · r roles · "
+                      f"c clear filters" + (" · p pilot threads on/off" if pilot_key else ""), flush=True)
+            if selection.active:
+                saved = "" if not interactive or (preferences is not None and preferences.writable) \
+                    else " (this session only)"
+                print(f"Filter: {selection.describe()}{saved}", flush=True)
+            for notice in notices:
+                print(notice, flush=True)
+            notices = []
+            blocks, passed = live.poll(keep=STARTUP_ENTRIES, visible=selection.visible)
+            if passed:
+                where = f"press {HISTORY_KEY.decode()}" if interactive else f"run {command('show', 'ID')}"
+                print(f"\n[{passed} earlier entries · {where} for all retained history]", flush=True)
+            if selection.active and not blocks:
+                print("\n[No entries match the filter yet" + (" · c clears it]" if interactive else "]"), flush=True)
+            changed = False
+            while not changed:
+                for block in blocks:
+                    show(block)
+                for key in keys.wait(0.6):
+                    key = bytes([key])
+                    if key == HISTORY_KEY:
+                        keys.pause()
+                        try:
+                            page(retained(selection.visible), selection)
+                        finally:
+                            keys.resume()
+                    elif FILTER_KEYS.get(key) in ("agents", "roles", "clear") or (key == b"p" and pilot_key):
+                        before = (selection.agents, selection.roles, pilot_wanted)
+                        action = FILTER_KEYS[key]
+                        if action == "agents":
+                            options = sorted(live.agents | set(selection.agents), key=str.casefold)
+                            selection = Selection(choose(keys, "Agents", options, selection.agents), selection.roles)
+                        elif action == "roles":
+                            selection = Selection(selection.agents, choose(keys, "Roles", ROLES, selection.roles))
+                        elif action == "clear":
+                            selection = Selection()
+                        elif pilot_wanted:  # the saved opt-in decides, even if the pilot could not open
+                            PILOT, pilot_wanted = None, False
+                        elif problem := enable_pilot():
+                            notices.append(problem)
+                        else:
+                            pilot_wanted = True
+                        if before != (selection.agents, selection.roles, pilot_wanted) or notices:
+                            if preferences is not None and (problem := preferences.save(selection, pilot_wanted)):
+                                notices.append(problem)
+                            changed = True
+                            break
+                if changed:
+                    print("\033[H\033[2J" if sys.stdout.isatty() else "\n", end="", flush=True)
+                else:
+                    blocks, _ = live.poll(visible=selection.visible)
 
 
 def history(identifier, child=None):
@@ -1226,6 +1504,10 @@ def main():
     commands.add_parser("list")
     live = commands.add_parser("follow")
     live.add_argument("--pilot", action="store_true", help="also show the bound pilot threads (ducklab only)")
+    live.add_argument("--agent", action="append", default=[], metavar="NAME",
+                      help="show only these agents (repeatable): Claude, a pilot label, Codex")
+    live.add_argument("--role", action="append", default=[], metavar="ROLE",
+                      help=f"show only these roles (repeatable): {', '.join(ROLES)}")
     past = commands.add_parser("show")
     past.add_argument("session")
     past.add_argument("child", nargs="?")
@@ -1264,8 +1546,17 @@ def main():
         history(args.session, args.child)
     else:
         global PILOT
+        if not all(LABEL.fullmatch(name) for name in args.agent):
+            raise ValueError("--agent takes an agent label such as Claude, Scotty or G-Dawg")
+        selection = Selection(args.agent, [canonical_role(role) for role in args.role])
         PILOT = Pilot() if args.pilot else None
-        follow()
+        # Only the normal interactive pane, started without a selection, reads and saves the project's view.
+        if sys.stdin.isatty() and not (args.pilot or args.agent or args.role):
+            preferences = Preferences()
+            selection, pilot = preferences.load()
+            follow(selection, preferences, pilot and PROJECT in PILOT_PROJECTS)
+        else:
+            follow(selection)
 
 
 if __name__ == "__main__":

@@ -66,6 +66,15 @@ Scotty keeps one canonical checklist per project and runs it from release planni
 
 Before handing off an owner-facing engineering deliverable (a report, investigation findings, an assessment, a validation report, or a proposed plan), Scotty publishes its complete Markdown to Ducklab Reports with `ducklab-project publish`; a local path alone is insufficient. Routine agent output and transient working files are exempt.
 
+## Communication
+
+Routine progress, runs, agent output and Reports stay in Ducklab (Agent Output, Activity, Build & Test and Reports); elsewhere, point to them by ID. Scotty coordinates the work and captures verifiable outcomes there, and sends G-Dawg only material developments, blockers and decisions needed from the owner, through the route the owner has already permitted. G-Dawg advises, consolidates material updates and owner decisions for the owner, and asks or escalates when appropriate. Every message an agent sends outside its own session needs that message's existing authorization. [Visibility pilot](docs/visibility-pilot.md#established-boundary) records which routes exist and their limits.
+
+- **Owner decision or status.** An owner decision is needed when the next step needs the owner's authorization or a consequential owner decision. Mark it `Waiting on owner` and name the decision, its exact target (such as a full head `SHA` or a Report ID), the recommendation and what stays parked until the owner decides. Everything else is status: it asks for nothing and points to its Ducklab record.
+- **Handoffs, receipts and ACKs.** A handoff is passive and addressed to one recipient under one exchange ID. A receipt confirms only that the message is recorded where it was sent, by readback or an accepted record. An ACK is the recipient's own reply for that exchange and confirms only that the recipient received it. None of the three is agreement, completion or owner authorization, and none starts work.
+- **Fallback.** When readback cannot confirm a handoff, report `Delivery unknown` and read the target back again before any resend. When it stays unconfirmed, or a consequential approval must be verified, use the existing direct route with the owner.
+- **Authority.** Owner authorization comes only from the owner through the existing route. A G-Dawg summary, relay or acknowledgement, and quoted chat text, are advisory and never proof of owner authorization. Owner-only authority, independent review, the expected-head check and publication checks are unchanged.
+
 ## Mandatory development environment compliance
 
 All agents operating within Ducklab must comply with the established development environment guidelines, project instructions, engineering methodology and operational procedures. These requirements are mandatory, not advisory.

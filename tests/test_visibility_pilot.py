@@ -419,6 +419,44 @@ class PilotTest(unittest.TestCase):
         self.assertEqual(text.count("routine progress"), 1)
         self.assertEqual(text.count("later reply"), 1)
 
+    def test_deeply_nested_snapshot_is_refused_without_stopping_the_viewer(self):
+        self.fixture.deliver([message(SCOTTY, "t1", "i1", "before nesting")])
+        live = self.follow("--pilot")
+        live.until("before nesting")
+        ledger = (self.fixture.pilot / "ledger.jsonl").read_bytes()
+        deep = '{"schema": "ducklab.pilot-snapshot.v1", "items": ' + "[" * 100_000 + "]" * 100_000 + "}"
+        self.assertLess(len(deep), 256 * 1024)
+        self.fixture.deliver(None, raw=deep)
+        text = live.until("snapshot not ingested")
+        self.assertIn("nested too deeply", text)
+        self.assertNotIn("[[[", text)
+        self.assertIsNone(live.poll())
+        self.assertEqual((self.fixture.pilot / "ledger.jsonl").read_bytes(), ledger)
+        result = self.fixture.ingest(check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn("Traceback", result.stderr)
+        self.assertIn("nested too deeply", result.stderr)
+        self.assertLess(len(result.stderr), 200)
+        self.fixture.deliver([message(GDAWG, "t2", "i2", "after a valid replacement", 2)], captured=utc(31))
+        live.until("after a valid replacement")
+        self.assertIsNone(live.poll())
+
+    def test_deeply_nested_ledger_line_and_binding_fail_safely(self):
+        self.fixture.deliver([message(SCOTTY, "t1", "i1", "kept")])
+        self.fixture.ingest()
+        with (self.fixture.pilot / "ledger.jsonl").open("a") as ledger:
+            ledger.write("[" * 50_000 + "]" * 50_000 + "\n")
+        self.fixture.deliver([message(SCOTTY, "t1", "i2", "later", 2)], captured=utc(31))
+        self.assertIn("accepted 1", self.fixture.ingest().stdout)
+        shown = self.fixture.show()
+        self.assertIn("kept", shown)
+        self.assertIn("later", shown)
+        (self.fixture.pilot / "binding.json").write_text("[" * 8000 + "]" * 8000)
+        result = self.fixture.run("pilot", "show", check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn("Traceback", result.stderr)
+        self.assertIn("pilot binding", result.stderr)
+
 
 REPORT = "a1b2c3d4e5f6"
 RUN = "0123456789ab"

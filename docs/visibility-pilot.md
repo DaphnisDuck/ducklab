@@ -2,7 +2,22 @@
 
 A one-project pilot that adds two bound Codex threads to the existing **Agent Output** timeline (#9) and gives an advisor a finite, read-only JSON projection of the project's stores (#11). Both are opt-in. They run only for project `ducklab`. With the pilot off, Agent Output behaves as before.
 
-Nothing here starts a turn, sends a message, raises a notification, or dispatches work. A handoff or ACK is something a person reads in the timeline. It is never an instruction. Codex threads stay canonical; the pilot keeps only small, completed, sanitized excerpts.
+Nothing here starts a turn, sends a message, raises a notification, or dispatches work. A handoff or ACK is something a person reads in the timeline. It is never an instruction. Codex threads stay canonical; the pilot keeps only small, completed, sanitized excerpts. [Communication](../engineering.md#communication) sets who sends what and what a handoff, receipt or ACK means.
+
+## Established boundary
+
+Ducklab Reports `0f4271360f05`, `f21804cecac0`, `5238e85e5e15` and `35a341c35115` establish the following. Anything beyond them needs its own owner-approved proof.
+
+| Path | Established |
+| --- | --- |
+| Scotty → G-Dawg | Authorized. In an authorized Scotty turn, a native send to the existing G-Dawg Work chat starts one conversational turn there. Scotty reads the reply back from that chat. |
+| G-Dawg → Scotty | Not established. In the attempts those Reports record, two direct reverse sends from the G-Dawg Work chat failed, and that Work environment did not reach the VM over the route tried. This is the result of those attempts, not a permanent limit. G-Dawg replies in its own chat, and Scotty reads the reply back. |
+| G-Dawg reads Ducklab | Through the approved read-only [projection](#projection-11), staged as a private workstation file. G-Dawg opened it, matched its digests and saw `captured_at` advance after a refresh. Refresh is operator-initiated: someone reruns and restages the projection. Compare each freshness field only with earlier values from the same source, because workstation and VM clocks can differ by seconds. |
+| Handoffs and ACKs | Passive and directed. Agent Output showed an addressed request and its correlated ACK in each direction, kept one of each per exchange, and replayed them without adding entries. This covers display and correlation. It does not cover live dispatch or provider-level exactly-once delivery. |
+| Activation | None. The pilot starts no agent and sends no notification or dispatch, and no automated activation is approved. |
+| Owner authorship | Chat input cannot prove it. A message the owner typed and the same text sent programmatically produced records with identical exposed fields and no human-origin field. |
+| Codex App Server | An isolated, ephemeral Codex receiver woke on one explicit `turn/start` and returned a no-op ACK. That receiver was not the live Scotty session. The result qualifies neither that session nor any route to it from G-Dawg. |
+| External or plugin routes | Workspace Agent channels and custom MCP apps remain research only. This installation does not need them, and none was created. |
 
 ## Files
 
@@ -82,12 +97,33 @@ ssh ducklab 'umask 077 && cat > ~/.local/state/ducklab/projects/ducklab/pilot/.s
 ## Agent Output (#9)
 
 ```sh
-ducklab-project --project ducklab agent-output follow --pilot   # live timeline with the bound threads
+ducklab-project --project ducklab agent-output follow           # normal pane: uses the saved view, including the pilot opt-in
+ducklab-project --project ducklab agent-output follow --pilot   # one-off run with the bound threads
 ducklab-project --project ducklab agent-output pilot ingest     # merge snapshot.json into the ledger; prints counts
 ducklab-project --project ducklab agent-output pilot show       # finite readback of every retained pilot record
 ```
 
-`follow --pilot` ingests each new delivery it sees and shows new records in the existing chronological timeline, in Central time like every other entry. Pressing `h` shows them in the full history. Labels read `9-11  Scotty [codex 0123abcd]`. Kinds are `Agent` for routine output, `Handoff` (`→ G-Dawg · EXCHANGE · advisory`) and `ACK` (`→ Scotty · EXCHANGE · re TURN/ITEM`). Rejections and conflicts appear once each as `Notice` lines. Without `--pilot`, nothing from the pilot directory is read.
+While the pilot is shown, Agent Output ingests each new delivery it sees and shows new records in the existing chronological timeline, in Central time like every other entry. Labels read `9-11  Scotty [codex 0123abcd]`. Kinds are `Agent` for routine output, `Handoff` (`→ G-Dawg · EXCHANGE · advisory`) and `ACK` (`→ Scotty · EXCHANGE · re TURN/ITEM`). Rejections and conflicts appear once each as `Notice` lines. In a running pane, a later snapshot, ledger line or binding nested too deeply for the parser is refused with a short notice, and the pane keeps running. The ledger is unchanged, and the next valid replacement snapshot ingests normally with every retained record kept. A one-off `--pilot` run whose binding is invalid when it starts exits instead, with a brief diagnostic.
+
+### Normal pane and saved view
+
+The **normal pane** is plain `follow` on a terminal, as the launcher's Agent Output tab starts it. It reads the project's saved view from `~/.local/state/ducklab/projects/ducklab/preferences.json` (section `agent_output`) and saves each change there:
+
+| Key | Effect |
+| --- | --- |
+| `a` | Choose agents (Claude, Codex, or a bound label such as Scotty or G-Dawg). |
+| `r` | Choose roles (Writer, Reviewer, Coordinator, Advisor, Researcher, Investigator, Other). |
+| `c` | Clear both filters. |
+| `p` | Turn the saved pilot opt-in on or off. Ducklab only. |
+| `h` | Page all retained history that matches the current filter; `q` returns. |
+
+A chooser lists numbered values. Type numbers separated by spaces or commas to toggle each one, `0` to select all (clear that filter), or Enter to keep the current choice. Chosen values combine as a union within agents or within roles, and the two filters intersect. An empty filter shows everything. Pilot notices are always shown. Each change redraws the view as if it had just started.
+
+The pilot opt-in is saved. Once `p` has saved it on, every later normal pane, including one reopened after a restart, reads the pilot directory until `p` saves it off. The scope line ends `+ pilot threads` while the pilot is shown. If the binding cannot be opened, the pane shows `Pilot threads unavailable` and the opt-in stays saved. `p` still turns it off and saves that, and a pane reopened afterwards starts with the pilot off. If the preferences file cannot be read safely, the pane starts unfiltered with the pilot off and saves nothing that session.
+
+### One-off runs
+
+Any of `--pilot`, `--agent NAME` or `--role ROLE` (each repeatable), or a non-terminal standard input, makes a **one-off run**. It neither reads nor writes the saved view. It has no `p` control and shows the pilot threads only with `--pilot`. Its `--agent` and `--role` filters apply to that run and are not saved. Filters act after ingest, so the ledger, deduplication, projection and transcripts are unaffected.
 
 ### Deduplication
 
@@ -152,14 +188,68 @@ Stage the output on the owner workstation by redirecting it into the approved pr
 ssh ducklab 'ducklab-agent-output --project ducklab projection --report ID --report-sha256 HEX' > APPROVED_FOLDER/ducklab-projection.json
 ```
 
+## Install
+
+Install only after the owner approves it, and only from the landed canonical `main` in `~/ducklab`. PR #12 changed two runtime files, `bin/ducklab-project` and `bin/ducklab-agent-output`. Install both together, because the launcher runs `ducklab-agent-output` from `PATH`.
+
+1. **Record the rollback point.** Before updating `~/ducklab`, record its `HEAD` as `PREVIOUS` and the installed copies' digests as `PROJECT_SHA256` and `AGENT_OUTPUT_SHA256`. Confirm the installed copies match `PREVIOUS`:
+
+   ```sh
+   git -C ~/ducklab rev-parse HEAD   # PREVIOUS
+   sha256sum ~/.local/bin/ducklab-project ~/.local/bin/ducklab-agent-output
+   cmp ~/ducklab/bin/ducklab-project ~/.local/bin/ducklab-project
+   cmp ~/ducklab/bin/ducklab-agent-output ~/.local/bin/ducklab-agent-output
+   ```
+
+   If either copy differs, stop and report to the owner.
+2. **Bring in the landed source.** Run the baseline check in [Install on a guest](../README.md#install-on-a-guest) against the owner-approved `COMMIT`, which contains PR #12. A credential-free guest takes that commit through [Existing offline guest](fresh-guest.md#existing-offline-guest).
+3. **Install and verify.** Stop any `follow` pane. From `~/ducklab`, run the [Project viewers](fresh-guest.md#agent-tooling) install. Repeat both `cmp` checks from step 1, which should print nothing, and confirm the launcher resolves the installed copy:
+
+   ```sh
+   command -v ducklab-agent-output   # ~/.local/bin/ducklab-agent-output
+   ```
+
+   A viewer that was left running keeps the code it started with. Restart or reopen it to use the installed files.
+
+4. **Opt in.** The coordinator writes the [binding](#binding-ducklabpilot-bindingv1). Then either run the one-off `ducklab-project --project ducklab agent-output follow --pilot`, or press `p` in the normal pane to save the opt-in. Until then, Agent Output behaves as before.
+
 ## Rollback
 
-1. Stop any `follow --pilot` pane. Run plain `follow`, or reopen Agent Output.
-2. Remove the pilot directory, `~/.local/state/ducklab/projects/ducklab/pilot/`. That removes the binding, snapshot and ledger, and turns the pilot off.
-3. Delete any staged projection file from the approved workstation folder.
+Turning the view off and reverting the code are separate steps. Turning it off changes no installed file and deletes nothing. Revert the code only when the owner decides to.
 
-Canonical Codex threads, Claude transcripts, Activity, Build & Test and Reports are never written by the pilot and need no change. To roll back the code, reinstall the previous `bin/ducklab-agent-output` and `bin/ducklab-project`.
+### Turn the view off
+
+1. Stop any `follow --pilot` one-off run.
+2. In each normal pane whose scope line ends `+ pilot threads` or that shows `Pilot threads unavailable`, press `p`. Confirm the redrawn pane shows neither and no `view not saved` notice appears. A reopened normal pane then starts with the pilot off.
+3. Stop delivering snapshots and staging projections.
+
+Keep the pilot directory (binding, snapshot, ledger), the saved `preferences.json` and any staged projection file. They are the pilot's evidence and approved private files. A later removal is a separate, authorized step under [Workspace retention](operations.md#workspace-retention), and only after [Before removing anything](operations.md#before-removing-anything) passes. Canonical Codex threads, Claude transcripts, Activity, Build & Test and Reports are never written by the pilot and need no change.
+
+### Revert the code
+
+Turn the view off first, stop every viewer, and wait for the safe idle point in [Existing offline guest](fresh-guest.md#existing-offline-guest). Substitute `PREVIOUS`, `PROJECT_SHA256` and `AGENT_OUTPUT_SHA256` from [Install](#install) step 1. The block below stages both previous files beside the installed copies and checks them against the recorded digests. It replaces a file only after both staged files pass. If staging or that check fails, it replaces nothing and removes its staging copy. The two final renames are separate operations, so if one of them fails the installed pair can be mixed. The closing check compares both installed files with the recorded digests:
+
+```sh
+( set -eu
+  umask 077
+  cd ~/.local/bin
+  stage=$(mktemp -d .ducklab-revert.XXXXXX)
+  trap 'rm -rf -- "$stage"' EXIT
+  for f in ducklab-project ducklab-agent-output; do
+    git -C ~/ducklab show "PREVIOUS:bin/$f" > "$stage/$f"
+  done
+  printf '%s  %s\n' PROJECT_SHA256 ducklab-project AGENT_OUTPUT_SHA256 ducklab-agent-output |
+    (cd "$stage" && sha256sum --check --strict --quiet)
+  chmod 0755 "$stage/ducklab-project" "$stage/ducklab-agent-output"
+  mv -f "$stage/ducklab-agent-output" ducklab-agent-output
+  mv -f "$stage/ducklab-project" ducklab-project
+)
+printf '%s  %s\n' PROJECT_SHA256 ducklab-project AGENT_OUTPUT_SHA256 ducklab-agent-output |
+  (cd ~/.local/bin && sha256sum --check --strict)   # both lines must read OK
+```
+
+If the block stops with an error or either line reads `FAILED`, the revert is halted: leave the files as they are and report the mismatch to the owner. Otherwise restart or reopen each viewer so it uses the reverted files.
 
 ## Tests
 
-`tests/test_visibility_pilot.py` uses only synthetic bindings, snapshots and project stores in a throwaway `HOME`.
+`tests/test_visibility_pilot.py` and `tests/test_agent_output_filters.py` use only synthetic bindings, snapshots, preferences and project stores in a throwaway `HOME`.
