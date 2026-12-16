@@ -1,0 +1,401 @@
+#!/usr/bin/env python3
+"""Stage owner-approved Ducklab reports on the owner workstation for read-only lookup (#9, #11).
+
+`refresh` reads the owner's private approvals file, fetches each approved (project, report ID, SHA-256)
+over the existing SSH alias with the VM's read-only `report-export`, rechecks the exact canonical digest,
+and atomically replaces one private, project-keyed staging file. `lookup` reads only that file.
+Nothing here scans reports, infers approval, starts an agent or keeps a process running.
+"""
+
+import argparse
+from datetime import datetime, timezone
+import hashlib
+import json
+import os
+from pathlib import Path
+import fcntl
+import re
+import shlex
+from select import select as ready
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+
+HOME = Path.home()
+APPROVALS = HOME / ".config/ducklab/report-stage.json"
+STAGED = HOME / ".local/state/ducklab/report-stage/reports.json"
+APPROVALS_SCHEMA = "ducklab.report-approvals.v1"
+STAGE_SCHEMA = "ducklab.report-stage.v1"
+EXPORT_SCHEMA = "ducklab.report-export.v1"
+PROJECT = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
+ALIAS = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
+REPORT_ID = re.compile(r"[0-9a-f]{12}")
+SHA256 = re.compile(r"[0-9a-f]{64}")
+UTC = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ")
+LABEL = re.compile(r"[#A-Za-z0-9][#A-Za-z0-9_.-]{0,47}")
+CONTROLS = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]")
+MAX_APPROVALS = 32
+APPROVALS_BYTES = 16 * 1024
+EXPORT_BYTES = 64 * 1024
+BODY_BYTES = 16 * 1024
+STAGED_BYTES = 4 * 1024 * 1024
+DEFAULT_TIMEOUT = 30
+ENTRY_FIELDS = {"project", "report_id", "sha256", "body_sha256", "published_at", "issue", "actor", "title",
+                "bytes", "exported_at", "checked_at", "header", "body"}
+
+
+class Refused(ValueError):
+    """A uniform, scoped failure; its text never quotes remote output or report content."""
+
+
+def now():
+    return datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+def sha256(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def private_dir(path):
+    """PATH as a real directory owned by this user and writable by no one else."""
+    try:
+        status = os.lstat(path)
+    except FileNotFoundError:
+        raise Refused(f"{path.name} directory is missing; create it private (mode 0700)") from None
+    if not stat.S_ISDIR(status.st_mode) or status.st_uid != os.getuid() or status.st_mode & 0o022 \
+            or os.path.realpath(path) != str(path):
+        raise Refused(f"{path.name} must be a real private directory (no symlink, no group/other write)")
+
+
+def read_private(path, limit):
+    """Bytes of a regular file owned by this user and writable by no one else, never through a link."""
+    private_dir(path.parent)
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        raise Refused(f"{path.name} is a symbolic link or unreadable") from None
+    try:
+        status = os.fstat(fd)
+        if not stat.S_ISREG(status.st_mode) or status.st_uid != os.getuid() or status.st_mode & 0o022:
+            raise Refused(f"{path.name} must be a regular private file")
+        if status.st_size > limit:
+            raise Refused(f"{path.name} exceeds {limit:,} bytes")
+        data = b""
+        while len(data) <= limit and (chunk := os.read(fd, limit + 1 - len(data))):
+            data += chunk
+    finally:
+        os.close(fd)
+    if len(data) > limit:
+        raise Refused(f"{path.name} exceeds {limit:,} bytes")
+    return data
+
+
+def strict_json(data, what):
+    def no_duplicates(pairs):
+        keys = [key for key, _ in pairs]
+        if len(keys) != len(set(keys)):
+            raise ValueError("duplicate key")
+        return dict(pairs)
+    try:
+        return json.loads(data.decode("utf-8"), object_pairs_hook=no_duplicates)
+    except (ValueError, RecursionError):
+        raise Refused(f"{what} is not valid JSON") from None
+
+
+def load_approvals(path):
+    """The owner's approvals: (alias, [(project, report_id, sha256)], digest of the file). Strict."""
+    data = read_private(path, APPROVALS_BYTES)
+    if data is None:
+        raise Refused("no approvals file")
+    document = strict_json(data, "approvals file")
+    if not isinstance(document, dict) or set(document) != {"schema", "ssh_alias", "approved"} \
+            or document["schema"] != APPROVALS_SCHEMA:
+        raise Refused(f"approvals file must be a {APPROVALS_SCHEMA} document with ssh_alias and approved")
+    alias, approved = document["ssh_alias"], document["approved"]
+    if not isinstance(alias, str) or not ALIAS.fullmatch(alias):
+        raise Refused("approvals ssh_alias must name an existing SSH alias")
+    if not isinstance(approved, list) or len(approved) > MAX_APPROVALS:
+        raise Refused(f"approvals approved must be a list of at most {MAX_APPROVALS} entries")
+    entries, seen = [], set()
+    for entry in approved:
+        if not isinstance(entry, dict) or set(entry) != {"project", "report_id", "sha256"} \
+                or not all(isinstance(entry[key], str) for key in entry) \
+                or not PROJECT.fullmatch(entry["project"]) or not REPORT_ID.fullmatch(entry["report_id"]) \
+                or not SHA256.fullmatch(entry["sha256"]):
+            raise Refused("each approval needs exactly project, report_id (12 hex) and sha256 (64 hex)")
+        if (entry["project"], entry["report_id"]) in seen:
+            raise Refused("an approval is listed twice")
+        seen.add((entry["project"], entry["report_id"]))
+        entries.append((entry["project"], entry["report_id"], entry["sha256"]))
+    return alias, entries, sha256(data)
+
+
+def bounded_run(argv, timeout, limit):
+    """Stdout of ARGV, or a Refused if it fails, exceeds LIMIT bytes or runs past TIMEOUT seconds.
+
+    Output is read incrementally, so a flooding or hanging peer is stopped at the bound, not buffered.
+    """
+    try:
+        process = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                   stderr=subprocess.DEVNULL, start_new_session=True)
+    except OSError:
+        raise Refused("fetch failed") from None
+    deadline, chunks, size, problem = time.monotonic() + timeout, [], 0, None
+    try:
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                problem = "fetch timed out"
+                break
+            if not ready([process.stdout], [], [], remaining)[0]:
+                continue
+            chunk = os.read(process.stdout.fileno(), 65536)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            size += len(chunk)
+            if size > limit:
+                problem = "fetch output too large"
+                break
+        if problem is None:
+            try:
+                process.wait(max(deadline - time.monotonic(), 0.1))
+            except subprocess.TimeoutExpired:
+                problem = "fetch timed out"
+    finally:
+        if process.poll() is None:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            process.wait()
+        process.stdout.close()
+    if problem:
+        raise Refused(problem)
+    if process.returncode != 0:
+        raise Refused("fetch failed")
+    return b"".join(chunks)
+
+
+def fetch(alias, project, identifier, digest, timeout):
+    """One verified staged entry for an approved report, fetched with the VM's read-only export."""
+    remote = shlex.join(["ducklab-agent-output", "--project", project, "report-export",
+                         "--report", identifier, "--report-sha256", digest])
+    output = bounded_run(["ssh", "-T", "-o", "BatchMode=yes", "-o", f"ConnectTimeout={min(timeout, 10)}",
+                          "-o", "ClearAllForwardings=yes", "--", alias, remote], timeout, EXPORT_BYTES)
+    envelope = strict_json(output, "export")
+    report = envelope.get("report") if isinstance(envelope, dict) else None
+    if not isinstance(report, dict) or envelope.get("schema") != EXPORT_SCHEMA or envelope.get("project") != project \
+            or not isinstance(envelope.get("exported_at"), str) or not UTC.fullmatch(envelope["exported_at"]):
+        raise Refused("export failed verification")
+    entry = dict(project=project, report_id=identifier, exported_at=envelope["exported_at"], checked_at=now())
+    for key in ("sha256", "body_sha256", "published_at", "issue", "actor", "title", "bytes", "header", "body"):
+        entry[key] = report.get(key)
+    if report.get("id") != identifier or verify(entry) is None or entry["sha256"] != digest:
+        raise Refused("export failed verification")
+    return entry
+
+
+def verify(entry):
+    """ENTRY if it is a well-formed staged report whose header and body reproduce its digests, else None."""
+    if not isinstance(entry, dict) or set(entry) != ENTRY_FIELDS:
+        return None
+    text = ("project", "report_id", "sha256", "body_sha256", "published_at", "issue", "actor", "title",
+            "exported_at", "checked_at", "header", "body")
+    if not all(isinstance(entry[key], str) for key in text) or not isinstance(entry["bytes"], int) \
+            or isinstance(entry["bytes"], bool):
+        return None
+    if not PROJECT.fullmatch(entry["project"]) or not REPORT_ID.fullmatch(entry["report_id"]) \
+            or not all(UTC.fullmatch(entry[key]) for key in ("published_at", "exported_at", "checked_at")) \
+            or not LABEL.fullmatch(entry["issue"]) or not LABEL.fullmatch(entry["actor"]) \
+            or CONTROLS.search(entry["header"]) or CONTROLS.search(entry["title"]):
+        return None
+    try:
+        body = entry["body"].encode()
+        raw = (entry["header"] + "\n\n").encode() + body
+    except UnicodeEncodeError:
+        return None
+    if len(body) > BODY_BYTES or "\n\n" in entry["header"] or sha256(raw) != entry["sha256"] \
+            or sha256(body) != entry["body_sha256"] or len(raw) != entry["bytes"]:
+        return None
+    return entry
+
+
+def read_stage(path):
+    """The staged document, strictly checked; Refused if it is absent, unsafe or malformed."""
+    data = read_private(path, STAGED_BYTES)
+    if data is None:
+        raise Refused("staged reports unavailable")
+    document = strict_json(data, "staged reports")
+    fields = {"schema", "captured_at", "status", "approvals_sha256", "failures", "projects"}
+    if not isinstance(document, dict) or set(document) != fields or document["schema"] != STAGE_SCHEMA \
+            or not isinstance(document["projects"], dict):
+        raise Refused("staged reports unavailable")
+    for project, reports in document["projects"].items():
+        if not PROJECT.fullmatch(project) or not isinstance(reports, dict) or not all(
+                REPORT_ID.fullmatch(identifier) and verify(entry) and entry["project"] == project
+                and entry["report_id"] == identifier for identifier, entry in reports.items()):
+            raise Refused("staged reports unavailable")
+    return document
+
+
+def publish(path, document):
+    """Atomically replace PATH with DOCUMENT as a private file; a reader sees the old or the new file."""
+    private_dir(path.parent)
+    try:
+        status = os.lstat(path)
+    except FileNotFoundError:
+        status = None
+    if status is not None and (not stat.S_ISREG(status.st_mode) or status.st_uid != os.getuid()):
+        raise Refused(f"{path.name} must be a regular private file")
+    fd, temporary = tempfile.mkstemp(prefix=".reports.", suffix=".incoming", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as file:
+            json.dump(document, file, ensure_ascii=False, indent=1, sort_keys=True)
+            file.write("\n")
+            file.flush()
+            os.fsync(file.fileno())
+        os.replace(temporary, path)
+    except BaseException:
+        try:
+            os.unlink(temporary)
+        except FileNotFoundError:
+            pass
+        raise
+    directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+
+
+class Lock:
+    """The single-writer lock beside the staging file: a private regular file, never a link."""
+
+    def __init__(self, staged_path, wait):
+        self.path, self.wait = staged_path.parent / f".{staged_path.stem}.lock", wait
+
+    def __enter__(self):
+        private_dir(self.path.parent)
+        try:
+            self.fd = os.open(self.path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        except OSError:
+            raise Refused(f"{self.path.name} is a symbolic link or unusable") from None
+        status = os.fstat(self.fd)
+        if not stat.S_ISREG(status.st_mode) or status.st_uid != os.getuid() or status.st_mode & 0o077:
+            os.close(self.fd)
+            raise Refused(f"{self.path.name} must be a private regular file")
+        try:
+            fcntl.flock(self.fd, fcntl.LOCK_EX | (0 if self.wait else fcntl.LOCK_NB))
+        except BlockingIOError:
+            os.close(self.fd)
+            raise Refused("another refresh is running; nothing changed") from None
+        return self
+
+    def __exit__(self, *_):
+        os.close(self.fd)
+
+
+def withheld():
+    return dict(schema=STAGE_SCHEMA, captured_at=now(), status="withheld", approvals_sha256=None,
+                failures=[], projects={})
+
+
+def withhold(staged_path):
+    """Atomically replace the staging file with one that serves no report; no network, no approvals read."""
+    with Lock(staged_path, wait=True):
+        publish(staged_path, withheld())
+    return 0
+
+
+def refresh(approvals_path, staged_path, timeout):
+    with Lock(staged_path, wait=False):
+        return locked_refresh(approvals_path, staged_path, timeout)
+
+
+def locked_refresh(approvals_path, staged_path, timeout):
+    """Replace the staging file with exactly the approved reports; withhold everything if approvals are invalid.
+
+    An approved report whose fetch fails keeps its previously verified entry only if that entry has the
+    same project, ID and approved digest; its checked_at then shows its age. Anything no longer approved,
+    or approved under another digest, is dropped even when every fetch fails.
+    """
+    try:
+        alias, approved, approvals_digest = load_approvals(approvals_path)
+    except Refused:
+        publish(staged_path, withheld())
+        raise
+    try:
+        previous = read_stage(staged_path)["projects"]
+    except Refused:
+        previous = {}
+    projects, failures = {}, []
+    for project, identifier, digest in approved:
+        try:
+            entry = fetch(alias, project, identifier, digest, timeout)
+        except Refused as error:
+            failures.append(dict(project=project, report_id=identifier, error=str(error)))
+            entry = previous.get(project, {}).get(identifier)
+            if entry is None or entry["sha256"] != digest:
+                continue
+        projects.setdefault(project, {})[identifier] = entry
+    publish(staged_path, dict(schema=STAGE_SCHEMA, captured_at=now(), status="failed" if failures else "ok",
+                              approvals_sha256=approvals_digest, failures=failures, projects=projects))
+    for failure in failures:
+        print(f"Ducklab: {failure['project']}/{failure['report_id']}: {failure['error']}", file=sys.stderr)
+    return 1 if failures else 0
+
+
+def lookup(staged_path, project, identifier):
+    if not PROJECT.fullmatch(project) or not REPORT_ID.fullmatch(identifier):
+        raise Refused("invalid project or report ID")
+    document = read_stage(staged_path)
+    entry = document["projects"].get(project, {}).get(identifier)
+    if entry is None:
+        raise Refused(f"no approved report {project}/{identifier}")
+    result = {key: entry[key] for key in ("project", "report_id", "sha256", "body_sha256", "published_at",
+                                          "exported_at", "checked_at", "issue", "actor", "title", "body")}
+    result.update(staged_captured_at=document["captured_at"], staged_status=document["status"])
+    print(json.dumps(result, ensure_ascii=False, indent=1))
+    return 0
+
+
+def main():
+    os.umask(0o077)
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    commands = parser.add_subparsers(dest="action", required=True)
+    update = commands.add_parser("refresh", help="fetch every approved report and replace the staging file")
+    update.add_argument("--approvals", type=Path, default=APPROVALS)
+    update.add_argument("--staged", type=Path, default=STAGED)
+    update.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT, choices=range(1, 121), metavar="SECONDS")
+    hold = commands.add_parser("withhold", help="stop serving every staged report now (rollback)")
+    hold.add_argument("--staged", type=Path, default=STAGED)
+    find = commands.add_parser("lookup", help="print one staged report; reads only the staging file")
+    find.add_argument("--staged", type=Path, default=STAGED)
+    find.add_argument("--project", required=True)
+    find.add_argument("--report", required=True, metavar="ID")
+    args = parser.parse_args()
+    if args.action == "refresh":
+        return refresh(args.approvals.absolute(), args.staged.absolute(), args.timeout)
+    if args.action == "withhold":
+        return withhold(args.staged.absolute())
+    return lookup(args.staged.absolute(), args.project, args.report)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(130)
+    except BrokenPipeError:
+        sys.exit(0)
+    except (ValueError, OSError) as error:
+        detail = getattr(error, "strerror", None) or "error"  # never a path or remote output
+        reason = error if isinstance(error, Refused) else f"report staging failed: {detail}"
+        print(f"Ducklab: {reason}", file=sys.stderr)
+        sys.exit(1)

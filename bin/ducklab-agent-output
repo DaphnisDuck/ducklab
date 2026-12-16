@@ -1092,7 +1092,7 @@ def read_tail(path, limit):
     return [line.decode(errors="replace") for line in lines[1 if start else 0:-1]]
 
 
-def projected_report(data, identifier, digest, with_body, terms):
+def projected_report(data, identifier, digest, with_body, terms, with_header=False):
     if not REPORT_ID.fullmatch(identifier):
         raise ValueError("invalid report ID; expected 12 lowercase hex digits")
     if private_dir(data / "reports") is None:
@@ -1118,6 +1118,9 @@ def projected_report(data, identifier, digest, with_body, terms):
         if CONTROLS.search(body) or (reason := privacy(body, terms)):
             raise ValueError(f"report body withheld: {'control codes' if CONTROLS.search(body) else reason}")
         report["body"] = body
+        if with_header:
+            # header + "\n\n" + body is the exact canonical file, so a reader can recheck report.sha256.
+            report.update(header=header, body_sha256=hashlib.sha256(body.encode()).hexdigest())
     return report
 
 
@@ -1210,6 +1213,22 @@ def projection(identifier, digest, with_body, selected_runs):
         activity=projected_activity(data),
         build=projected_build(data, selected_runs),
         agent_output=projected_agent_output(pilot, terms),
+    )
+    print(json.dumps(envelope, ensure_ascii=False, indent=1))
+
+
+def report_export(identifier, digest):
+    """Print one approved report of this project, exactly as stored; read-only, writes nothing anywhere."""
+    data = SESSIONS.parent
+    if private_dir(data) is None:
+        raise ValueError(f"project {PROJECT} has no Ducklab state")
+    binding = data / "pilot" / "binding.json"
+    terms = Pilot().withhold if binding.exists() or binding.is_symlink() else []
+    envelope = dict(
+        schema="ducklab.report-export.v1", project=PROJECT,
+        exported_at=utc_text(datetime.now(timezone.utc)),
+        generator=dict(tool="ducklab-agent-output", sha256=hashlib.sha256(Path(__file__).read_bytes()).hexdigest()),
+        report=projected_report(data, identifier, digest, True, terms, with_header=True),
     )
     print(json.dumps(envelope, ensure_ascii=False, indent=1))
 
@@ -1558,6 +1577,9 @@ def main():
     project.add_argument("--report-sha256", metavar="HEX")
     project.add_argument("--report-body", action="store_true")
     project.add_argument("--run", action="append", default=[], metavar="ID")
+    export = commands.add_parser("report-export", help="read-only export of one owner-approved report")
+    export.add_argument("--report", required=True, metavar="ID")
+    export.add_argument("--report-sha256", required=True, metavar="HEX")
     args = parser.parse_args()
     if args.action == "projection":
         if args.project is None:
@@ -1570,10 +1592,17 @@ def main():
             raise ValueError("--report-sha256 takes 64 lowercase hex digits")
         if args.report_body and args.report_sha256 is None:
             raise ValueError("--report-body needs --report-sha256 with the approved digest")
+    if args.action == "report-export":
+        if args.project is None:
+            raise ValueError("report-export needs an explicit --project NAME")
+        if not re.fullmatch(r"[0-9a-f]{64}", args.report_sha256):
+            raise ValueError("--report-sha256 takes 64 lowercase hex digits")
     select(args.project if args.project is not None else session_project() or DEFAULT)
     if args.action in ("enroll", "follow"):
         SESSIONS.mkdir(parents=True, exist_ok=True)
-    if args.action == "projection":
+    if args.action == "report-export":
+        report_export(args.report, args.report_sha256)
+    elif args.action == "projection":
         projection(args.report, args.report_sha256, args.report_body, args.run)
     elif args.action == "pilot":
         pilot_command(args.pilot_action)
