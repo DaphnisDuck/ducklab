@@ -3,7 +3,9 @@
 
 import argparse
 from collections import deque
-from datetime import datetime
+from datetime import datetime, timezone
+import fcntl
+import hashlib
 import heapq
 import json
 import os
@@ -33,6 +35,9 @@ ZONE = ZoneInfo("America/Chicago")
 SESSION_ID = re.compile(r"[a-f0-9]{8}|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}")
 CHILD_ID = re.compile(r"agent-[\w-]+")
 LABEL = re.compile(r"[#A-Za-z0-9][#A-Za-z0-9_.-]{0,47}")
+THREAD_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+EXCHANGE = re.compile(r"[A-Z0-9][A-Z0-9-]{2,47}")
+NATIVE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}")
 CONTROLS = re.compile(r"\x1b\][^\a\x1b]*(?:\a|\x1b\\)|\x1b\[[0-?]*[ -/]*[@-~]|[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]")
 SENSITIVE = re.compile(
     r"(?i)-----BEGIN [^-]*PRIVATE KEY-----|\b(?:github_pat_|gh[pousr]_|sk-)[\w-]{10,}"
@@ -43,6 +48,11 @@ SENSITIVE_COMMAND = re.compile(
     r"|(?:^|[;&|]\s*)(?:env|set|export)\s*(?:$|[;&|>])|(?:^|[\s/])\.env(?:\b|$)"
     r"|/\.ssh/|\.netrc\b|/proc/[^\s]+/environ|\bcredentials?\.(?:json|toml|ya?ml)\b"
     r"|\$\{?\w*(?:TOKEN|KEY|PASSWORD|SECRET)\b"
+)
+# Personal addresses, home directories and network addresses: never exported or shown by the pilot.
+IDENTIFYING = re.compile(
+    r"[\w.+-]+@[\w-]+\.[\w.-]+|(?:^|[^\w~])/(?:home|Users)/[^/\s]+|\b[A-Za-z]:\\Users\\|"
+    r"\b(?:\d{1,3}\.){3}\d{1,3}\b|\b(?:[0-9a-f]{2}:){5}[0-9a-f]{2}\b", re.I
 )
 WRAPPER = re.compile(
     r"(?:^|[\s/])ducklab-project[\x22\x27]?\s+(?:--project(?:=|\s+)[\x22\x27]?[\w.-]+[\x22\x27]?\s+)?log\s"
@@ -59,6 +69,9 @@ TRUNCATED = re.compile(r"Output exceeded the (\S+(?: \S+)?) persist limit")
 # Transcripts are scanned in chunks of this size; records themselves have no size limit.
 CHUNK = 1024 * 1024
 MARK = 64
+# The #9/#11 visibility pilot (docs/visibility-pilot.md): one allowlisted project only.
+PILOT_PROJECTS = ("ducklab",)
+PILOT = None  # set to a Pilot when --pilot is given
 
 
 def config_path(name):
@@ -517,6 +530,10 @@ class Live:
         self.build, build = build_updates(self.build)
         blocks.extend(build)
         total += len(build)
+        if PILOT is not None:
+            pilot = PILOT.poll()
+            blocks.extend(pilot)
+            total += len(pilot)
         blocks.sort(key=by_time)
         if keep is not None:
             blocks = blocks[-keep:]
@@ -526,7 +543,581 @@ class Live:
 def retained():
     """Every retained entry of every enrolled session and Build & Test, merged by time."""
     feeds = [Transcript(info).read() for entry in inventory() for info in sources(entry)]
+    if PILOT is not None:
+        feeds.append(sorted(PILOT.blocks(PILOT.retained()), key=by_time))
     return heapq.merge(*feeds, build_updates(0)[1], key=by_time)
+
+
+def utc_time(value):
+    """A recorded UTC instant ("...Z" or "+00:00"), or None for anything else."""
+    if not isinstance(value, str) or not re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,6})?(?:Z|\+00:00)", value):
+        return None
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def utc_text(moment):
+    return moment.astimezone(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+def private_dir(path):
+    """PATH as a real directory owned by this user and writable by no one else, or None."""
+    try:
+        status = os.lstat(path)
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISDIR(status.st_mode) or status.st_uid != os.getuid() or status.st_mode & 0o022 \
+            or os.path.realpath(path) != str(path):
+        raise ValueError(f"{path.name} must be a real private directory (no symlink, no group/other write)")
+    return path
+
+
+def read_private(path, limit):
+    """The bytes of a regular file owned by this user, opened without following a link; None if absent."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        raise ValueError(f"{path.name} is a symbolic link or unreadable") from None
+    try:
+        status = os.fstat(fd)
+        if not stat.S_ISREG(status.st_mode) or status.st_uid != os.getuid() or status.st_mode & 0o022:
+            raise ValueError(f"{path.name} must be a regular private file")
+        if status.st_size > limit:
+            raise ValueError(f"{path.name} exceeds {limit:,} bytes")
+        return whole(fd, 0, limit + 1)
+    finally:
+        os.close(fd)
+
+
+def private_terms(value):
+    """Owner-supplied private terms (names, hosts, addresses) to withhold; kept only in the private binding."""
+    if not isinstance(value, list) or len(value) > 64 \
+            or not all(isinstance(term, str) and 3 <= len(term) <= 128 for term in value):
+        raise ValueError("pilot binding withhold must be a list of at most 64 terms of 3 to 128 characters")
+    return [term.casefold() for term in value]
+
+
+def privacy(text, terms=()):
+    """'sensitive or identifying content' if TEXT may hold a credential or identify a person or machine."""
+    folded = text.casefold()
+    if SENSITIVE.search(text) or IDENTIFYING.search(text) or any(term in folded for term in terms):
+        return "sensitive or identifying content"
+    return None
+
+
+class Pilot:
+    """Completed Codex thread items, delivered as a normalized snapshot and kept in a durable ledger.
+
+    The private binding names the two native threads and their labels; nothing inbound chooses a label,
+    a project or a recipient. Accepted items are appended to the ledger once, keyed by thread, turn and
+    item; the ledger (not this process's memory) decides what is a replay, a duplicate or a conflict.
+    """
+
+    FIELDS = {"thread", "turn", "item", "type", "status", "completed_at", "text", "handoff"}
+    SNAPSHOT_LIMIT = 256 * 1024
+    ITEM_LIMIT = 200
+    TEXT_LIMIT = 2000
+    LINE_LIMIT = 40
+
+    def __init__(self):
+        if PROJECT not in PILOT_PROJECTS:
+            raise ValueError(f"the visibility pilot is enabled only for project {', '.join(PILOT_PROJECTS)}")
+        self.dir = SESSIONS.parent / "pilot"
+        if private_dir(self.dir) is None:
+            raise ValueError("no pilot binding; see docs/visibility-pilot.md")
+        raw = read_private(self.dir / "binding.json", 16 * 1024)
+        if raw is None:
+            raise ValueError("no pilot binding; see docs/visibility-pilot.md")
+        try:
+            binding = json.loads(raw)
+        except ValueError:
+            raise ValueError("pilot binding is not valid JSON") from None
+        threads = binding.get("threads") if isinstance(binding, dict) else None
+        if not isinstance(binding, dict) or binding.get("schema") != "ducklab.pilot-binding.v1" \
+                or binding.get("project") != PROJECT or not LABEL.fullmatch(str(binding.get("issue"))) \
+                or not isinstance(threads, dict) or len(threads) != 2 \
+                or not all(LABEL.fullmatch(label) and isinstance(thread, str) and THREAD_ID.fullmatch(thread)
+                           for label, thread in threads.items()) \
+                or len(set(threads.values())) != 2:
+            raise ValueError(f"pilot binding must name project {PROJECT}, an issue and exactly two distinct threads")
+        self.withhold = private_terms(binding.get("withhold", []))
+        self.issue = binding["issue"]
+        self.labels = {thread: label for label, thread in threads.items()}
+        self.ledger = self.dir / "ledger.jsonl"
+        self.delivered = self.stored = None  # stat signatures seen by the last poll
+        self.shown, self.noted = set(), set()
+
+    def snapshot(self):
+        """The delivered snapshot's validated envelope (decoded), or None when nothing is delivered."""
+        raw = read_private(self.dir / "snapshot.json", self.SNAPSHOT_LIMIT)
+        if raw is None:
+            return None
+        try:
+            envelope = json.loads(raw)
+        except ValueError:
+            raise ValueError("snapshot is not valid JSON") from None
+        if not isinstance(envelope, dict) or set(envelope) != {"schema", "project", "captured_at", "items"} \
+                or envelope["schema"] != "ducklab.pilot-snapshot.v1":
+            raise ValueError("snapshot does not match ducklab.pilot-snapshot.v1")
+        if envelope["project"] != PROJECT:
+            raise ValueError(f"snapshot is for another project, not {PROJECT}")
+        if utc_time(envelope["captured_at"]) is None:
+            raise ValueError("snapshot captured_at must be a UTC timestamp")
+        if not isinstance(envelope["items"], list) or len(envelope["items"]) > self.ITEM_LIMIT:
+            raise ValueError(f"snapshot items must be a list of at most {self.ITEM_LIMIT}")
+        return envelope
+
+    def accept(self, item, known):
+        """(record, None) for an acceptable item, or (None, reason); KNOWN maps keys to retained records."""
+        if not isinstance(item, dict):
+            return None, "not an object"
+        if item.get("type") != "agentMessage" or item.get("status") != "completed":
+            return None, "not a completed agentMessage"
+        if not set(item) <= self.FIELDS:
+            return None, "unexpected field"
+        if not isinstance(item.get("thread"), str) or item["thread"] not in self.labels:
+            return None, "unbound thread"
+        if not all(isinstance(item.get(key), str) and NATIVE_ID.fullmatch(item[key]) for key in ("turn", "item")):
+            return None, "invalid turn or item ID"
+        moment = utc_time(item.get("completed_at"))
+        if moment is None:
+            return None, "completed_at is not a UTC timestamp"
+        text = item.get("text")
+        if not isinstance(text, str) or not text.strip():
+            return None, "no text"
+        if (reason := self.unsafe(text)) is not None:
+            return None, reason
+        source = self.labels[item["thread"]]
+        handoff, reason = self.addressed(item.get("handoff"), source, known)
+        if reason is not None:
+            return None, reason
+        record = dict(thread=item["thread"], turn=item["turn"], item=item["item"],
+                      source=source, at=utc_text(moment), text=text.strip(), handoff=handoff)
+        record["digest"] = hashlib.sha256(json.dumps(
+            [record["at"], record["text"], record["handoff"]], sort_keys=True).encode()).hexdigest()
+        return record, None
+
+    def addressed(self, handoff, source, known):
+        """(normalized handoff or None, None), or (None, reason).
+
+        A request is addressed one-to-one to the other bound thread. An ACK must also name the other
+        thread and reference a retained request of the same exchange that that thread addressed to this
+        one. Neither ever starts, dispatches or alerts anything; both are only shown.
+        """
+        if handoff is None:
+            return None, None
+        kind = handoff.get("kind") if isinstance(handoff, dict) else None
+        if kind not in ("request", "ack") or set(handoff) != ({"kind", "exchange", "to"} | ({"ref"} if kind == "ack" else set())):
+            return None, "invalid handoff"
+        if not isinstance(handoff["exchange"], str) or not EXCHANGE.fullmatch(handoff["exchange"]):
+            return None, "invalid exchange ID"
+        opposite = next(label for label in self.labels.values() if label != source)
+        if handoff["to"] != opposite:
+            return None, "wrong recipient"
+        normalized = dict(kind=kind, exchange=handoff["exchange"], to=opposite)
+        if kind == "ack":
+            ref = handoff["ref"]
+            key = tuple(ref.get(name) for name in ("thread", "turn", "item")) \
+                if isinstance(ref, dict) and set(ref) == {"thread", "turn", "item"} \
+                and all(isinstance(value, str) for value in ref.values()) else None
+            request = known.get(key) if key else None
+            target = request and request.get("handoff")
+            if not target or target["kind"] != "request" or target["exchange"] != normalized["exchange"] \
+                    or request["source"] != opposite or target["to"] != source:
+                return None, "invalid ACK reference"
+            normalized["ref"] = list(key)
+        return normalized, None
+
+    def unsafe(self, text):
+        """Why TEXT cannot be accepted or shown, or None."""
+        if len(text) > self.TEXT_LIMIT or text.count("\n") >= self.LINE_LIMIT:
+            return f"too long (limit {self.TEXT_LIMIT} characters, {self.LINE_LIMIT} lines)"
+        if CONTROLS.search(text):
+            return "control codes"
+        return privacy(text, self.withhold)
+
+    def retained(self):
+        """Every ledger record once, oldest accepted first; the first record for a key stands.
+
+        An unfinished or unreadable line (such as one torn by a crash) is skipped.
+        """
+        raw = read_private(self.ledger, 64 * 1024 * 1024) or b""
+        records, exchanges = {}, {}
+        for line in raw.split(b"\n")[:-1]:
+            try:
+                record = json.loads(line)
+            except ValueError:
+                continue
+            identity = raw_key(record)
+            if identity is None or record["thread"] not in self.labels or not isinstance(record.get("text"), str) \
+                    or not utc_time(record.get("at")) or not isinstance(record.get("digest"), str) \
+                    or not well_formed(record.get("handoff")) or identity in records \
+                    or logical(record) in exchanges:
+                continue
+            handoff = record.get("handoff")
+            if handoff and handoff["kind"] == "ack":
+                # Kept only for the retained first request of its exchange, sent by the other thread;
+                # a skipped ACK does not take the exchange's ACK slot.
+                request = exchanges.get((handoff["exchange"], "request"))
+                if request is None or tuple(handoff["ref"]) != key(request) or request["thread"] == record["thread"]:
+                    continue
+            # Labels always come from the current binding, never from stored or inbound text.
+            record["source"] = self.labels[record["thread"]]
+            if handoff:
+                handoff["to"] = next(label for label in self.labels.values() if label != record["source"])
+                exchanges[logical(record)] = record
+            records[identity] = record
+        return list(records.values())
+
+    def ingest(self):
+        """Merge the delivered snapshot into the ledger; return counts and notes.
+
+        Under the ledger lock: an item already retained with the same content is a replay; the same
+        key with different content is a conflict and the retained record stands; a key repeated in
+        one snapshot is a duplicate if identical and ambiguous (never retained) if not.
+        """
+        summary = dict(accepted=0, replayed=0, duplicate=0, conflict=0, rejected=0)
+        notes = []
+        envelope = self.snapshot()
+        if envelope is None:
+            return summary, notes
+        versions = {}
+        for item in envelope["items"]:
+            if (identity := raw_key(item)) is not None:
+                versions.setdefault(identity, set()).add(json.dumps(item, sort_keys=True))
+        with private_lock(self.dir / "ledger.lock"):
+            known = {key(record): record for record in self.retained()}
+            exchanges = {logical(record): record for record in known.values() if record.get("handoff")}
+            before = set(known)
+            new = []
+            # Requests and routine messages first, so an ACK can reference a request in the same snapshot.
+            for item in sorted(envelope["items"], key=is_ack):
+                identity = raw_key(item)
+                if identity not in before and len(versions.get(identity, ())) > 1:
+                    summary["rejected"] += 1
+                    notes.append(f"rejected {reference(item)}: ambiguous (conflicting versions in one snapshot)")
+                    continue
+                record, reason = self.accept(item, known)
+                if record is None:
+                    summary["rejected"] += 1
+                    notes.append(f"rejected {reference(item)}: {reason}")
+                elif (retained := known.get(identity)) is None:
+                    # One request and at most one ACK per exchange, whatever native IDs later copies carry.
+                    first = exchanges.get(logical(record)) if record["handoff"] else None
+                    if first is None:
+                        known[identity] = record
+                        if record["handoff"]:
+                            exchanges[logical(record)] = record
+                        new.append(record)
+                        summary["accepted"] += 1
+                    elif logical_content(first) == logical_content(record):
+                        summary["duplicate"] += 1
+                    else:
+                        summary["conflict"] += 1
+                        notes.append(f"conflict {reference(item)}: another {record['handoff']['kind']} for exchange "
+                                     f"{record['handoff']['exchange']} is retained, which stands")
+                elif retained["digest"] != record["digest"]:
+                    summary["conflict"] += 1
+                    notes.append(f"conflict {reference(item)}: conflicts with the retained record, which stands")
+                else:
+                    summary["replayed" if identity in before else "duplicate"] += 1
+            if new:
+                for record in new:
+                    record["snapshot_captured_at"] = envelope["captured_at"]
+                payload = b"".join(json.dumps(record, sort_keys=True).encode() + b"\n" for record in new)
+                fd = os.open(self.ledger, os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+                try:
+                    size = os.fstat(fd).st_size
+                    if size and os.pread(fd, 1, size - 1) != b"\n":
+                        payload = b"\n" + payload  # end a torn line so it cannot swallow this record
+                    os.write(fd, payload)
+                finally:
+                    os.close(fd)
+        return summary, notes
+
+    def poll(self):
+        """Blocks for retained records this process has not shown yet, after ingesting a new delivery.
+
+        A replaced snapshot is noticed by its file signature; the ledger decides what is new, so a
+        replayed or reopened delivery adds nothing. Notes (rejections, conflicts) appear once each.
+        """
+        notes = []
+        try:
+            delivered = signature(self.dir / "snapshot.json")
+            if delivered != self.delivered:
+                self.delivered = delivered
+                notes = self.ingest()[1]
+        except (ValueError, OSError) as error:
+            notes = [f"snapshot not ingested: {error}"]
+        blocks = []
+        stored = signature(self.ledger)
+        if stored != self.stored:
+            self.stored = stored
+            fresh = [record for record in self.retained() if key(record) not in self.shown]
+            self.shown.update(key(record) for record in fresh)
+            blocks = list(self.blocks(fresh))
+        now = datetime.now(ZONE)
+        for note in notes:
+            if note not in self.noted:
+                self.noted.add(note)
+                blocks.append((now, f"{self.issue}  pilot", False, "Notice", clean(note)))
+        return blocks
+
+    def blocks(self, records):
+        for record in records:
+            label = f"{self.issue}  {record['source']} [codex {record['thread'][:8]}]"
+            moment = datetime.fromisoformat(record["at"].replace("Z", "+00:00")).astimezone(ZONE)
+            text = clean(record["text"])
+            handoff = record.get("handoff")
+            if handoff is None:
+                yield moment, label, False, "Agent", text
+            elif handoff["kind"] == "request":
+                yield moment, label, False, "Handoff", f"→ {handoff['to']} · {handoff['exchange']} · advisory\n{text}"
+            else:
+                yield moment, label, False, "ACK", \
+                    f"→ {handoff['to']} · {handoff['exchange']} · re {handoff['ref'][1]}/{handoff['ref'][2]}\n{text}"
+
+
+class private_lock:
+    """An exclusive flock on a private regular file, created 0600 and never opened through a link."""
+
+    def __init__(self, path):
+        self.path = path
+
+    def __enter__(self):
+        try:
+            self.fd = os.open(self.path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+        except OSError:
+            raise ValueError(f"{self.path.name} is a symbolic link or unusable") from None
+        status = os.fstat(self.fd)
+        if not stat.S_ISREG(status.st_mode) or status.st_uid != os.getuid() or status.st_mode & 0o077:
+            os.close(self.fd)
+            raise ValueError(f"{self.path.name} must be a private regular file (owner only)")
+        fcntl.flock(self.fd, fcntl.LOCK_EX)
+        return self
+
+    def __exit__(self, *_):
+        os.close(self.fd)
+
+
+def signature(path):
+    try:
+        status = os.lstat(path)
+    except FileNotFoundError:
+        return None
+    return status.st_ino, status.st_size, status.st_mtime_ns
+
+
+def well_formed(handoff):
+    """A retained handoff shape the renderer can rely on (None for routine output)."""
+    if handoff is None:
+        return True
+    return isinstance(handoff, dict) and handoff.get("kind") in ("request", "ack") \
+        and isinstance(handoff.get("exchange"), str) and EXCHANGE.fullmatch(handoff["exchange"]) is not None \
+        and (handoff["kind"] == "request" or (isinstance(handoff.get("ref"), list) and len(handoff["ref"]) == 3
+                                              and all(isinstance(part, str) for part in handoff["ref"])))
+
+
+def logical(record):
+    """The logical identity of a handoff, (exchange, kind); None for routine output."""
+    handoff = record.get("handoff")
+    return (handoff["exchange"], handoff["kind"]) if handoff else None
+
+
+def logical_content(record):
+    """What makes two copies of one logical handoff the same: sender, text and the referenced request."""
+    return record["source"], record["text"], record["handoff"].get("ref")
+
+
+def key(record):
+    return record["thread"], record["turn"], record["item"]
+
+
+def raw_key(item):
+    """The inbound (thread, turn, item) key, or None if it is not three strings."""
+    identity = tuple(item.get(name) for name in ("thread", "turn", "item")) if isinstance(item, dict) else ()
+    return identity if len(identity) == 3 and all(isinstance(part, str) for part in identity) else None
+
+
+def is_ack(item):
+    return isinstance(item, dict) and isinstance(item.get("handoff"), dict) and item["handoff"].get("kind") == "ack"
+
+
+def reference(item):
+    """A printable turn/item reference for notes, never raw inbound text."""
+    parts = [item.get(key) if isinstance(item, dict) else None for key in ("turn", "item")]
+    return "/".join(part if isinstance(part, str) and NATIVE_ID.fullmatch(part) else "?" for part in parts)
+
+
+def pilot_command(action):
+    pilot = Pilot()
+    if action == "ingest":
+        summary, notes = pilot.ingest()
+        print(" · ".join(f"{key} {value}" for key, value in summary.items()))
+        for note in notes:
+            print(note)
+    else:
+        for block in pilot.blocks(pilot.retained()):
+            show(block)
+
+
+REPORT_ID = re.compile(r"[0-9a-f]{12}")
+REPORT_HEADER = re.compile(r"> Report `(?P<id>[0-9a-f]{12})` · (?P<issue>\S+) · (?P<actor>\S+) · "
+                           r"(?P<time>\d{4}-\d\d-\d\d \d\d:\d\d:\d\d (?:CST|CDT))")
+PROJECTION_LIMITS = dict(report_bytes=64 * 1024, report_body_bytes=16 * 1024, activity_events=20,
+                         build_runs=10, agent_output_entries=20, agent_output_text=500, tail_bytes=2 * 1024 * 1024)
+
+
+def central_utc(text):
+    """A Ducklab 'YYYY-MM-DD HH:MM:SS CST|CDT' stamp as UTC text."""
+    value, zone = text.rsplit(" ", 1)
+    moment = datetime.strptime(value, "%Y-%m-%d %H:%M:%S").replace(tzinfo=ZONE, fold=int(zone == "CST"))
+    return utc_text(moment)
+
+
+def read_tail(path, limit):
+    """Complete lines from the last LIMIT bytes of a private (owner-only) regular file, never through a link."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return []
+    except OSError:
+        raise ValueError(f"{path.name} is a symbolic link or unreadable") from None
+    try:
+        status = os.fstat(fd)
+        if not stat.S_ISREG(status.st_mode) or status.st_uid != os.getuid() or status.st_mode & 0o077:
+            raise ValueError(f"{path.name} must be a private regular file (owner only)")
+        start = max(0, status.st_size - limit)
+        lines = whole(fd, start, status.st_size - start).split(b"\n")
+    finally:
+        os.close(fd)
+    return [line.decode(errors="replace") for line in lines[1 if start else 0:-1]]
+
+
+def projected_report(data, identifier, digest, with_body, terms):
+    if not REPORT_ID.fullmatch(identifier):
+        raise ValueError("invalid report ID; expected 12 lowercase hex digits")
+    if private_dir(data / "reports") is None:
+        raise ValueError(f"no report {identifier}")
+    raw = read_private(data / "reports" / f"{identifier}.md", PROJECTION_LIMITS["report_bytes"])
+    if raw is None:
+        raise ValueError(f"no report {identifier} in project {PROJECT}")
+    sha256 = hashlib.sha256(raw).hexdigest()
+    if digest is not None and digest != sha256:
+        raise ValueError(f"report {identifier} does not match the approved digest")
+    header, _, body = raw.decode(errors="replace").partition("\n\n")
+    match = REPORT_HEADER.fullmatch(header)
+    if match is None or match["id"] != identifier or not LABEL.fullmatch(match["issue"]) \
+            or not LABEL.fullmatch(match["actor"]):
+        raise ValueError(f"report {identifier} has no recognizable Ducklab header")
+    title = next((line.lstrip("# ").strip() for line in body.splitlines() if line.strip()), "(untitled)")
+    title = "[withheld]" if CONTROLS.search(title) or privacy(title, terms) else title[:200]
+    report = dict(id=identifier, issue=match["issue"], actor=match["actor"],
+                  published_at=central_utc(match["time"]), title=title, bytes=len(raw), sha256=sha256)
+    if with_body:
+        if len(body.encode()) > PROJECTION_LIMITS["report_body_bytes"]:
+            raise ValueError(f"report body withheld: over {PROJECTION_LIMITS['report_body_bytes']:,} bytes")
+        if CONTROLS.search(body) or (reason := privacy(body, terms)):
+            raise ValueError(f"report body withheld: {'control codes' if CONTROLS.search(body) else reason}")
+        report["body"] = body
+    return report
+
+
+def projected_activity(data):
+    events = []
+    for line in read_tail(data / "activity.jsonl", PROJECTION_LIMITS["tail_bytes"]):
+        try:
+            item = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(item, dict) or not isinstance(item.get("at"), (int, float)) or isinstance(item["at"], bool) \
+                or not all(isinstance(item.get(name), str) and LABEL.fullmatch(item[name]) for name in ("issue", "actor")) \
+                or item.get("kind") not in ("started", "progress", "waiting", "resumed", "done", "report"):
+            continue
+        event = dict(at=utc_text(datetime.fromtimestamp(item["at"], timezone.utc)),
+                     issue=item["issue"], actor=item["actor"], kind=item["kind"])
+        first = item.get("message").split(" ", 1)[0] if isinstance(item.get("message"), str) else ""
+        if item["kind"] == "report" and REPORT_ID.fullmatch(first):
+            event["report_id"] = first
+        events.append(event)
+    events = events[-PROJECTION_LIMITS["activity_events"]:]
+    return dict(latest_at=events[-1]["at"] if events else None, events=events)
+
+
+def projected_build(data, selected):
+    runs = {}
+    for line in read_tail(data / "build.log", PROJECTION_LIMITS["tail_bytes"]):
+        match = BUILD_MARKER.fullmatch(line)
+        if match is None or not LABEL.fullmatch(match["issue"]) or not LABEL.fullmatch(match["actor"]):
+            continue
+        try:
+            moment = central_utc(match["time"])
+        except ValueError:
+            continue
+        run = runs.setdefault(match["run"], dict(run=match["run"], issue=match["issue"], actor=match["actor"],
+                                                 started_at=moment, finished_at=None, result=None, exit=None,
+                                                 seconds=None))
+        if RESULT.fullmatch(match["body"]):
+            result, code, seconds = match["body"].split(" · ")
+            run.update(finished_at=moment, result=result, exit=int(code.split()[1]), seconds=float(seconds[:-1]))
+    if selected:
+        missing = [identifier for identifier in selected if identifier not in runs]
+        if missing:
+            raise ValueError(f"no recent Build & Test run {missing[0]}")
+        chosen = [runs[identifier] for identifier in dict.fromkeys(selected)]
+    else:
+        chosen = list(runs.values())[-PROJECTION_LIMITS["build_runs"]:]
+    moments = [moment for run in chosen for moment in (run["started_at"], run["finished_at"]) if moment]
+    return dict(latest_at=max(moments) if moments else None, runs=chosen)
+
+
+def projected_agent_output(pilot, terms):
+    if pilot is None:
+        return None
+    records = sorted(pilot.retained(), key=lambda record: record["at"])[-PROJECTION_LIMITS["agent_output_entries"]:]
+    limit = PROJECTION_LIMITS["agent_output_text"]
+    entries = []
+    for record in records:
+        text = record["text"]
+        text = "[withheld]" if CONTROLS.search(text) or privacy(text, terms) else \
+            (text if len(text) <= limit else text[:limit] + "…")
+        handoff = record.get("handoff") or {}
+        entry = dict(at=record["at"], source=record["source"], kind=handoff.get("kind", "message").replace(
+            "request", "handoff"), turn=record["turn"], item=record["item"], text=text)
+        if handoff:
+            entry.update(exchange=handoff["exchange"], to=handoff["to"])
+        if handoff.get("ref"):
+            entry["ref"] = dict(turn=handoff["ref"][1], item=handoff["ref"][2])
+        entries.append(entry)
+    captures = [record["snapshot_captured_at"] for record in records if utc_time(record.get("snapshot_captured_at"))]
+    return dict(latest_at=entries[-1]["at"] if entries else None,
+                snapshot_captured_at=max(captures) if captures else None, entries=entries)
+
+
+def projection(identifier, digest, with_body, selected_runs):
+    """Print one bounded JSON projection of this project's stores; read-only, writes nothing anywhere."""
+    data = SESSIONS.parent
+    if private_dir(data) is None:
+        raise ValueError(f"project {PROJECT} has no Ducklab state")
+    pilot = None
+    if (data / "pilot" / "binding.json").exists() or (data / "pilot" / "binding.json").is_symlink():
+        pilot = Pilot()
+    terms = pilot.withhold if pilot else []
+    envelope = dict(
+        schema="ducklab.projection.v1", project=PROJECT,
+        captured_at=utc_text(datetime.now(timezone.utc)),
+        generator=dict(tool="ducklab-agent-output", sha256=hashlib.sha256(Path(__file__).read_bytes()).hexdigest()),
+        limits=PROJECTION_LIMITS,
+        report=projected_report(data, identifier, digest, with_body, terms),
+        activity=projected_activity(data),
+        build=projected_build(data, selected_runs),
+        agent_output=projected_agent_output(pilot, terms),
+    )
+    print(json.dumps(envelope, ensure_ascii=False, indent=1))
 
 
 class Keys:
@@ -587,7 +1178,8 @@ def page(blocks):
 
 def follow():
     live = Live()
-    print(f"{PROJECT} Agent Output · Central time · enrolled sessions", flush=True)
+    scope = "enrolled sessions" + (" + pilot threads" if PILOT is not None else "")
+    print(f"{PROJECT} Agent Output · Central time · {scope}", flush=True)
     print(f"In Terminal: {command('list')}  |  {command('show', 'ID')}", flush=True)
     with Keys() as keys:
         if keys.fd is not None:
@@ -632,14 +1224,38 @@ def main():
     add.add_argument("actor")
     add.add_argument("session")
     commands.add_parser("list")
-    commands.add_parser("follow")
+    live = commands.add_parser("follow")
+    live.add_argument("--pilot", action="store_true", help="also show the bound pilot threads (ducklab only)")
     past = commands.add_parser("show")
     past.add_argument("session")
     past.add_argument("child", nargs="?")
+    pilot = commands.add_parser("pilot")
+    pilot.add_argument("pilot_action", choices=("ingest", "show"))
+    project = commands.add_parser("projection", help="read-only bounded JSON for the visibility pilot")
+    project.add_argument("--report", required=True, metavar="ID")
+    project.add_argument("--report-sha256", metavar="HEX")
+    project.add_argument("--report-body", action="store_true")
+    project.add_argument("--run", action="append", default=[], metavar="ID")
     args = parser.parse_args()
+    if args.action == "projection":
+        if args.project is None:
+            raise ValueError("projection needs an explicit --project ducklab")
+        if args.project not in PILOT_PROJECTS:
+            raise ValueError(f"projection is available only for project {', '.join(PILOT_PROJECTS)}")
+        if len(args.run) > 5 or not all(re.fullmatch(r"[0-9a-f]{12}", run) for run in args.run):
+            raise ValueError("--run takes up to five 12-hex-digit run IDs")
+        if args.report_sha256 is not None and not re.fullmatch(r"[0-9a-f]{64}", args.report_sha256):
+            raise ValueError("--report-sha256 takes 64 lowercase hex digits")
+        if args.report_body and args.report_sha256 is None:
+            raise ValueError("--report-body needs --report-sha256 with the approved digest")
     select(args.project if args.project is not None else session_project() or DEFAULT)
-    SESSIONS.mkdir(parents=True, exist_ok=True)
-    if args.action == "enroll":
+    if args.action in ("enroll", "follow"):
+        SESSIONS.mkdir(parents=True, exist_ok=True)
+    if args.action == "projection":
+        projection(args.report, args.report_sha256, args.report_body, args.run)
+    elif args.action == "pilot":
+        pilot_command(args.pilot_action)
+    elif args.action == "enroll":
         enroll(args.issue, args.actor, args.session)
     elif args.action == "list":
         for identifier, issue, actor, transcript in inventory():
@@ -647,6 +1263,8 @@ def main():
     elif args.action == "show":
         history(args.session, args.child)
     else:
+        global PILOT
+        PILOT = Pilot() if args.pilot else None
         follow()
 
 
