@@ -283,6 +283,55 @@ class PilotTest(unittest.TestCase):
         self.assertNotIn("version", shown)
         self.assertIn("same IDs on another thread", shown)
 
+    def test_malformed_thread_values_are_rejected_without_a_traceback(self):
+        self.fixture.deliver([dict(message(SCOTTY, "t1", "i1", "list thread"), thread=[SCOTTY]),
+                              dict(message(SCOTTY, "t1", "i2", "dict thread"), thread={"id": SCOTTY}),
+                              message(SCOTTY, "t1", "i3", "valid")])
+        result = self.fixture.ingest()
+        self.assertIn("accepted 1 · replayed 0 · duplicate 0 · conflict 0 · rejected 2", result.stdout)
+        self.assertNotIn("Traceback", result.stderr)
+
+    def test_binding_with_non_string_threads_fails_closed(self):
+        self.fixture.bind(threads={"Scotty": [SCOTTY], "G-Dawg": GDAWG})
+        result = self.fixture.run("pilot", "show", check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn("Traceback", result.stderr)
+        self.assertIn("exactly two distinct threads", result.stderr)
+
+    def test_corrupt_complete_ledger_records_are_skipped(self):
+        self.fixture.deliver([message(SCOTTY, "t1", "i1", "kept")])
+        self.fixture.ingest()
+        with (self.fixture.pilot / "ledger.jsonl").open("a") as ledger:
+            for corrupt in (dict(thread=[SCOTTY], turn="t", item="i", text="x", at=utc(1)),
+                            dict(thread=SCOTTY, turn={"t": 1}, item="i", text="x", at=utc(1)),
+                            dict(thread=SCOTTY, turn="t", item=["i"], text="corrupt", at=utc(1))):
+                ledger.write(json.dumps(corrupt) + "\n")
+        self.fixture.deliver([message(SCOTTY, "t1", "i1", "kept"), message(SCOTTY, "t1", "i2", "later", 2)])
+        self.assertIn("accepted 1 · replayed 1", self.fixture.ingest().stdout)
+        shown = self.fixture.show()
+        self.assertIn("kept", shown)
+        self.assertIn("later", shown)
+        self.assertNotIn("corrupt", shown)
+
+    def test_the_ingest_lock_must_be_a_private_regular_file(self):
+        self.fixture.deliver([message(SCOTTY, "t1", "i1", "locked out")])
+        lock = self.fixture.pilot / "ledger.lock"
+        elsewhere = self.fixture.home / "elsewhere"
+        lock.symlink_to(elsewhere)
+        result = self.fixture.ingest(check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("ledger.lock", result.stderr)
+        self.assertFalse(elsewhere.exists())
+        lock.unlink()
+        lock.touch(mode=0o644)
+        lock.chmod(0o644)
+        result = self.fixture.ingest(check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("ledger.lock must be a private regular file", result.stderr)
+        self.assertNotIn("locked out", self.fixture.show())
+        lock.chmod(0o600)
+        self.assertIn("accepted 1", self.fixture.ingest().stdout)
+
     def test_a_torn_ledger_tail_is_skipped_and_later_records_still_land(self):
         self.fixture.deliver([message(SCOTTY, "t1", "i1", "before crash")])
         self.fixture.ingest()
@@ -334,6 +383,12 @@ class PilotTest(unittest.TestCase):
         self.assertEqual(text.count("later reply"), 1)
         self.assertIn("9-11  G-Dawg [codex 00000000]", text)
 
+        self.fixture.deliver([dict(message(SCOTTY, "t9", "i9", "bad"), thread=[SCOTTY])], captured=utc(33))
+        live.until("unbound thread")
+        self.fixture.deliver([message(GDAWG, "t3", "i3", "after the bad delivery", 3)], captured=utc(34))
+        live.until("after the bad delivery")
+        self.assertIsNone(live.poll())
+
         reopened = self.follow("--pilot")
         reopened.until("later reply")
         text = reopened.settle()
@@ -361,6 +416,8 @@ def seed_project_stores(fixture):
         f"[2026-01-01 12:00:02 CST] 9-11 Writer {RUN} PASS · exit 0 · 2.1s\n"
         f"[2026-01-01 12:05:00 CST] 9-11 Writer ba9876543210 $ false\n"
         f"[2026-01-01 12:05:01 CST] 9-11 Writer ba9876543210 FAIL · exit 1 · 0.4s\n")
+    for source in (data / "activity.jsonl", data / "build.log"):
+        source.chmod(0o600)  # canonical Activity and Build & Test logs are private
     (data / "runs" / f"{RUN}.log").write_text("RAW-LOG-OUTPUT\n")
     report = data / "reports" / f"{REPORT}.md"
     report.write_text(f"> Report `{REPORT}` · 8 · Scotty · 2026-01-01 10:05:03 CST\n\n# Ducklab #8 · Parking receipt\n\n"
@@ -426,9 +483,11 @@ class ProjectionTest(unittest.TestCase):
             self.assertNotIn(raw, output)
 
     def test_report_body_only_when_selected_and_private_bodies_are_refused(self):
-        body = json.loads(self.project("--report-body").stdout)["report"]["body"]
+        body = json.loads(self.project("--report-body", "--report-sha256", self.digest).stdout)["report"]["body"]
         self.assertIn("Parked cleanly.", body)
-        refused = self.fixture.run("projection", "--report", "fedcba987654", "--report-body", check=False)
+        private = hashlib.sha256((self.fixture.data / "reports" / "fedcba987654.md").read_bytes()).hexdigest()
+        refused = self.fixture.run("projection", "--report", "fedcba987654", "--report-body",
+                                   "--report-sha256", private, check=False)
         self.assertNotEqual(refused.returncode, 0)
         self.assertEqual(refused.stdout, "")
         self.assertIn("sensitive or identifying", refused.stderr)
@@ -451,6 +510,30 @@ class ProjectionTest(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertEqual(result.stdout, "")
                 self.assertIn(reason, result.stderr)
+
+    def test_report_body_needs_the_approved_digest(self):
+        result = self.project("--report-body", check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, "")
+        self.assertIn("--report-body needs --report-sha256", result.stderr)
+        self.assertNotIn("body", json.loads(self.project().stdout)["report"])  # metadata-only lookup still works
+
+    def test_exporter_refuses_shared_or_linked_activity_and_build_sources(self):
+        data = self.fixture.data
+        for name in ("activity.jsonl", "build.log"):
+            with self.subTest(source=name):
+                (data / name).chmod(0o640)
+                result = self.project(check=False)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(result.stdout, "")
+                self.assertIn(f"{name} must be a private regular file", result.stderr)
+                (data / name).chmod(0o600)
+        (data / "build.log").rename(data / "build.real")
+        (data / "build.log").symlink_to(data / "build.real")
+        result = self.project(check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, "")
+        self.assertIn("symbolic link", result.stderr)
 
     def test_projection_needs_an_explicit_project(self):
         result = subprocess.run([sys.executable, str(HELPER), "projection", "--report", REPORT],

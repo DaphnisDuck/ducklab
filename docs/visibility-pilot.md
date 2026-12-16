@@ -13,7 +13,7 @@ All pilot state lives in one private directory under the project's runtime state
   binding.json    private binding (written by the coordinator; never committed)
   snapshot.json   the latest delivered snapshot (replaced atomically on each delivery)
   ledger.jsonl    accepted records, appended once each (written by ingest)
-  ledger.lock     ingest lock
+  ledger.lock     ingest lock (created 0600; refused if it is a link, shared or foreign-owned)
 ```
 
 ### Binding (`ducklab.pilot-binding.v1`)
@@ -107,7 +107,7 @@ Ingest holds an exclusive lock and appends only whole lines. If a crash leaves a
 ## Projection (#11)
 
 ```sh
-ducklab-agent-output --project ducklab projection --report ID [--report-sha256 HEX] [--report-body] [--run RUN_ID ...]
+ducklab-agent-output --project ducklab projection --report ID [--report-sha256 HEX [--report-body]] [--run RUN_ID ...]
 ducklab-project --project ducklab agent-output projection --report ID ...   # same command through the launcher
 ```
 
@@ -116,8 +116,9 @@ The projection prints one JSON document to standard output and writes nothing. I
 - the project isn't given explicitly or isn't `ducklab`;
 - the report ID isn't 12 hex digits or doesn't exist;
 - the report doesn't match `--report-sha256`;
-- the report, a store or the state directory is a symbolic link or isn't private;
+- the report, a store or the state directory is a symbolic link or isn't private, or `activity.jsonl` or `build.log` isn't an owner-only (for example `0600`) regular file owned by this user;
 - a selected `--run` isn't among recent runs;
+- `--report-body` is given without `--report-sha256`. The body is included only for a report matching the approved digest. Without `--report-body`, a lookup by ID returns metadata only, with or without a digest;
 - `--report-body` is given and the body is over 16 KiB, contains control codes, or fails the privacy check.
 
 The command takes no path arguments. The launcher's read commands (`agent-output …`, `reports`, `report`, `build-log`) no longer run the state initialization, so reading changes no file in the project state.

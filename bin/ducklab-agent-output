@@ -640,9 +640,9 @@ class Pilot:
         if not isinstance(binding, dict) or binding.get("schema") != "ducklab.pilot-binding.v1" \
                 or binding.get("project") != PROJECT or not LABEL.fullmatch(str(binding.get("issue"))) \
                 or not isinstance(threads, dict) or len(threads) != 2 \
-                or len(set(threads.values())) != 2 \
                 or not all(LABEL.fullmatch(label) and isinstance(thread, str) and THREAD_ID.fullmatch(thread)
-                           for label, thread in threads.items()):
+                           for label, thread in threads.items()) \
+                or len(set(threads.values())) != 2:
             raise ValueError(f"pilot binding must name project {PROJECT}, an issue and exactly two distinct threads")
         self.withhold = private_terms(binding.get("withhold", []))
         self.issue = binding["issue"]
@@ -679,7 +679,7 @@ class Pilot:
             return None, "not a completed agentMessage"
         if not set(item) <= self.FIELDS:
             return None, "unexpected field"
-        if item.get("thread") not in self.labels:
+        if not isinstance(item.get("thread"), str) or item["thread"] not in self.labels:
             return None, "unbound thread"
         if not all(isinstance(item.get(key), str) and NATIVE_ID.fullmatch(item[key]) for key in ("turn", "item")):
             return None, "invalid turn or item ID"
@@ -750,10 +750,10 @@ class Pilot:
         for line in raw.split(b"\n")[:-1]:
             try:
                 record = json.loads(line)
-                identity = key(record)
-            except (ValueError, TypeError, KeyError):
+            except ValueError:
                 continue
-            if record.get("thread") in self.labels and isinstance(record.get("text"), str) \
+            identity = raw_key(record)
+            if identity is not None and record["thread"] in self.labels and isinstance(record.get("text"), str) \
                     and utc_time(record.get("at")) and well_formed(record.get("handoff")) and identity not in records \
                     and logical(record) not in exchanges:
                 if record.get("handoff"):
@@ -781,8 +781,7 @@ class Pilot:
         for item in envelope["items"]:
             if (identity := raw_key(item)) is not None:
                 versions.setdefault(identity, set()).add(json.dumps(item, sort_keys=True))
-        with (self.dir / "ledger.lock").open("a") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
+        with private_lock(self.dir / "ledger.lock"):
             known = {key(record): record for record in self.retained()}
             exchanges = {logical(record): record for record in known.values() if record.get("handoff")}
             before = set(known)
@@ -875,6 +874,28 @@ class Pilot:
                     f"→ {handoff['to']} · {handoff['exchange']} · re {handoff['ref'][1]}/{handoff['ref'][2]}\n{text}"
 
 
+class private_lock:
+    """An exclusive flock on a private regular file, created 0600 and never opened through a link."""
+
+    def __init__(self, path):
+        self.path = path
+
+    def __enter__(self):
+        try:
+            self.fd = os.open(self.path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+        except OSError:
+            raise ValueError(f"{self.path.name} is a symbolic link or unusable") from None
+        status = os.fstat(self.fd)
+        if not stat.S_ISREG(status.st_mode) or status.st_uid != os.getuid() or status.st_mode & 0o077:
+            os.close(self.fd)
+            raise ValueError(f"{self.path.name} must be a private regular file (owner only)")
+        fcntl.flock(self.fd, fcntl.LOCK_EX)
+        return self
+
+    def __exit__(self, *_):
+        os.close(self.fd)
+
+
 def signature(path):
     try:
         status = os.lstat(path)
@@ -951,7 +972,7 @@ def central_utc(text):
 
 
 def read_tail(path, limit):
-    """Complete lines from the last LIMIT bytes of a regular file, opened without following a link."""
+    """Complete lines from the last LIMIT bytes of a private (owner-only) regular file, never through a link."""
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except FileNotFoundError:
@@ -960,8 +981,8 @@ def read_tail(path, limit):
         raise ValueError(f"{path.name} is a symbolic link or unreadable") from None
     try:
         status = os.fstat(fd)
-        if not stat.S_ISREG(status.st_mode):
-            raise ValueError(f"{path.name} is not a regular file")
+        if not stat.S_ISREG(status.st_mode) or status.st_uid != os.getuid() or status.st_mode & 0o077:
+            raise ValueError(f"{path.name} must be a private regular file (owner only)")
         start = max(0, status.st_size - limit)
         lines = whole(fd, start, status.st_size - start).split(b"\n")
     finally:
@@ -1217,6 +1238,8 @@ def main():
             raise ValueError("--run takes up to five 12-hex-digit run IDs")
         if args.report_sha256 is not None and not re.fullmatch(r"[0-9a-f]{64}", args.report_sha256):
             raise ValueError("--report-sha256 takes 64 lowercase hex digits")
+        if args.report_body and args.report_sha256 is None:
+            raise ValueError("--report-body needs --report-sha256 with the approved digest")
     select(args.project if args.project is not None else session_project() or DEFAULT)
     if args.action in ("enroll", "follow"):
         SESSIONS.mkdir(parents=True, exist_ok=True)
