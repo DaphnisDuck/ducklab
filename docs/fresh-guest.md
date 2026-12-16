@@ -227,7 +227,7 @@ Then run [Install on a guest](../README.md#install-on-a-guest) from its baseline
 
 ### Publishing a result
 
-This is this repository's only publication route, the owner route; the private owner-workstation runbook is its procedure authority. Work leaves the same way, and only after the owner explicitly authorizes publishing that exact `SHA` (independently reviewed) and `BASE..SHA`, `TITLE` and `BODY_FILE` pass the [attribution preflight](../engineering.md#owner-attribution). In the guest, `git -C "$WRITER_WT" bundle create ~/result.bundle refs/heads/BRANCH`. Then on the host, in `HOST_REPO`, with the owner's own credential:
+This owner route is this repository's only publication route and the authority for it; the bot runbook for public projects does not apply here. Work leaves the same way, and only after the owner explicitly authorizes publishing that exact `SHA` (independently reviewed) and `BASE..SHA`, `TITLE` and `BODY_FILE` pass the [attribution preflight](../engineering.md#owner-attribution). In the guest, `git -C "$WRITER_WT" bundle create ~/result.bundle refs/heads/BRANCH`. Then on the host, in `HOST_REPO`, with the owner's own credential:
 
 ```sh
 scp -F STATE/ssh_config ducklab:result.bundle STATE/
@@ -298,7 +298,7 @@ Optional, for the interactive project views:
 ## GitHub path
 
 - **Review and merge** follow [`engineering.md`](../engineering.md). For this repository, the push, draft PR and owner-authorized merge run on the host ([Publishing a result](#publishing-a-result)), with the same SHA checks.
-- **Public projects, from the disposable spare guest.** The guest holds no GitHub credential. After the Reviewer approves the exact head `SHA`, the guest hands a checked bundle of that commit to the owner workstation, where publication follows [`public-pr-publication.md`](public-pr-publication.md). This repository is excluded from that path.
+- **Public projects, from the disposable spare guest.** The spare guest holds no GitHub credential. After the Reviewer approves the exact head `SHA`, it hands a checked bundle of that commit to the owner workstation, where publication follows [`public-pr-publication.md`](public-pr-publication.md). This repository is excluded from that route.
 
   ```sh
   # guest, as ducklab, in the reviewed checkout
@@ -311,8 +311,8 @@ Optional, for the interactive project views:
   git update-ref -d refs/ducklab/reviewed
   ```
 
-  The push and PR-opening credentials stay with their holders, as [`public-pr-publication.md`](public-pr-publication.md#credentials) describes. The guest then reads the public PR back without credentials and checks its author, base and head `SHA`.
-- **No guest fallback.** A guest never receives a GitHub credential, and no route publishes from a guest.
+  The push and PR-opening credentials stay with their holders, as [`public-pr-publication.md`](public-pr-publication.md#credentials) describes. The spare guest then reads the public PR back without credentials and checks its author, base and head `SHA`.
+- **Permanent guest.** Where approved, the push credential's designated holder in the permanent guest pushes to the bot fork after the coordinator's go/no-go; PR creation stays on the owner workstation, with no guest fallback ([`public-pr-publication.md`](public-pr-publication.md)).
 
 ## Clean-guest acceptance
 
@@ -422,7 +422,7 @@ End-to-end trial, on a separate clean guest from the same dated image. That gues
 
 - A detached Writer and a fresh Reviewer ran as `ducklab` user services with auto memory disabled. They had distinct sessions, distinct invocation IDs and fresh handoffs.
 - The Writer finished after its SSH session disconnected. The Reviewer approved the exact head in a detached worktree. The project's Go tests passed in the guest with its CI's Linux native dependencies.
-- Publication of a public project PR used the spare-guest path above. The PR had the expected author, base and approved head. The guest verified it without credentials.
+- Publication of a public project PR used the spare-guest path as it then stood (historic; the current route is [`public-pr-publication.md`](public-pr-publication.md)). The PR had the expected author, base and approved head. The guest verified it without credentials.
 - [Publishing a result](#publishing-a-result) and its head check passed on the host for a PR in this repository.
 
 Not claimed: publication without the coordinator, a hosted CI result, the skills plugin invoked in each role, or the optional tools.
