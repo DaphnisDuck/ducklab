@@ -5,13 +5,14 @@ This policy is authoritative for all agent work in Ducklab. The owner is the hum
 ## Roles
 
 - **Owner** holds final merge and release authority and is the only source of exceptions to this policy.
-- **Scotty** (Codex) coordinates: sets scope, writes handoffs, runs verification, and records decisions.
-- **Writer** (Claude) implements the scoped work.
+- **G-Dawg** advises the owner, assists with issue management and gives additional assessment when warranted. G-Dawg is not a routine review gate.
+- **Scotty** (Codex) coordinates: sets scope, writes handoffs, runs verification, and records decisions. For each formal release Scotty also acts as [Release Director](#release-director).
+- **Writer** (Claude) implements the scoped work and self-reviews it.
 - **Reviewer** (Claude) performs independent review.
 
 ## Independent review
 
-Every review round, including each round after Writer corrections, runs in a fresh, separate top-level Claude Reviewer session that starts without the Writer conversation. A Writer's checks of its own output are self-checks; independent review comes only from a Reviewer.
+Every review round, including each round after Writer corrections, runs in a fresh, separate top-level Claude Reviewer session that starts without the Writer conversation. A Writer's checks of its own output are self-checks; independent review comes only from a Reviewer. Review depth is proportional to the change's risk; a round after corrections focuses on the corrections and their effects, and its verdict still names the exact head `SHA`.
 
 ## Merging
 
@@ -41,11 +42,25 @@ Run at medium reasoning effort. Use another level only under the owner's explici
 
 The prescribed methodology is mandatory; departing from it requires the owner's explicit prior written exception (see [Exceptions](#exceptions)). When a prescribed Claude workflow is unavailable, stop and report the blocker, and wait for the owner's decision.
 
+Matt Pocock's skills are the methodological foundation, applied proportionately. Select the skills whose triggers match the task. Adapt through concise local guidance in the authoritative policy or project file; propose a skill change only when that guidance proves insufficient.
+
 ### Working guidance
 
-Focus grilling on the highest-risk behavior and lead with that behavior in the first TDD slices. Choose representative tests that check observable behavior.
+- **Dispatch.** A handoff states objective, scope, references, assignment-specific constraints and expected outcome. Cite standing guidance by pointer.
+- **Verification.** Use behavioral TDD, Writer self-review, fresh independent review, exact-candidate approval and required CI. Focus grilling on consequential owner decisions and the highest-risk behavior, and lead with that behavior in the first TDD slices. Choose representative tests that check observable behavior. Work is done when the evidence is sufficient and every required safeguard has passed; record nonblocking preferences as follow-ups.
+- **Evidence.** Preserve meaningful red-green evidence, exact-head Reviewer verdicts and accepted limitations in the existing issue or PR.
+- **Publication.** When work is expected to publish, identify its route, permissions and credential prerequisites during scoping, from [Public PR publication](docs/public-pr-publication.md) in the Ducklab checkout.
+- **Specialists and acceptance.** Each project defines its specialist disciplines, cadence and scope. Coordinated specialist campaigns normally follow major or complete feature work; an out-of-cycle campaign needs its own owner authorization. Routine human acceptance covers changed behavior and observations only a human can make, after agent qualification; broad formal acceptance belongs to release finalization, proportional to the release, reusing valid earlier evidence. Informal daily driving and feedback are welcome. Agents deliver plain-text, Vim-friendly checklists with no owner tallying, and prepare verified, ready-to-run testers with isolated configuration and data.
+- **Parallelism.** Run independent work in parallel within approved scope when the net delivery benefit is credible. Reconcile overlapping changes and independently verify the integrated result.
+- **Context.** Keep continuity within coherent work and start fresh contexts at coherent boundaries; Scotty and G-Dawg recommend a transition when useful. Carry state in a concise durable handoff and retrieve existing guidance by targeted lookup. Use supported fresh-session launches; check what is supported before proposing a new transition mechanism. Use existing telemetry when it informs a decision.
+- **Post-release retrospective.** Each product release retrospective includes a lightweight check of test growth and redundancy; a deeper audit needs a specific reason.
+- **Project settings.** These defaults apply to every project. A project records in its `AGENTS.md` only the few settings it genuinely needs beyond them, such as specialist disciplines, elevated formality or security requirements, and where its release checklist lives.
 
-When work is expected to publish, identify the applicable publication path, permissions, and credential prerequisites during scoping. Preserve meaningful red-green evidence, exact-head Reviewer verdicts, and accepted limitations in the existing issue or PR. Use existing journals to improve timing and usage measurements as usable data becomes available.
+## Release Director
+
+Release Director is Scotty's temporary additional responsibility for every formal release, scaled to the release's size, scope and complexity. It adds no agent, review gate or authority, and stands down at release closeout.
+
+Scotty keeps one canonical checklist per project and runs it from release planning through specialist assessment, qualification, publication preparation, authorized publication, public verification, issue and milestone hygiene, and repository parking. Through that checklist the Release Director recommends readiness, obtains the owner decisions the release needs, and verifies the public-facing release and, where applicable, its docs and site. Merge, tag and publication stay owner-authorized; independent review and exact-artifact checks apply throughout.
 
 ## Reporting
 
@@ -84,7 +99,11 @@ Compliance with the development environment is part of successful assignment com
 
 ## Autonomy
 
-Within scope, use your own engineering judgment for design, implementation, tooling, and ordinary decisions.
+Within scope, use your own engineering judgment for design, implementation, tooling, and ordinary decisions. Scotty resolves routine engineering decisions within approved scope from existing evidence, and escalates consequential decisions, genuine uncertainty and anything needing authorization, consolidating questions where practical. Review and handoffs provide course correction.
+
+Authorization, execution and notification are separate steps. Where this policy permits, an owner approval can be bounded and conditional; it then covers only the stated action under its stated conditions.
+
+The owner's attention goes to product direction, judgment and real-world feedback. Keep status concise and write substantive reports when warranted. Prevent drift by retrieving the existing authoritative guidance; change guidance when a gap is real, in its single authoritative source.
 
 ### Night Duck
 
@@ -97,5 +116,7 @@ Stop when the authorized queue is exhausted, no further authorized work can proc
 ## Where things live
 
 - **Repo configuration**: the repo's `AGENTS.md`.
-- **Skills**: activate each skill whose trigger matches the task.
+- **Skills**: see [Methodology](#methodology).
+- **Publication routes**: [Public PR publication](docs/public-pr-publication.md) in the Ducklab checkout; the private owner-workstation runbook is the procedure authority.
+- **VM lifecycle and workspace retention**: `~/ducklab/docs/operations.md` in the canonical Ducklab checkout, from whichever project the work targets.
 - **Durable decisions**: GitHub.

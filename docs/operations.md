@@ -1,0 +1,151 @@
+# Permanent operations
+
+How Ducklab runs its virtual machines and what agents keep or dispose of across hosts and projects. This guide covers the long-lived operation of guests. To bring up a new guest from a verified clean image, use [`fresh-guest.md`](fresh-guest.md). Its overlay, user networking and foreground proxy describe that bring-up path, not how the permanent guests run.
+
+Keep live operational identifiers out of this repository: domain and host names, addresses, SSH aliases, storage and backup paths, and key locations. They belong in the owner's private **inventory**, which is the per-host operational record described below. Examples here use placeholders such as `VM` and `GEN`.
+
+## VM lifecycle
+
+Use these rules on every host and hypervisor. The examples use libvirt. Each abbreviated `virsh` example assumes the system connection, `virsh -c qemu:///system`, which holds the persistent guests. Inventory records and storage checks, including `virsh list --all`, target that same connection. A disposable guest on another connection, such as `qemu:///session`, is recorded, checked and retired with its own explicit `-c URI`. On another hypervisor, use the matching native command.
+
+### Classify before provisioning
+
+Record every guest as one of two classes before you create it:
+
+- **Persistent**: infrastructure that the owner or other work depends on across assignments. The owner decides when to create, change or retire a persistent guest. Scotty keeps its inventory current.
+- **Disposable**: a test, rehearsal or scratch environment for one assignment or campaign. The assignment that creates it owns it until it is retired (see [Retirement](#retirement)). A disposable guest needs no approval beyond the assignment's own scope.
+
+A guest's class changes only when the owner decides it should. Promoting a disposable guest to persistent means moving it onto persistent storage and recording it in the inventory first.
+
+### Tooling and storage
+
+- **Tooling.** Manage guests with the hypervisor's conventional tooling: define, start, stop, autostart, snapshot and undefine. Use the hypervisor's native lifecycle commands instead of custom scripts for these operations.
+- **Persistent storage.** Keep a persistent guest's disks, firmware variables, seeds and definitions in the hypervisor's stable storage locations. Those locations are outside every agent workspace, worktree, handoff directory and dated working directory. Nothing a persistent guest needs at runtime may live where assignment cleanup could remove it.
+- **Standalone disks.** A persistent guest uses a standalone portable disk with no backing file. Check this with `qemu-img info --backing-chain DISK`.
+- **Overlays and dependencies.** Overlays and backing chains are normal for disposable guests. A persistent guest may depend on a base image, an overlay or another host resource only when the inventory records the dependency and the technical reason for it. Keep a recorded base image read-only, and keep it for as long as anything is backed by it.
+
+### Access, credentials and boundaries
+
+These boundaries are required for every persistent guest. The inventory records how each guest meets them.
+
+- **Owner and agent access.** The owner has a separate administrative account for normal owner access. Agents work in a restricted account that has no administrative rights. The owner keeps a separate key-only recovery path.
+- **Credentials.** Each guest gets credentials scoped to the work it does. Never copy owner credentials into a guest or an agent workspace. Keep private keys out of backup archives, and back them up in the owner's private credential backup.
+- **Isolation and egress.** Every guest stays isolated from the owner workstation, and its egress stays restricted. The inventory records each guest's actual networking and security boundaries.
+
+The inventory records each boundary check separately as configured or as verified end to end, with the date of the last end-to-end check. A boundary that is configured but not exercised end to end is reported as configured, not verified. The owner has accepted the current arrangements. To change networking, firewall, access or egress, make a separately authorized proposal that states the actual risk, benefits, costs and alternatives. The owner decides.
+
+### Inventory and provisioning
+
+For each persistent guest, the owner's private inventory records:
+
+- Its class, its owner and why it exists.
+- Its resources (vCPUs, memory, disk size) and its storage locations.
+- Its dependencies: base images, firmware, seeds, network definitions and hooks, firewall policy, proxy or tunnel profiles.
+- Its accounts and access paths, and its networking and security boundaries.
+- Its startup and shutdown behavior.
+- Its backup generations and the current verification status of its recovery.
+
+The inventory also keeps the reproducible provisioning instructions and the configuration needed to rebuild the guest. That includes the exported domain definition (`virsh dumpxml --inactive VM`), network definitions and the host-side policy. Update the inventory in the same assignment that changes the guest, and record the verified result.
+
+For disposable guests, the assignment evidence records the class, the location, any backing chain and the planned retirement.
+
+### Startup and shutdown
+
+Each persistent guest's autostart setting follows the owner's recorded disposition. Ducklab and Ducknest are public service labels. The private inventory maps each label to its actual deployment identity, including the domain name, host and connection, and that identity takes the place of `VM` in the commands below.
+
+| Guest | Disposition |
+| --- | --- |
+| Ducklab | Starts with its host. Autostart stays enabled. |
+| Ducknest | Starts on demand. Autostart stays disabled, and the owner starts it manually. |
+
+Check the setting with `virsh dominfo VM` (`Autostart:`). Changing a disposition requires the owner's decision. Disposable guests never autostart.
+
+Shut guests down gracefully from inside the guest or with `virsh shutdown VM`. Use a forced stop only when a graceful shutdown has failed. Record any host service a guest needs after it starts, such as a package tunnel or proxy, in the inventory together with how that service is started.
+
+This section supersedes the startup statements in Solid Duck Report `ba65f32cf530`: "both domains are manual-start", and the instruction to leave autostart disabled after a restore. That Report remains the historical receipt of the migration.
+
+### Backup and recovery
+
+A backup counts only once it has been verified.
+
+1. Stop the guest gracefully, and confirm that `virsh domstate VM` reports `shut off`.
+2. Copy the disk to a new private staging directory, and run `qemu-img check` on the copy. Copy only what recovery needs: the exported definition, any required seed or firmware variables, and the current host recovery configuration. Leave out private keys.
+3. Write a checksum manifest. Transfer the staged files to a new incoming directory under the guest's backup root, then verify the manifest by reading back from the destination. Publish the incoming directory as generation `GEN` only after that verification passes.
+4. Restart the guest according to its disposition.
+
+To restore:
+
+1. Verify the generation's manifest, restore it to a new private stage, and run `qemu-img check` there.
+2. On a fresh host, first recreate the storage, the network definition, the hooks and the scoped firewall policy recorded in the inventory. Confirm device identities and isolation before you start the network.
+3. Define the guest with `virsh define --validate`, keeping the original file ownership and access modes.
+4. Start exactly one instance of the guest identity on the production network.
+5. After the restored guest is verified, set autostart back to the guest's recorded disposition.
+
+On an existing host, keep the current disk and definition in place while you stage a restore. Run restore rehearsals on an isolated network or with no network interface.
+
+Recovery status: offline backup and checksum readback have been verified. A fresh-host restore rehearsal and a host reboot test have not been verified. Record them as verified only after each one actually passes.
+
+### Retirement
+
+- **Disposable guest.** The owning assignment retires the guest when its evidence is recorded, or hands it on explicitly in the handoff. Retiring it covers four things. First apply [Before removing anything](#before-removing-anything) to every item to be removed: the definition, firmware variables, disks, overlays, seeds, media and keys. Then stop and undefine the guest, including its firmware variables (`virsh undefine --nvram`), remove its overlays, seeds, media and per-guest keys, and close any port forwards and proxy configuration that the assignment opened. Keep the evidence that the assignment needs, and keep any item whose checks fail or are uncertain.
+- **Persistent guest.** The owner decides whether and when to retire it. First take a final verified backup generation. Then update the inventory and remove the guest's dependencies only once nothing else references them.
+
+## Workspace retention
+
+Keep what is unique or needed for recovery, and dispose of what can be reproduced. This applies to every project, every execution host and every agent workspace.
+
+### Who and when
+
+- **At assignment completion**, each agent cleans up its own workspace as part of its handoff. Scotty confirms the cleanup at closeout. An interrupted or parked assignment keeps everything it needs to resume.
+- **At release or milestone closure**, Scotty also checks the release worktrees, branches, payloads and test environments that the release left behind.
+- **Periodically**, Scotty checks free space and growth on each host it uses (`df -h`, `du -sh`, `git worktree list`, `virsh list --all`). Good times are release closure, before a large batch or Night Duck queue, and whenever space runs low. Clean up whatever the check finds, under the same rules.
+
+Routine disposal that is demonstrably safe is authorized by this policy and needs no further approval. It applies in two cases. The first is once the work an item supported has been integrated or deployed. The second is reproducible scratch owned by a completed assignment, at its closeout, even when that assignment integrated or deployed nothing. In both cases every check in [Before removing anything](#before-removing-anything) must pass. Uncertain or unique loss, and historical recovery assets, still need the owner's approval. Base retention on actual evidence and recovery needs, never on a fixed age limit for unique data. Report cleanup only when something was uncertain or escalated. Leave Build & Test logs and the launcher's own caches to [`build-and-test.md`](build-and-test.md).
+
+### Before removing anything
+
+Removal is demonstrably safe only when all three checks pass:
+
+- **Ownership**: the item belongs to your assignment or to closed work, and no running session, unit or guest is using it.
+- **References**: nothing else points at it. Check the following:
+  - A worktree's exact head is in `main` or matches the head of a merged PR.
+  - A branch's current exact tip is both integrated and preserved. Integrated: the tip is in `main`, or its whole change was checked against `main`; squashed content shows integration only and preserves none of the branch's commits. Preserved: every commit is reachable from `main` (`git merge-base --is-ancestor BRANCH main`) or from a durable ref kept for an independent reason, not the branch itself, another ref being retired, or a reflog. A merged PR alone proves neither, because the branch may carry later or unique commits. No other ref, worktree, open PR, workflow or receipt depends on the branch.
+  - The disk is not a backing file for another image (`qemu-img info --backing-chain`) and is not referenced by any guest definition.
+  - No handoff, Report or recovery record cites the item as the copy to keep.
+- **Unique state**: removing it loses nothing. Check for all of these:
+  - uncommitted changes (`git status --porcelain` is empty)
+  - untracked files
+  - stash entries
+  - commits that exist nowhere else
+  - active checkpoints
+  - original session transcripts
+  - evidence or recovery material that exists in only one copy
+
+When any check is uncertain, or the deletion would be irreversible and might lose unique state, keep the item. Record where it is in sanitized form, and ask the owner. Use native removal: `git worktree remove` without `--force`, `git worktree prune`, `git branch -d` as a final native check (if it refuses, keep the ref and ask the owner), the toolchain's own cache commands (for example, `go clean -cache` and `apt-get clean`), and the hypervisor's own undefine and volume commands.
+
+### What to keep and what to remove
+
+| Item | Remove after the checks | Keep |
+| --- | --- | --- |
+| Worktrees | Clean, registered worktrees whose exact head is merged. | Unmerged, dirty, interrupted or unpublished work, and any worktree an active session uses. |
+| Branches | Redundant merged local branch refs that pass the branch check. A hosted branch only where the assignment's existing authorization already covers that remote action; this guidance grants none. | Protected, default, release and active branches, and branches with unique, unmerged or newer commits, an open PR, a dependent ref, worktree or workflow, or a recovery role. |
+| Build and dependency caches | Per-run and assignment-private caches, and cache copies inside handoffs. | Shared reusable caches that speed up later work. Trim them with native commands when space requires it. |
+| Temporary VM disks and media | Disposable guests and their overlays, seeds, ISOs and staging copies, at retirement. | Base images that still back something, and any image a persistent guest needs. |
+| Scratch and test environments | Throwaway directories, containers and test homes, once their results are recorded. | An environment needed to reproduce an open finding. |
+| Incoming payloads | Staged payloads once either a verified successful import or validation, or an independently verified identical retained copy, shows they are no longer needed. For example, a Git bundle is disposable after its import checks pass. The bundle file and the imported Git objects do not need to be byte-identical. | Payloads whose provenance or use is uncertain. |
+| Handoff artifacts | Duplicate copies of reproducible material, such as full environments, caches and rebuilt binaries. | The meaningful handoff itself, which should be compact evidence rather than a copied environment. |
+| Generated fixtures, recordings and diagnostics | Regenerable artifacts once separate durable evidence for their run, finding, acceptance or review is recorded. The artifact is disposable output, not that evidence. Evidence is sufficient when it names the exact source (commit or artifact digest), the inputs and procedure that regenerate the output, and the meaningful result, as applicable. | Any artifact that itself carries unique evidence or has a recovery role, irreplaceable raw output, the only evidence of a result that cannot be reproduced, original sessions, review and acceptance evidence, and recovery assets. |
+| Recovery assets | Superseded generations, overlays and staging copies, only with the owner's approval (see below). | Verified current backup generations, the inventory and recovery configuration, and every asset a recovery path still depends on. |
+
+Always keep the following:
+
+- everything needed to resume interrupted assignments
+- unpublished commits and uncommitted or untracked work
+- active checkpoints
+- unique test, review and acceptance evidence
+- Reports and meaningful handoffs
+- required recovery assets
+- credentials
+- original agent session state
+
+Removing a historical recovery generation, migration staging or retained base image is an owner decision. Present the item, what depends on it, and the verified replacement.
