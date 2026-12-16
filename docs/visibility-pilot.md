@@ -103,7 +103,7 @@ ducklab-project --project ducklab agent-output pilot ingest     # merge snapshot
 ducklab-project --project ducklab agent-output pilot show       # finite readback of every retained pilot record
 ```
 
-While the pilot is shown, Agent Output ingests each new delivery it sees and shows new records in the existing chronological timeline, in Central time like every other entry. Labels read `9-11  Scotty [codex 0123abcd]`. Kinds are `Agent` for routine output, `Handoff` (`→ G-Dawg · EXCHANGE · advisory`) and `ACK` (`→ Scotty · EXCHANGE · re TURN/ITEM`). Rejections and conflicts appear once each as `Notice` lines. A snapshot, ledger line or binding nested too deeply for the parser is refused with a short notice or error, and the pane keeps running. The ledger is unchanged, and the next valid replacement snapshot ingests normally with every retained record kept.
+While the pilot is shown, Agent Output ingests each new delivery it sees and shows new records in the existing chronological timeline, in Central time like every other entry. Labels read `9-11  Scotty [codex 0123abcd]`. Kinds are `Agent` for routine output, `Handoff` (`→ G-Dawg · EXCHANGE · advisory`) and `ACK` (`→ Scotty · EXCHANGE · re TURN/ITEM`). Rejections and conflicts appear once each as `Notice` lines. In a running pane, a later snapshot, ledger line or binding nested too deeply for the parser is refused with a short notice, and the pane keeps running. The ledger is unchanged, and the next valid replacement snapshot ingests normally with every retained record kept. A one-off `--pilot` run whose binding is invalid when it starts exits instead, with a brief diagnostic.
 
 ### Normal pane and saved view
 
@@ -114,16 +114,16 @@ The **normal pane** is plain `follow` on a terminal, as the launcher's Agent Out
 | `a` | Choose agents (Claude, Codex, or a bound label such as Scotty or G-Dawg). |
 | `r` | Choose roles (Writer, Reviewer, Coordinator, Advisor, Researcher, Investigator, Other). |
 | `c` | Clear both filters. |
-| `p` | Turn the pilot threads on or off. Ducklab only. |
+| `p` | Turn the saved pilot opt-in on or off. Ducklab only. |
 | `h` | Page all retained history that matches the current filter; `q` returns. |
 
 A chooser lists numbered values. Type numbers separated by spaces or commas to toggle each one, `0` to select all (clear that filter), or Enter to keep the current choice. Chosen values combine as a union within agents or within roles, and the two filters intersect. An empty filter shows everything. Pilot notices are always shown. Each change redraws the view as if it had just started.
 
-The pilot opt-in is saved. Once `p` has saved it on, every later normal pane, including one reopened after a restart, reads the pilot directory until `p` saves it off. The scope line ends `+ pilot threads` while the pilot is shown. If the binding cannot be opened, the pane shows `Pilot threads unavailable`, the opt-in stays saved, and `p` retries opening it instead of turning it off. If the preferences file cannot be read safely, the pane starts unfiltered with the pilot off and saves nothing that session.
+The pilot opt-in is saved. Once `p` has saved it on, every later normal pane, including one reopened after a restart, reads the pilot directory until `p` saves it off. The scope line ends `+ pilot threads` while the pilot is shown. If the binding cannot be opened, the pane shows `Pilot threads unavailable` and the opt-in stays saved. `p` still turns it off and saves that, and a pane reopened afterwards starts with the pilot off. If the preferences file cannot be read safely, the pane starts unfiltered with the pilot off and saves nothing that session.
 
 ### One-off runs
 
-Any of `--pilot`, `--agent NAME` or `--role ROLE` (each repeatable), or a non-terminal standard input, makes a **one-off run**. It neither reads nor writes the saved view, and it reads the pilot directory only with `--pilot`. Filters act after ingest, so the ledger, deduplication, projection and transcripts are unaffected.
+Any of `--pilot`, `--agent NAME` or `--role ROLE` (each repeatable), or a non-terminal standard input, makes a **one-off run**. It neither reads nor writes the saved view. It has no `p` control and shows the pilot threads only with `--pilot`. Its `--agent` and `--role` filters apply to that run and are not saved. Filters act after ingest, so the ledger, deduplication, projection and transcripts are unaffected.
 
 ### Deduplication
 
@@ -220,7 +220,7 @@ Turning the view off and reverting the code are separate steps. Turning it off c
 ### Turn the view off
 
 1. Stop any `follow --pilot` one-off run.
-2. In each normal pane whose scope line ends `+ pilot threads`, press `p`. Confirm the redrawn scope line no longer shows it and no `view not saved` notice appears. A reopened normal pane then starts with the pilot off. If the pane shows `Pilot threads unavailable` instead, the opt-in is still saved, and `p` retries rather than unsets it. Until a readable binding lets `p` turn it off, view Agent Output only through a one-off run without `--pilot`, for example with `--agent` or `--role` filters.
+2. In each normal pane whose scope line ends `+ pilot threads` or that shows `Pilot threads unavailable`, press `p`. Confirm the redrawn pane shows neither and no `view not saved` notice appears. A reopened normal pane then starts with the pilot off.
 3. Stop delivering snapshots and staging projections.
 
 Keep the pilot directory (binding, snapshot, ledger), the saved `preferences.json` and any staged projection file. They are the pilot's evidence and approved private files. A later removal is a separate, authorized step under [Workspace retention](operations.md#workspace-retention), and only after [Before removing anything](operations.md#before-removing-anything) passes. Canonical Codex threads, Claude transcripts, Activity, Build & Test and Reports are never written by the pilot and need no change.
