@@ -133,7 +133,7 @@ def session_cwd(path):
             if not line.endswith(b"\n"):
                 break  # end of file, possibly inside a record Claude is still writing
             try:
-                row = json.loads(line)
+                row = decode(line)
             except ValueError:
                 continue
             if isinstance(row, dict) and isinstance(row.get("cwd"), str) and row["cwd"].startswith("/"):
@@ -201,7 +201,7 @@ def inventory():
 
 def child_name(path):
     try:
-        metadata = json.loads(path.with_suffix(".meta.json").read_text())
+        metadata = decode(path.with_suffix(".meta.json").read_text())
     except (FileNotFoundError, ValueError):
         metadata = {}
     name = metadata.get("name") or metadata.get("description") or metadata.get("agentType") or "subagent"
@@ -389,7 +389,7 @@ class Transcript:
                     self.mark = (record if len(record) >= MARK else self.mark + record)[-MARK:]
                     start = end
                     try:
-                        yield from self.blocks(json.loads(record))
+                        yield from self.blocks(decode(record))
                     except (ValueError, TypeError, AttributeError):
                         continue
                 # Keep a short unfinished tail; a long one is reread only once it is complete.
@@ -593,6 +593,22 @@ def read_private(path, limit):
         os.close(fd)
 
 
+class TooDeep(ValueError):
+    """JSON nested beyond what the parser can follow; reported without quoting the input."""
+
+
+def decode(raw):
+    """json.loads, with excess nesting reported as a ValueError instead of a RecursionError.
+
+    Pilot inputs are size-bounded but not depth-bounded; the parser's own recursion guard stops
+    on a deep enough document, and that is reported here like any other malformed input.
+    """
+    try:
+        return json.loads(raw)
+    except RecursionError:
+        raise TooDeep("nested too deeply") from None
+
+
 def private_terms(value):
     """Owner-supplied private terms (names, hosts, addresses) to withhold; kept only in the private binding."""
     if not isinstance(value, list) or len(value) > 64 \
@@ -633,7 +649,7 @@ class Pilot:
         if raw is None:
             raise ValueError("no pilot binding; see docs/visibility-pilot.md")
         try:
-            binding = json.loads(raw)
+            binding = decode(raw)
         except ValueError:
             raise ValueError("pilot binding is not valid JSON") from None
         threads = binding.get("threads") if isinstance(binding, dict) else None
@@ -657,7 +673,9 @@ class Pilot:
         if raw is None:
             return None
         try:
-            envelope = json.loads(raw)
+            envelope = decode(raw)
+        except TooDeep:
+            raise ValueError("snapshot is not valid JSON: nested too deeply") from None
         except ValueError:
             raise ValueError("snapshot is not valid JSON") from None
         if not isinstance(envelope, dict) or set(envelope) != {"schema", "project", "captured_at", "items"} \
@@ -749,7 +767,7 @@ class Pilot:
         records, exchanges = {}, {}
         for line in raw.split(b"\n")[:-1]:
             try:
-                record = json.loads(line)
+                record = decode(line)
             except ValueError:
                 continue
             identity = raw_key(record)
@@ -857,7 +875,10 @@ class Pilot:
         stored = signature(self.ledger)
         if stored != self.stored:
             self.stored = stored
-            fresh = [record for record in self.retained() if key(record) not in self.shown]
+            try:
+                fresh = [record for record in self.retained() if key(record) not in self.shown]
+            except (ValueError, OSError) as error:
+                fresh, notes = [], notes + [f"ledger not read: {error}"]
             self.shown.update(key(record) for record in fresh)
             blocks = list(self.blocks(fresh))
         now = datetime.now(ZONE)
@@ -1031,7 +1052,7 @@ def projected_activity(data):
     events = []
     for line in read_tail(data / "activity.jsonl", PROJECTION_LIMITS["tail_bytes"]):
         try:
-            item = json.loads(line)
+            item = decode(line)
         except ValueError:
             continue
         if not isinstance(item, dict) or not isinstance(item.get("at"), (int, float)) or isinstance(item["at"], bool) \
