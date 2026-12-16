@@ -227,7 +227,7 @@ Then run [Install on a guest](../README.md#install-on-a-guest) from its baseline
 
 ### Publishing a result
 
-Work leaves the same way, and only after the owner explicitly authorizes publishing that exact `SHA` (independently reviewed) and `BASE..SHA`, `TITLE` and `BODY_FILE` pass the [attribution preflight](../engineering.md#owner-attribution). In the guest, `git -C "$WRITER_WT" bundle create ~/result.bundle refs/heads/BRANCH`. Then on the host, in `HOST_REPO`, with the owner's own credential:
+This is this repository's only publication route, the owner route; the private owner-workstation runbook is its procedure authority. Work leaves the same way, and only after the owner explicitly authorizes publishing that exact `SHA` (independently reviewed) and `BASE..SHA`, `TITLE` and `BODY_FILE` pass the [attribution preflight](../engineering.md#owner-attribution). In the guest, `git -C "$WRITER_WT" bundle create ~/result.bundle refs/heads/BRANCH`. Then on the host, in `HOST_REPO`, with the owner's own credential:
 
 ```sh
 scp -F STATE/ssh_config ducklab:result.bundle STATE/
@@ -298,21 +298,21 @@ Optional, for the interactive project views:
 ## GitHub path
 
 - **Review and merge** follow [`engineering.md`](../engineering.md). For this repository, the push, draft PR and owner-authorized merge run on the host ([Publishing a result](#publishing-a-result)), with the same SHA checks.
-- **Public projects, from an ephemeral spare guest.** The guest holds no GitHub credential. After the Reviewer approves the exact head `SHA`, the guest hands a checked bundle of that commit to the credential-bearing coordinator. The coordinator publishes it as described in [`public-pr-publication.md`](public-pr-publication.md). This repository is excluded from that path.
+- **Public projects, from the disposable spare guest.** The guest holds no GitHub credential. After the Reviewer approves the exact head `SHA`, the guest hands a checked bundle of that commit to the owner workstation, where publication follows [`public-pr-publication.md`](public-pr-publication.md). This repository is excluded from that path.
 
   ```sh
   # guest, as ducklab, in the reviewed checkout
   test "$(git rev-parse refs/heads/BRANCH)" = SHA
   git bundle create ~/reviewed.bundle refs/heads/BRANCH && sha256sum ~/reviewed.bundle
-  # coordinator, after copying the bundle across and matching the checksum
+  # owner workstation, after copying the bundle across and matching the checksum
   git bundle verify reviewed.bundle
   git fetch reviewed.bundle "refs/heads/BRANCH:refs/ducklab/reviewed"
-  test "$(git rev-parse refs/ducklab/reviewed)" = SHA   # then push and publish
+  test "$(git rev-parse refs/ducklab/reviewed)" = SHA   # then publish per public-pr-publication.md
   git update-ref -d refs/ducklab/reviewed
   ```
 
-  The push and PR-opening credentials stay on the coordinator and pass its checks. No credential is copied anywhere. The guest then reads the public PR back without credentials and checks its author, base and head `SHA`.
-- **Direct credential delivery into a guest** (untested). Placing GitHub credentials in a guest has not been exercised. Whatever path is used, credentials never go into the image, seed, `STATE`, environment files, a copied home directory, or an agent prompt.
+  The push and PR-opening credentials stay with their holders, as [`public-pr-publication.md`](public-pr-publication.md#credentials) describes. The guest then reads the public PR back without credentials and checks its author, base and head `SHA`.
+- **No guest fallback.** A guest never receives a GitHub credential, and no route publishes from a guest.
 
 ## Clean-guest acceptance
 
@@ -386,6 +386,7 @@ The observable checks behind [Mandatory development environment compliance](../e
 - `cmp ~/ducklab/engineering.md ~/.claude/CLAUDE.md` and `cmp ~/ducklab/engineering.md ~/.codex/AGENTS.md` print nothing, whichever project the assignment targets: the canonical Ducklab checkout `~/ducklab` is the reference. `sha256sum ~/ducklab/engineering.md` prints the `POLICY_SHA256` in the approved deployment receipt (the owner's approval and integration evidence for [Install on a guest](../README.md#install-on-a-guest)). The runtime copies are installed from it only after the owner approves integrating that policy; an unapproved candidate worktree is never their source.
 - The work runs under the project's standard identity: its primary checkout `~/NAME` or a linked worktree of it, with `--project NAME` where a command takes it.
 - Agents launch with [Agent settings](../README.md#agent-settings) and, for detached roles, the [Workflow](#clean-guest-acceptance) command, including the enabled project skills.
+- When the assignment publishes, the handoff names its route and prerequisites from [`public-pr-publication.md`](public-pr-publication.md).
 - The handoff states the scope and any owner-approved exception with its record: requirement, authorization, justification, scope, and expiration or completion condition.
 
 **During execution:**
@@ -429,5 +430,4 @@ Not claimed: publication without the coordinator, a hosted CI result, the skills
 Still open:
 
 - The end-to-end trial on a guest booted with the updated launch.
-- Direct credential delivery into a guest.
 - Optional Herdr, Glow and project viewers on a fresh guest.
