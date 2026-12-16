@@ -184,8 +184,10 @@ def bounded_run(argv, timeout, limit):
 
 def fetch(alias, project, identifier, digest, timeout):
     """One verified staged entry for an approved report, fetched with the VM's read-only export."""
-    remote = shlex.join(["ducklab-agent-output", "--project", project, "report-export",
-                         "--report", identifier, "--report-sha256", digest])
+    # A noninteractive login's PATH may lack ~/.local/bin, so name the installed export directly. The VM's
+    # shell expands $HOME; the workstation's HOME never enters the command.
+    remote = 'exec "$HOME/.local/bin/ducklab-agent-output" ' + shlex.join(
+        ["--project", project, "report-export", "--report", identifier, "--report-sha256", digest])
     output = bounded_run(["ssh", "-T", "-o", "BatchMode=yes", "-o", f"ConnectTimeout={min(timeout, 10)}",
                           "-o", "ClearAllForwardings=yes", "--", alias, remote], timeout, EXPORT_BYTES)
     envelope = strict_json(output, "export")

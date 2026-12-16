@@ -7,6 +7,7 @@ Synthetic project stores only. The VM side is `ducklab-agent-output report-expor
 import hashlib
 import json
 import os
+import shlex
 from pathlib import Path
 import shutil
 import stat
@@ -24,7 +25,8 @@ OTHER_REPORT = "0a0b0c0d0e0f"
 PRIVATE_REPORT = "fedcba987654"  # present in the ducklab source store, never approved
 
 # Stands in for the owner's SSH route: accepts only the alias `ducklab`, logs its argv, and runs the
-# requested export as the VM would. MODE (a file beside it) can make it fail, hang or flood.
+# remote command as a noninteractive VM login would: `sh -c` with the VM's HOME and a PATH that lacks
+# ~/.local/bin, where the export is installed. MODE (a file beside it) can make it fail, hang or flood.
 FAKE_SSH = """#!{python}
 import os, shlex, sys, time
 here = os.path.dirname(os.path.abspath(__file__))
@@ -45,17 +47,21 @@ if mode == "revoke":  # the owner revokes every approval while this fetch is in 
 if mode == "flood":
     while True:
         sys.stdout.write("x" * 65536)
-words = shlex.split(" ".join(rest[1:]))
-assert words[0] == "ducklab-agent-output", words
+remote = ["/bin/sh", "-c", " ".join(rest[1:])]
+vm_env = dict(os.environ, HOME={vm!r}, PATH="/usr/bin:/bin")
 if mode == "tamper":
     import json, subprocess
-    out = subprocess.run([{python!r}, "-B", {helper!r}, *words[1:]], env=dict(os.environ, HOME={vm!r}),
-                         capture_output=True, check=True).stdout
+    out = subprocess.run(remote, env=vm_env, capture_output=True, check=True).stdout
     envelope = json.loads(out)
     envelope["report"]["body"] = envelope["report"]["body"].replace("cleanly", "quietly")
     sys.stdout.write(json.dumps(envelope))
     sys.exit(0)
-os.execve({python!r}, [{python!r}, "-B", {helper!r}, *words[1:]], dict(os.environ, HOME={vm!r}))
+os.execve(remote[0], remote, vm_env)
+"""
+
+# The VM's documented install, ~/.local/bin/ducklab-agent-output, run here with `python3 -B`.
+VM_EXPORT = """#!/bin/sh
+exec {python} -B {helper} "$@"
 """
 
 
@@ -69,6 +75,11 @@ class Workstation:
         ssh = self.bin / "ssh"
         ssh.write_text(FAKE_SSH.format(python=sys.executable, helper=str(HELPER), vm=str(vm_home)))
         ssh.chmod(0o700)
+        vm_bin = Path(vm_home) / ".local/bin"
+        vm_bin.mkdir(parents=True, exist_ok=True)
+        export = vm_bin / "ducklab-agent-output"
+        export.write_text(VM_EXPORT.format(python=shlex.quote(sys.executable), helper=shlex.quote(str(HELPER))))
+        export.chmod(0o700)
         self.config = self.home / ".config/ducklab"
         self.config.mkdir(parents=True, mode=0o700)
         self.approvals = self.config / "report-stage.json"
