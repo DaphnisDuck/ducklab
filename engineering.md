@@ -69,7 +69,7 @@ Scotty keeps one canonical checklist per project and runs it from release planni
 
 Before handing off an owner-facing engineering deliverable (a report, investigation findings, an assessment, a validation report, or a proposed plan), Scotty publishes its complete Markdown to Ducklab Reports with `ducklab-project publish`; a local path alone is insufficient. Routine agent output and transient working files are exempt.
 
-A citation-only or clerical correction to an independently reviewed internal report keeps that report's verdict only when these three conditions hold. The evidence and meaning stay unchanged. Any corrected citation points to the same source. The original reviewed report and its review record stay preserved where they were recorded. A substantive change, including one to evidence, findings, disposition or verdict, takes further independent review. A candidate change keeps the existing exact-head `SHA` requirement.
+A citation-only or clerical correction to an independently reviewed internal report keeps that report's verdict only when these three conditions hold. The evidence and meaning stay unchanged. Any corrected citation points to the same source. The original reviewed report and its review record stay preserved where they were recorded. A substantive change, including one to evidence, findings, disposition or verdict, takes further independent review. A retained verdict covers only the exact candidate `SHA` it originally named.
 
 ## Communication
 
