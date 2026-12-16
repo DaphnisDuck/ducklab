@@ -1,6 +1,6 @@
 # Visibility pilot (#9, #11)
 
-A one-project pilot that adds two bound Codex threads to the existing **Agent Output** timeline (#9) and gives an advisor a finite, read-only JSON projection of the project's stores (#11). Both are opt-in. They run only for project `ducklab`. With the pilot off, Agent Output behaves as before.
+A pilot that adds two bound Codex threads to the existing **Agent Output** timeline (#9) and gives an advisor a finite, read-only JSON projection of the project's stores (#11). Both are opt-in. The Agent Output threads are available to any existing canonical project whose own private binding the coordinator has provisioned; a project without one has no pilot data access. The projection stays authorized for project `ducklab` only. With the pilot off, Agent Output behaves as before.
 
 Nothing here starts a turn, sends a message, raises a notification, or dispatches work. A handoff or ACK is something a person reads in the timeline. It is never an instruction. Codex threads stay canonical; the pilot keeps only small, completed, sanitized excerpts. [Communication](../engineering.md#communication) sets who sends what and what a handoff, receipt or ACK means.
 
@@ -21,10 +21,10 @@ Ducklab Reports `0f4271360f05`, `f21804cecac0`, `5238e85e5e15` and `35a341c35115
 
 ## Files
 
-All pilot state lives in one private directory under the project's runtime state. That directory and every file in it must be owned by the `ducklab` user, writable by no one else, and must not be a symbolic link.
+Each project's pilot state lives in one private directory under that project's runtime state (shown here for `ducklab`; another project uses its own name). That directory and every file in it must be owned by the `ducklab` user, writable by no one else, and must not be a symbolic link. Nothing is collected automatically: a project's directory exists only when the coordinator provisions its binding.
 
 ```text
-~/.local/state/ducklab/projects/ducklab/pilot/
+~/.local/state/ducklab/projects/NAME/pilot/
   binding.json    private binding (written by the coordinator; never committed)
   snapshot.json   the latest delivered snapshot (replaced atomically on each delivery)
   ledger.jsonl    accepted records, appended once each (written by ingest)
@@ -46,7 +46,9 @@ All pilot state lives in one private directory under the project's runtime state
 }
 ```
 
+- `project` must name the project whose directory holds the file. A binding copied from another project opens nothing.
 - `threads` maps exactly two labels to two distinct native thread IDs (UUIDs). Each label comes only from this file. Inbound text never chooses a label, a project or a recipient. If you change a label, already retained records show the new label.
+- Bind each private conversation to one project only. If another project's binding also names one of these threads, both projects refuse to open their pilot until it is removed from one of them. The check reads only each sibling project's `pilot/binding.json`; one that cannot be read is skipped.
 - `withhold` (optional, at most 64 terms of 3 to 128 characters) lists private names, hostnames or addresses. Text containing any of them, ignoring case, is rejected or withheld. Keep the real terms only in this private file.
 
 ### Snapshot (`ducklab.pilot-snapshot.v1`)
@@ -94,27 +96,31 @@ ssh ducklab 'umask 077 && cat > ~/.local/state/ducklab/projects/ducklab/pilot/.s
   mv ~/.local/state/ducklab/projects/ducklab/pilot/.snapshot.incoming ~/.local/state/ducklab/projects/ducklab/pilot/snapshot.json' < snapshot.json
 ```
 
+For another bound project, use its own directory, and its own name as the snapshot's `project`.
+
 ## Agent Output (#9)
 
 ```sh
-ducklab-project --project ducklab agent-output follow           # normal pane: uses the saved view, including the pilot opt-in
-ducklab-project --project ducklab agent-output follow --pilot   # one-off run with the bound threads
-ducklab-project --project ducklab agent-output pilot ingest     # merge snapshot.json into the ledger; prints counts
-ducklab-project --project ducklab agent-output pilot show       # finite readback of every retained pilot record
+ducklab-project --project NAME agent-output follow           # normal pane: uses the saved view, including the pilot opt-in
+ducklab-project --project NAME agent-output follow --pilot   # one-off run with this project's bound threads
+ducklab-project --project NAME agent-output pilot ingest     # merge snapshot.json into this project's ledger; prints counts
+ducklab-project --project NAME agent-output pilot show       # finite readback of every retained pilot record
 ```
+
+Each command reads and writes only `NAME`'s own pilot directory and fails with `no pilot binding` where none is provisioned.
 
 While the pilot is shown, Agent Output ingests each new delivery it sees and shows new records in the existing chronological timeline, in Central time like every other entry. Labels read `9-11  Scotty [codex 0123abcd]`. Kinds are `Agent` for routine output, `Handoff` (`→ G-Dawg · EXCHANGE · advisory`) and `ACK` (`→ Scotty · EXCHANGE · re TURN/ITEM`). Rejections and conflicts appear once each as `Notice` lines. In a running pane, a later snapshot, ledger line or binding nested too deeply for the parser is refused with a short notice, and the pane keeps running. The ledger is unchanged, and the next valid replacement snapshot ingests normally with every retained record kept. A one-off `--pilot` run whose binding is invalid when it starts exits instead, with a brief diagnostic.
 
 ### Normal pane and saved view
 
-The **normal pane** is plain `follow` on a terminal, as the launcher's Agent Output tab starts it. It reads the project's saved view from `~/.local/state/ducklab/projects/ducklab/preferences.json` (section `agent_output`) and saves each change there:
+The **normal pane** is plain `follow` on a terminal, as the launcher's Agent Output tab starts it. It reads the project's own saved view from `~/.local/state/ducklab/projects/NAME/preferences.json` (section `agent_output`) and saves each change there:
 
 | Key | Effect |
 | --- | --- |
 | `a` | Choose agents (Claude, Codex, or a bound label such as Scotty or G-Dawg). |
 | `r` | Choose roles (Writer, Reviewer, Coordinator, Advisor, Researcher, Investigator, Other). |
 | `c` | Clear both filters. |
-| `p` | Turn the saved pilot opt-in on or off. Ducklab only. |
+| `p` | Turn the saved pilot opt-in on or off. Offered only where the project's binding is provisioned or its saved opt-in is on. |
 | `h` | Page all retained history that matches the current filter; `q` returns. |
 
 A chooser lists numbered values. Type numbers separated by spaces or commas to toggle each one, `0` to select all (clear that filter), or Enter to keep the current choice. Chosen values combine as a union within agents or within roles, and the two filters intersect. An empty filter shows everything. Pilot notices are always shown. Each change redraws the view as if it had just started.
@@ -127,7 +133,7 @@ Any of `--pilot`, `--agent NAME` or `--role ROLE` (each repeatable), or a non-te
 
 ### Deduplication
 
-The ledger, not any viewer's memory, decides what is new. Each record is keyed by thread, turn and item and stores a digest of its time, text and handoff. A handoff also has a logical identity: its exchange and kind (request or ACK).
+The ledger, not any viewer's memory, decides what is new. Each project has its own ledger, and each record names its project; a reader skips any record naming another project. Records written before records named their project count as Ducklab's, so a ledger copied into another project shows nothing there. Each record is keyed by thread, turn and item and stores a digest of its time, text and handoff. A handoff also has a logical identity: its exchange and kind (request or ACK).
 
 | Case | Result |
 | --- | --- |

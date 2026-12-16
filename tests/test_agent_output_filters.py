@@ -20,6 +20,10 @@ GDAWG = "00000000-0000-4000-8000-00000000000b"
 WRITER = "0123abcd-0000-4000-8000-000000000001"
 REVIEWER = "4567cdef-0000-4000-8000-000000000002"
 LEGACY = "89ab0123-0000-4000-8000-000000000003"
+OTHER_WRITER = "cdef4567-0000-4000-8000-000000000004"
+# The second canonical project's own private conversations.
+LEAD = "11111111-0000-4000-8000-00000000000a"
+ADVISOR = "11111111-0000-4000-8000-00000000000b"
 
 
 class Fixture:
@@ -47,25 +51,33 @@ class Fixture:
     def cleanup(self):
         shutil.rmtree(self.home, ignore_errors=True)
 
-    def say(self, session, text):
+    def say(self, session, text, project=PROJECT):
         self.clock += 1
         row = dict(type="assistant", timestamp=f"2026-01-01T17:{self.clock // 60:02d}:{self.clock % 60:02d}.000Z",
-                   cwd=str(self.home / PROJECT), message=dict(role="assistant", content=[dict(type="text", text=text)]))
+                   cwd=str(self.home / project), message=dict(role="assistant", content=[dict(type="text", text=text)]))
         with (self.transcripts / f"{session}.jsonl").open("a") as file:
             file.write(json.dumps(row) + "\n")
 
     def enroll(self, session, actor, text, project=PROJECT):
-        self.say(session, text)
+        self.say(session, text, project)
         self.run("enroll", "9-11", actor, session, project=project)
 
-    def deliver(self, *items):
-        snapshot = dict(schema="ducklab.pilot-snapshot.v1", project=PROJECT, captured_at="2026-01-01T18:30:00Z",
+    def bind_other(self):
+        """The coordinator provisions the second project's own private binding (distinct conversations)."""
+        pilot = self.home / ".local/state/ducklab/projects/other/pilot"
+        pilot.mkdir(parents=True, mode=0o700, exist_ok=True)
+        (pilot / "binding.json").write_text(json.dumps(dict(
+            schema="ducklab.pilot-binding.v1", project="other", issue="42", threads={"Lead": LEAD, "Advisor": ADVISOR})))
+
+    def deliver(self, *items, project=PROJECT):
+        pilot = self.home / ".local/state/ducklab/projects" / project / "pilot"
+        snapshot = dict(schema="ducklab.pilot-snapshot.v1", project=project, captured_at="2026-01-01T18:30:00Z",
                         items=[dict(thread=thread, turn=f"t{index}", item=f"i{index}", type="agentMessage",
                                     status="completed", completed_at=f"2026-01-01T18:{index:02d}:00Z", text=text)
                                for index, (thread, text) in enumerate(items, 1)])
-        staged = self.pilot / ".snapshot.incoming"
+        staged = pilot / ".snapshot.incoming"
         staged.write_text(json.dumps(snapshot))
-        staged.replace(self.pilot / "snapshot.json")
+        staged.replace(pilot / "snapshot.json")
 
     def run(self, *args, check=True, project=PROJECT):
         result = subprocess.run([sys.executable, str(HELPER), "--project", project, *args], env=self.env,
@@ -344,6 +356,86 @@ class PaneFilterTest(unittest.TestCase):
         text = reopened.until("scotty says")
         self.assertIn("Filter: agents all · roles Coordinator", text)
         self.assertEqual(self.shown(reopened.read(1.5)), {"scotty says"})
+
+    def test_second_bound_project_tab_keeps_its_own_pilot_view(self):
+        """The launcher's Agent Output tab for another bound project: its own opt-in, view and threads only."""
+        self.fixture.enroll(OTHER_WRITER, "Writer", "other writer says", project="other")
+        self.fixture.bind_other()
+        self.fixture.deliver((LEAD, "lead says"), (ADVISOR, "advisor says"), project="other")
+        bin_dir = self.fixture.home / ".local/bin"
+        bin_dir.mkdir(parents=True)
+        (bin_dir / "ducklab-agent-output").symlink_to(HELPER)
+        data = self.fixture.home / ".local/state/ducklab/projects/other"
+        env = dict(self.fixture.env, HERDR_ENV="1", DUCKLAB_VIEW="Agent Output",
+                   HERDR_CONFIG_PATH=str(data / "herdr.toml"))
+
+        def tab():
+            return Pane(self, self.fixture, argv=[str(LAUNCHER)], env=env)
+        pane = tab()
+        text = pane.until("other writer says")
+        self.assertIn("other Agent Output · Central time · enrolled sessions\n", text)
+        self.assertIn("p pilot threads on/off", text)
+        self.assertNotIn("lead says", pane.read(1.5))  # legacy Claude output only until the opt-in
+        start = pane.mark()
+        pane.press(b"p")
+        text = pane.until("advisor says", after=start)
+        self.assertIn("enrolled sessions + pilot threads", text)
+        self.assertIn("42  Lead [codex 11111111]", text)
+        text = pane.answer(b"3\n", b"a")  # Advisor, Claude, Lead
+        self.assertIn("Filter: agents Lead · roles all", text)
+        self.assertIn("lead says", text)
+        self.assertNotIn("advisor says", text)
+        pane.close()
+        self.assertEqual(json.loads((data / "preferences.json").read_text())["agent_output"],
+                         dict(agents=["Lead"], roles=[], pilot=True))
+
+        reopened = tab()
+        text = reopened.until("lead says")
+        text = reopened.read(1.5)
+        self.assertIn("+ pilot threads", text)
+        self.assertIn("Filter: agents Lead · roles all", text)
+        for elsewhere in SPEAKERS + ("advisor says",):
+            self.assertNotIn(elsewhere, text)
+        # Ducklab's own pane is untouched: no saved view, its pilot off, its own sessions only.
+        ducklab = self.pane()
+        text = ducklab.until("legacy says")
+        text = ducklab.read(1.5)
+        self.assertIn("ducklab Agent Output · Central time · enrolled sessions\n", text)
+        for elsewhere in ("lead says", "advisor says", "other writer says", "scotty says"):
+            self.assertNotIn(elsewhere, text)
+        self.assertFalse(self.fixture.preferences.exists())
+
+    def test_unbound_project_stays_off_even_with_a_copied_preference(self):
+        self.fixture.enroll(OTHER_WRITER, "Writer", "other writer says", project="other")
+        data = self.fixture.home / ".local/state/ducklab/projects/other"
+        pane = self.pane(project="other")
+        text = pane.until("other writer says")
+        self.assertNotIn("p pilot", text)
+        start = pane.mark()
+        pane.press(b"p")
+        self.fixture.say(OTHER_WRITER, "after p", project="other")
+        text = pane.until("after p", after=start)
+        self.assertNotIn("pilot threads", text)
+        pane.close()
+        self.assertFalse((data / "pilot").exists())
+        self.assertFalse((data / "preferences.json").exists())
+
+        # Ducklab's saved view, pilot opt-in included, copied into the unbound project opens nothing there.
+        (data / "preferences.json").write_text(json.dumps({"agent_output": dict(agents=[], roles=[], pilot=True)}))
+        (data / "preferences.json").chmod(0o600)
+        pane = self.pane(project="other")
+        text = pane.until("other writer says")
+        text = pane.read(1.5)
+        self.assertIn("other Agent Output · Central time · enrolled sessions\n", text)
+        self.assertIn("Pilot threads unavailable: no pilot binding", text)
+        for elsewhere in ("reviewer says", "legacy says", "scotty says", "gdawg says", "+ pilot threads"):
+            self.assertNotIn(elsewhere, text)
+        self.assertIn("p pilot threads on/off", text)  # so the copied opt-in can be turned off
+        start = pane.mark()
+        pane.press(b"p")
+        pane.until("Central time", after=start)
+        self.assertFalse(json.loads((data / "preferences.json").read_text())["agent_output"]["pilot"])
+        self.assertFalse((data / "pilot").exists())
 
     def test_one_off_filtered_pane_without_pilot_never_reads_pilot_state(self):
         """A one-off run needs --pilot to show pilot threads; p is the normal pane's control only."""

@@ -69,9 +69,12 @@ TRUNCATED = re.compile(r"Output exceeded the (\S+(?: \S+)?) persist limit")
 # Transcripts are scanned in chunks of this size; records themselves have no size limit.
 CHUNK = 1024 * 1024
 MARK = 64
-# The #9/#11 visibility pilot (docs/visibility-pilot.md): one allowlisted project only.
-PILOT_PROJECTS = ("ducklab",)
+# The #11 projection (docs/visibility-pilot.md) is authorized for this allowlist only. Passive Agent Output
+# pilot threads (#9) are separate: any canonical project whose own private binding is provisioned.
+PROJECTION_PROJECTS = ("ducklab",)
 PILOT = None  # set to a Pilot when --pilot is given
+# Ledger records name their project; records written before that come only from Ducklab's original pilot.
+LEGACY_LEDGER_PROJECT = "ducklab"
 # Agent Output filters (presentation only). A role comes from a trusted label: an enrollment's actor, a
 # pilot binding label or a Build & Test actor, never from message text. ROLES order is the chooser order.
 ROLES = ("Writer", "Reviewer", "Coordinator", "Advisor", "Researcher", "Investigator", "Other")
@@ -674,8 +677,6 @@ class Pilot:
     LINE_LIMIT = 40
 
     def __init__(self):
-        if PROJECT not in PILOT_PROJECTS:
-            raise ValueError(f"the visibility pilot is enabled only for project {', '.join(PILOT_PROJECTS)}")
         self.dir = SESSIONS.parent / "pilot"
         if private_dir(self.dir) is None:
             raise ValueError("no pilot binding; see docs/visibility-pilot.md")
@@ -694,6 +695,9 @@ class Pilot:
                            for label, thread in threads.items()) \
                 or len(set(threads.values())) != 2:
             raise ValueError(f"pilot binding must name project {PROJECT}, an issue and exactly two distinct threads")
+        if bound_elsewhere(set(threads.values())):
+            # One private conversation belongs to one project; a shared binding shows it in neither.
+            raise ValueError("a bound pilot thread is also bound in another project; bind it to one project only")
         self.withhold = private_terms(binding.get("withhold", []))
         self.issue = binding["issue"]
         self.labels = {thread: label for label, thread in threads.items()}
@@ -795,7 +799,8 @@ class Pilot:
     def retained(self):
         """Every ledger record once, oldest accepted first; the first record for a key stands.
 
-        An unfinished or unreadable line (such as one torn by a crash) is skipped.
+        An unfinished or unreadable line (such as one torn by a crash) is skipped, and so is a record that
+        names another project, so a ledger copied or misrouted from elsewhere shows nothing here.
         """
         raw = read_private(self.ledger, 64 * 1024 * 1024) or b""
         records, exchanges = {}, {}
@@ -805,7 +810,8 @@ class Pilot:
             except ValueError:
                 continue
             identity = raw_key(record)
-            if identity is None or record["thread"] not in self.labels or not isinstance(record.get("text"), str) \
+            if identity is None or record.get("project", LEGACY_LEDGER_PROJECT) != PROJECT \
+                    or record["thread"] not in self.labels or not isinstance(record.get("text"), str) \
                     or not utc_time(record.get("at")) or not isinstance(record.get("digest"), str) \
                     or not well_formed(record.get("handoff")) or identity in records \
                     or logical(record) in exchanges:
@@ -879,7 +885,7 @@ class Pilot:
                     summary["replayed" if identity in before else "duplicate"] += 1
             if new:
                 for record in new:
-                    record["snapshot_captured_at"] = envelope["captured_at"]
+                    record.update(project=PROJECT, snapshot_captured_at=envelope["captured_at"])
                 payload = b"".join(json.dumps(record, sort_keys=True).encode() + b"\n" for record in new)
                 fd = os.open(self.ledger, os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600)
                 try:
@@ -944,6 +950,30 @@ class Pilot:
                 yield moment, label, False, "ACK", \
                     f"→ {handoff['to']} · {handoff['exchange']} · re {handoff['ref'][1]}/{handoff['ref'][2]}\n{text}", \
                     origin
+
+
+def bound_elsewhere(threads):
+    """Whether any of THREADS is named by another project's pilot binding.
+
+    Reads only each sibling project's own pilot/binding.json (one listing of the project state directory,
+    never recursive). A sibling binding that cannot be read or parsed cannot open there either, so it is
+    skipped here; once it is valid again, both projects refuse the shared thread.
+    """
+    try:
+        names = [entry.name for entry in os.scandir(STATE / "projects")
+                 if NAME.fullmatch(entry.name) and entry.name != PROJECT]
+    except OSError:
+        return False
+    for name in names:
+        try:
+            raw = read_private(STATE / "projects" / name / "pilot" / "binding.json", 16 * 1024)
+            binding = decode(raw) if raw is not None else None
+        except (ValueError, OSError):
+            continue
+        other = binding.get("threads") if isinstance(binding, dict) else None
+        if isinstance(other, dict) and threads & {thread for thread in other.values() if isinstance(thread, str)}:
+            return True
+    return False
 
 
 class private_lock:
@@ -1389,6 +1419,15 @@ def choose(keys, title, options, chosen):
     return toggled(chosen, options, keys.line("Numbers toggle · 0 all · Enter keeps: "))
 
 
+def provisioned():
+    """Whether this project's pilot binding path exists at all (it is validated only when opened)."""
+    try:
+        os.lstat(SESSIONS.parent / "pilot" / "binding.json")
+    except OSError:
+        return False
+    return True
+
+
 def enable_pilot():
     """Open the pilot for this view, or return why it cannot be shown."""
     global PILOT
@@ -1414,8 +1453,9 @@ def follow(selection=None, preferences=None, pilot_wanted=False):
         notices.append(problem)
     with Keys() as keys:
         interactive = keys.fd is not None
-        # p is the normal pane's control only; a one-off run shows pilot threads only with --pilot.
-        pilot_key = interactive and preferences is not None and PROJECT in PILOT_PROJECTS
+        # p is the normal pane's control only; a one-off run shows pilot threads only with --pilot. It is
+        # offered where this project's own binding is provisioned, or to turn a saved opt-in off.
+        pilot_key = interactive and preferences is not None and (pilot_wanted or provisioned())
         while True:
             live = Live()
             if PILOT is not None:
@@ -1503,7 +1543,7 @@ def main():
     add.add_argument("session")
     commands.add_parser("list")
     live = commands.add_parser("follow")
-    live.add_argument("--pilot", action="store_true", help="also show the bound pilot threads (ducklab only)")
+    live.add_argument("--pilot", action="store_true", help="also show this project's bound pilot threads")
     live.add_argument("--agent", action="append", default=[], metavar="NAME",
                       help="show only these agents (repeatable): Claude, a pilot label, Codex")
     live.add_argument("--role", action="append", default=[], metavar="ROLE",
@@ -1522,8 +1562,8 @@ def main():
     if args.action == "projection":
         if args.project is None:
             raise ValueError("projection needs an explicit --project ducklab")
-        if args.project not in PILOT_PROJECTS:
-            raise ValueError(f"projection is available only for project {', '.join(PILOT_PROJECTS)}")
+        if args.project not in PROJECTION_PROJECTS:
+            raise ValueError(f"projection is available only for project {', '.join(PROJECTION_PROJECTS)}")
         if len(args.run) > 5 or not all(re.fullmatch(r"[0-9a-f]{12}", run) for run in args.run):
             raise ValueError("--run takes up to five 12-hex-digit run IDs")
         if args.report_sha256 is not None and not re.fullmatch(r"[0-9a-f]{64}", args.report_sha256):
@@ -1554,7 +1594,7 @@ def main():
         if sys.stdin.isatty() and not (args.pilot or args.agent or args.role):
             preferences = Preferences()
             selection, pilot = preferences.load()
-            follow(selection, preferences, pilot and PROJECT in PILOT_PROJECTS)
+            follow(selection, preferences, pilot)
         else:
             follow(selection)
 
