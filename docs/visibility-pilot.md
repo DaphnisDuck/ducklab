@@ -97,12 +97,33 @@ ssh ducklab 'umask 077 && cat > ~/.local/state/ducklab/projects/ducklab/pilot/.s
 ## Agent Output (#9)
 
 ```sh
-ducklab-project --project ducklab agent-output follow --pilot   # live timeline with the bound threads
+ducklab-project --project ducklab agent-output follow           # normal pane: uses the saved view, including the pilot opt-in
+ducklab-project --project ducklab agent-output follow --pilot   # one-off run with the bound threads
 ducklab-project --project ducklab agent-output pilot ingest     # merge snapshot.json into the ledger; prints counts
 ducklab-project --project ducklab agent-output pilot show       # finite readback of every retained pilot record
 ```
 
-`follow --pilot` ingests each new delivery it sees and shows new records in the existing chronological timeline, in Central time like every other entry. Pressing `h` shows them in the full history. Labels read `9-11  Scotty [codex 0123abcd]`. Kinds are `Agent` for routine output, `Handoff` (`→ G-Dawg · EXCHANGE · advisory`) and `ACK` (`→ Scotty · EXCHANGE · re TURN/ITEM`). Rejections and conflicts appear once each as `Notice` lines. Without `--pilot`, nothing from the pilot directory is read.
+While the pilot is shown, Agent Output ingests each new delivery it sees and shows new records in the existing chronological timeline, in Central time like every other entry. Labels read `9-11  Scotty [codex 0123abcd]`. Kinds are `Agent` for routine output, `Handoff` (`→ G-Dawg · EXCHANGE · advisory`) and `ACK` (`→ Scotty · EXCHANGE · re TURN/ITEM`). Rejections and conflicts appear once each as `Notice` lines. A snapshot, ledger line or binding nested too deeply for the parser is refused with a short notice or error, and the pane keeps running. The ledger is unchanged, and the next valid replacement snapshot ingests normally with every retained record kept.
+
+### Normal pane and saved view
+
+The **normal pane** is plain `follow` on a terminal, as the launcher's Agent Output tab starts it. It reads the project's saved view from `~/.local/state/ducklab/projects/ducklab/preferences.json` (section `agent_output`) and saves each change there:
+
+| Key | Effect |
+| --- | --- |
+| `a` | Choose agents (Claude, Codex, or a bound label such as Scotty or G-Dawg). |
+| `r` | Choose roles (Writer, Reviewer, Coordinator, Advisor, Researcher, Investigator, Other). |
+| `c` | Clear both filters. |
+| `p` | Turn the pilot threads on or off. Ducklab only. |
+| `h` | Page all retained history that matches the current filter; `q` returns. |
+
+A chooser lists numbered values. Type numbers separated by spaces or commas to toggle each one, `0` to select all (clear that filter), or Enter to keep the current choice. Chosen values combine as a union within agents or within roles, and the two filters intersect. An empty filter shows everything. Pilot notices are always shown. Each change redraws the view as if it had just started.
+
+The pilot opt-in is saved. Once `p` has saved it on, every later normal pane, including one reopened after a restart, reads the pilot directory until `p` saves it off. The scope line ends `+ pilot threads` while the pilot is shown. If the binding cannot be opened, the pane shows `Pilot threads unavailable`, the opt-in stays saved, and `p` retries opening it instead of turning it off. If the preferences file cannot be read safely, the pane starts unfiltered with the pilot off and saves nothing that session.
+
+### One-off runs
+
+Any of `--pilot`, `--agent NAME` or `--role ROLE` (each repeatable), or a non-terminal standard input, makes a **one-off run**. It neither reads nor writes the saved view, and it reads the pilot directory only with `--pilot`. Filters act after ingest, so the ledger, deduplication, projection and transcripts are unaffected.
 
 ### Deduplication
 
@@ -190,22 +211,23 @@ Install only after the owner approves it, and only from the landed canonical `ma
 
    A viewer that was left running keeps the code it started with. Restart or reopen it to use the installed files.
 
-4. **Opt in.** The coordinator writes the [binding](#binding-ducklabpilot-bindingv1), then uses the existing entrypoint, `ducklab-project --project ducklab agent-output follow --pilot`. Until then, Agent Output behaves as before.
+4. **Opt in.** The coordinator writes the [binding](#binding-ducklabpilot-bindingv1). Then either run the one-off `ducklab-project --project ducklab agent-output follow --pilot`, or press `p` in the normal pane to save the opt-in. Until then, Agent Output behaves as before.
 
 ## Rollback
 
-Turning the view off and reverting the code are separate steps. Turning it off is a passive rollback: it changes no installed file and deletes nothing. Revert the code only when the owner decides to.
+Turning the view off and reverting the code are separate steps. Turning it off changes no installed file and deletes nothing. Revert the code only when the owner decides to.
 
 ### Turn the view off
 
-1. Stop any `follow --pilot` pane. Run plain `follow`, or reopen Agent Output without `--pilot`. Without `--pilot`, nothing reads the pilot directory.
-2. Stop delivering snapshots and staging projections.
+1. Stop any `follow --pilot` one-off run.
+2. In each normal pane whose scope line ends `+ pilot threads`, press `p`. Confirm the redrawn scope line no longer shows it and no `view not saved` notice appears. A reopened normal pane then starts with the pilot off. If the pane shows `Pilot threads unavailable` instead, the opt-in is still saved, and `p` retries rather than unsets it. Until a readable binding lets `p` turn it off, view Agent Output only through a one-off run without `--pilot`, for example with `--agent` or `--role` filters.
+3. Stop delivering snapshots and staging projections.
 
-Keep the pilot directory (binding, snapshot, ledger) and any staged projection file. They are the pilot's evidence and approved private files. A later removal is a separate, authorized step under [Workspace retention](operations.md#workspace-retention), and only after [Before removing anything](operations.md#before-removing-anything) passes. Canonical Codex threads, Claude transcripts, Activity, Build & Test and Reports are never written by the pilot and need no change.
+Keep the pilot directory (binding, snapshot, ledger), the saved `preferences.json` and any staged projection file. They are the pilot's evidence and approved private files. A later removal is a separate, authorized step under [Workspace retention](operations.md#workspace-retention), and only after [Before removing anything](operations.md#before-removing-anything) passes. Canonical Codex threads, Claude transcripts, Activity, Build & Test and Reports are never written by the pilot and need no change.
 
 ### Revert the code
 
-Turn the view off first, stop every viewer, and wait for the safe idle point in [Existing offline guest](fresh-guest.md#existing-offline-guest). Substitute `PREVIOUS`, `PROJECT_SHA256` and `AGENT_OUTPUT_SHA256` from [Install](#install) step 1. The block below stages both previous files beside the installed copies and checks them against the recorded digests. It replaces either file only after both files pass. On any failure it leaves the installed files unchanged and removes its staging copy:
+Turn the view off first, stop every viewer, and wait for the safe idle point in [Existing offline guest](fresh-guest.md#existing-offline-guest). Substitute `PREVIOUS`, `PROJECT_SHA256` and `AGENT_OUTPUT_SHA256` from [Install](#install) step 1. The block below stages both previous files beside the installed copies and checks them against the recorded digests. It replaces a file only after both staged files pass. If staging or that check fails, it replaces nothing and removes its staging copy. The two final renames are separate operations, so if one of them fails the installed pair can be mixed. The closing check compares both installed files with the recorded digests:
 
 ```sh
 ( set -eu
@@ -222,11 +244,12 @@ Turn the view off first, stop every viewer, and wait for the safe idle point in 
   mv -f "$stage/ducklab-agent-output" ducklab-agent-output
   mv -f "$stage/ducklab-project" ducklab-project
 )
-sha256sum ~/.local/bin/ducklab-project ~/.local/bin/ducklab-agent-output   # the recorded digests
+printf '%s  %s\n' PROJECT_SHA256 ducklab-project AGENT_OUTPUT_SHA256 ducklab-agent-output |
+  (cd ~/.local/bin && sha256sum --check --strict)   # both lines must read OK
 ```
 
-Then restart or reopen each viewer so it uses the reverted files.
+If the block stops with an error or either line reads `FAILED`, the revert is halted: leave the files as they are and report the mismatch to the owner. Otherwise restart or reopen each viewer so it uses the reverted files.
 
 ## Tests
 
-`tests/test_visibility_pilot.py` uses only synthetic bindings, snapshots and project stores in a throwaway `HOME`.
+`tests/test_visibility_pilot.py` and `tests/test_agent_output_filters.py` use only synthetic bindings, snapshots, preferences and project stores in a throwaway `HOME`.
