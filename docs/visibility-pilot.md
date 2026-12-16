@@ -1,6 +1,6 @@
 # Visibility pilot (#9, #11)
 
-A pilot that adds two bound Codex threads to the existing **Agent Output** timeline (#9) and gives an advisor a finite, read-only JSON projection of the project's stores (#11). Both are opt-in. The Agent Output threads are available to any existing canonical project whose own private binding the coordinator has provisioned; a project without one has no pilot data access. The projection stays authorized for project `ducklab` only. With the pilot off, Agent Output behaves as before.
+A pilot that adds two bound Codex threads to the existing **Agent Output** timeline (#9) and gives an advisor a finite, read-only JSON projection of the project's stores (#11). Both are opt-in. The Agent Output threads are available only in an existing canonical project whose private [binding](#binding-ducklabpilot-bindingv1) the coordinator has provisioned with the owner's explicit authorization for that project and its bound conversations. A project without one has no pilot data access. The projection stays authorized for project `ducklab` only. With the pilot off, Agent Output behaves as before.
 
 Nothing here starts a turn, sends a message, raises a notification, or dispatches work. A handoff or ACK is something a person reads in the timeline. It is never an instruction. Codex threads stay canonical; the pilot keeps only small, completed, sanitized excerpts. [Communication](../engineering.md#communication) sets who sends what and what a handoff, receipt or ACK means.
 
@@ -32,6 +32,8 @@ Each project's pilot state lives in one private directory under that project's r
 ```
 
 ### Binding (`ducklab.pilot-binding.v1`)
+
+The coordinator provisions a project's binding only with the owner's explicit authorization for that project and the two conversations it binds. The binding records that approved scope of the pilot. Changing it, including rebinding a conversation, needs the same authorization. A running pane reads the binding when it opens the pilot threads and keeps it. After an authorized rebinding, close or reopen each pane that shows them.
 
 ```json
 {
