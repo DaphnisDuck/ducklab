@@ -48,19 +48,25 @@ class Fixture:
     def cleanup(self):
         shutil.rmtree(self.home, ignore_errors=True)
 
-    def bind(self, **changes):
-        binding = dict(schema="ducklab.pilot-binding.v1", project=PROJECT, issue="9-11",
+    def pilot_dir(self, project=PROJECT):
+        """PROJECT's private pilot directory, created owner-only as the coordinator provisions it."""
+        path = self.home / ".local/state/ducklab/projects" / project / "pilot"
+        path.mkdir(parents=True, mode=0o700, exist_ok=True)
+        return path
+
+    def bind(self, at=PROJECT, **changes):
+        binding = dict(schema="ducklab.pilot-binding.v1", project=at, issue="9-11",
                        threads={"Scotty": SCOTTY, "G-Dawg": GDAWG})
         binding.update(changes)
-        (self.pilot / "binding.json").write_text(json.dumps(binding))
+        (self.pilot_dir(at) / "binding.json").write_text(json.dumps(binding))
 
-    def deliver(self, items, project=PROJECT, captured=utc(30), raw=None):
+    def deliver(self, items, project=PROJECT, captured=utc(30), raw=None, at=PROJECT):
         """Deliver a snapshot the way the coordinator does: write aside, then atomically replace."""
         body = raw if raw is not None else json.dumps(
             dict(schema="ducklab.pilot-snapshot.v1", project=project, captured_at=captured, items=items))
-        staged = self.pilot / ".snapshot.incoming"
+        staged = self.pilot_dir(at) / ".snapshot.incoming"
         staged.write_text(body)
-        staged.replace(self.pilot / "snapshot.json")
+        staged.replace(self.pilot_dir(at) / "snapshot.json")
 
     def run(self, *args, check=True, project=PROJECT):
         result = subprocess.run([sys.executable, str(HELPER), "--project", project, *args], env=self.env,
@@ -69,11 +75,11 @@ class Fixture:
             raise AssertionError(result.stdout + result.stderr)
         return result
 
-    def ingest(self, check=True):
-        return self.run("pilot", "ingest", check=check)
+    def ingest(self, check=True, project=PROJECT):
+        return self.run("pilot", "ingest", check=check, project=project)
 
-    def show(self):
-        return self.run("pilot", "show").stdout
+    def show(self, project=PROJECT):
+        return self.run("pilot", "show", project=project).stdout
 
 
 class PilotTest(unittest.TestCase):
@@ -106,10 +112,11 @@ class PilotTest(unittest.TestCase):
         self.assertIn("another project", result.stderr)
         self.assertNotIn("wrong project", self.fixture.show())
 
-    def test_pilot_is_refused_for_any_project_but_ducklab(self):
+    def test_pilot_is_refused_for_a_project_without_its_own_binding(self):
         result = self.fixture.run("pilot", "show", project="other", check=False)
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("enabled only for project ducklab", result.stderr)
+        self.assertIn("no pilot binding", result.stderr)
+        self.assertFalse((self.fixture.home / ".local/state/ducklab/projects/other/pilot").exists())
 
     def test_binding_for_another_project_is_refused(self):
         self.fixture.bind(project="other")
@@ -456,6 +463,90 @@ class PilotTest(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertNotIn("Traceback", result.stderr)
         self.assertIn("pilot binding", result.stderr)
+
+
+# A second canonical project's own private conversations (distinct from Ducklab's).
+OTHER_LEAD = "11111111-0000-4000-8000-00000000000a"
+OTHER_ADVISOR = "11111111-0000-4000-8000-00000000000b"
+
+
+class ProjectScopeTest(unittest.TestCase):
+    """Each canonical project with its own valid private binding has its own ledger; nothing crosses over."""
+
+    def setUp(self):
+        self.fixture = Fixture()
+        self.addCleanup(self.fixture.cleanup)
+        self.other = self.fixture.pilot_dir("other")
+
+    def bind_other(self, **changes):
+        self.fixture.bind(at="other", **dict(dict(issue="42", threads={"Lead": OTHER_LEAD, "Advisor": OTHER_ADVISOR}),
+                                             **changes))
+
+    def test_a_second_correctly_bound_project_keeps_a_disjoint_ledger(self):
+        self.bind_other()
+        self.fixture.deliver([message(SCOTTY, "t1", "i1", "ducklab routine progress")])
+        self.assertIn("accepted 1", self.fixture.ingest().stdout)
+        ducklab_ledger = (self.fixture.pilot / "ledger.jsonl").read_bytes()
+        # Native turn and item IDs collide with Ducklab's on purpose.
+        self.fixture.deliver([message(OTHER_LEAD, "t1", "i1", "other routine progress"),
+                              message(OTHER_ADVISOR, "t2", "i2", "other advice", 2,
+                                      handoff=dict(kind="request", exchange="OT42-01", to="Lead"))],
+                             project="other", at="other")
+        self.assertIn("accepted 2", self.fixture.ingest(project="other").stdout)
+        shown = self.fixture.show(project="other")
+        self.assertIn("42  Lead [codex 11111111]", shown)
+        self.assertIn("Agent  other routine progress", shown)
+        self.assertIn("Handoff  → Lead · OT42-01 · advisory", shown)
+        self.assertNotIn("ducklab routine progress", shown)
+        ducklab = self.fixture.show()
+        self.assertIn("9-11  Scotty", ducklab)
+        self.assertNotIn("other", ducklab)
+        self.assertEqual((self.fixture.pilot / "ledger.jsonl").read_bytes(), ducklab_ledger)
+        self.assertTrue((self.other / "ledger.jsonl").exists())
+        self.assertIn("replayed 2", self.fixture.ingest(project="other").stdout)
+
+    def test_one_conversation_bound_into_two_projects_fails_closed_in_both(self):
+        self.fixture.deliver([message(SCOTTY, "t1", "i1", "ducklab routine progress")])
+        self.fixture.ingest()
+        self.bind_other(threads={"Lead": SCOTTY, "Advisor": OTHER_ADVISOR})
+        self.fixture.deliver([message(SCOTTY, "t1", "i1", "ducklab routine progress")], project="other", at="other")
+        for project in ("other", PROJECT):
+            for action in ("ingest", "show"):
+                result = self.fixture.run("pilot", action, project=project, check=False)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("also bound in another project", result.stderr)
+                self.assertNotIn("routine progress", result.stdout)
+                self.assertNotIn(SCOTTY, result.stderr)
+        self.assertFalse((self.other / "ledger.jsonl").exists())
+        # Unbinding it from the second project restores Ducklab alone.
+        self.bind_other()
+        self.assertIn("ducklab routine progress", self.fixture.show())
+
+    def test_misrouted_ledger_snapshot_and_binding_fail_closed(self):
+        self.fixture.deliver([message(SCOTTY, "t1", "i1", "ducklab routine progress")])
+        self.fixture.ingest()
+        legacy = dict(thread=GDAWG, turn="t0", item="i0", source="G-Dawg", at=utc(0), text="ducklab legacy record",
+                      handoff=None, digest="0" * 64)  # written before records named their project
+        with (self.fixture.pilot / "ledger.jsonl").open("a") as ledger:
+            ledger.write(json.dumps(legacy) + "\n")
+        self.assertIn("ducklab legacy record", self.fixture.show())  # Ducklab's own legacy ledger stays readable
+        # Ducklab's binding and ledger are copied into the other project, and the threads moved there.
+        (self.other / "ledger.jsonl").write_bytes((self.fixture.pilot / "ledger.jsonl").read_bytes())
+        (self.fixture.pilot / "binding.json").unlink()
+        self.bind_other(threads={"Scotty": SCOTTY, "G-Dawg": GDAWG})
+        shown = self.fixture.show(project="other")
+        self.assertNotIn("ducklab", shown)
+        # A Ducklab snapshot delivered to the other project is rejected whole.
+        self.fixture.deliver([message(SCOTTY, "t2", "i2", "ducklab misrouted")], at="other")
+        result = self.fixture.ingest(project="other", check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("another project", result.stderr)
+        self.assertNotIn("misrouted", self.fixture.show(project="other"))
+        # A Ducklab binding copied into the other project opens nothing there.
+        self.fixture.bind(at="other", project=PROJECT)
+        result = self.fixture.run("pilot", "show", project="other", check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("pilot binding must name project other", result.stderr)
 
 
 REPORT = "a1b2c3d4e5f6"

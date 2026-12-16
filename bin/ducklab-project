@@ -554,7 +554,8 @@ USAGE = """Usage: ducklab-project [--project NAME] COMMAND  (NAME is a checkout 
        ducklab-project reports | report ID [--raw] | build-log ID
        ducklab-project agent-output [enroll ISSUE ACTOR ID|list|show ID [CHILD_ID]|
                                      follow [--pilot] [--agent NAME]... [--role ROLE]...]
-       ducklab-project --project ducklab agent-output pilot ingest|show | projection --report ID [...]
+       ducklab-project --project NAME agent-output pilot ingest|show
+       ducklab-project --project ducklab agent-output projection --report ID [...]
        ducklab-project activity-view | build-view | reports-view | agent-view"""
 
 
