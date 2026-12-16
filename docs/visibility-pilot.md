@@ -11,7 +11,7 @@ Ducklab Reports `0f4271360f05`, `f21804cecac0`, `5238e85e5e15` and `35a341c35115
 | Path | Established |
 | --- | --- |
 | Scotty → G-Dawg | Authorized. In an authorized Scotty turn, a native send to the existing G-Dawg Work chat starts one conversational turn there. Scotty reads the reply back from that chat. |
-| G-Dawg → Scotty | No direct send. Two direct reverse sends failed, and the Work environment cannot reach the VM. G-Dawg replies in its own chat, and Scotty reads the reply back. |
+| G-Dawg → Scotty | Not established. In the attempts those Reports record, two direct reverse sends from the G-Dawg Work chat failed, and that Work environment did not reach the VM over the route tried. This is the result of those attempts, not a permanent limit. G-Dawg replies in its own chat, and Scotty reads the reply back. |
 | G-Dawg reads Ducklab | Through the approved read-only [projection](#projection-11), staged as a private workstation file. G-Dawg opened it, matched its digests and saw `captured_at` advance after a refresh. Refresh is operator-initiated: someone reruns and restages the projection. Compare each freshness field only with earlier values from the same source, because workstation and VM clocks can differ by seconds. |
 | Handoffs and ACKs | Passive and directed. Agent Output showed an addressed request and its correlated ACK in each direction, kept one of each per exchange, and replayed them without adding entries. This covers display and correlation. It does not cover live dispatch or provider-level exactly-once delivery. |
 | Activation | None. The pilot starts no agent and sends no notification or dispatch, and no automated activation is approved. |
@@ -171,10 +171,11 @@ ssh ducklab 'ducklab-agent-output --project ducklab projection --report ID --rep
 
 Install only after the owner approves it, and only from the landed canonical `main` in `~/ducklab`. PR #12 changed two runtime files, `bin/ducklab-project` and `bin/ducklab-agent-output`. Install both together, because the launcher runs `ducklab-agent-output` from `PATH`.
 
-1. **Record the rollback point.** Before updating `~/ducklab`, record its `HEAD` as `PREVIOUS`. Confirm the installed copies match it:
+1. **Record the rollback point.** Before updating `~/ducklab`, record its `HEAD` as `PREVIOUS` and the installed copies' digests as `PROJECT_SHA256` and `AGENT_OUTPUT_SHA256`. Confirm the installed copies match `PREVIOUS`:
 
    ```sh
    git -C ~/ducklab rev-parse HEAD   # PREVIOUS
+   sha256sum ~/.local/bin/ducklab-project ~/.local/bin/ducklab-agent-output
    cmp ~/ducklab/bin/ducklab-project ~/.local/bin/ducklab-project
    cmp ~/ducklab/bin/ducklab-agent-output ~/.local/bin/ducklab-agent-output
    ```
@@ -187,22 +188,44 @@ Install only after the owner approves it, and only from the landed canonical `ma
    command -v ducklab-agent-output   # ~/.local/bin/ducklab-agent-output
    ```
 
+   A viewer that was left running keeps the code it started with. Restart or reopen it to use the installed files.
+
 4. **Opt in.** The coordinator writes the [binding](#binding-ducklabpilot-bindingv1), then uses the existing entrypoint, `ducklab-project --project ducklab agent-output follow --pilot`. Until then, Agent Output behaves as before.
 
 ## Rollback
 
-1. Stop any `follow --pilot` pane. Run plain `follow`, or reopen Agent Output.
-2. Remove the pilot directory, `~/.local/state/ducklab/projects/ducklab/pilot/`. That removes the binding, snapshot and ledger, and turns the pilot off.
-3. Delete any staged projection file from the approved workstation folder.
+Turning the view off and reverting the code are separate steps. Turning it off is a passive rollback: it changes no installed file and deletes nothing. Revert the code only when the owner decides to.
 
-Canonical Codex threads, Claude transcripts, Activity, Build & Test and Reports are never written by the pilot and need no change. To roll back the code, reinstall both files as they were at `PREVIOUS` from [Install](#install). The `cmp` lines print nothing when the copies match:
+### Turn the view off
+
+1. Stop any `follow --pilot` pane. Run plain `follow`, or reopen Agent Output without `--pilot`. Without `--pilot`, nothing reads the pilot directory.
+2. Stop delivering snapshots and staging projections.
+
+Keep the pilot directory (binding, snapshot, ledger) and any staged projection file. They are the pilot's evidence and approved private files. A later removal is a separate, authorized step under [Workspace retention](operations.md#workspace-retention), and only after [Before removing anything](operations.md#before-removing-anything) passes. Canonical Codex threads, Claude transcripts, Activity, Build & Test and Reports are never written by the pilot and need no change.
+
+### Revert the code
+
+Turn the view off first, stop every viewer, and wait for the safe idle point in [Existing offline guest](fresh-guest.md#existing-offline-guest). Substitute `PREVIOUS`, `PROJECT_SHA256` and `AGENT_OUTPUT_SHA256` from [Install](#install) step 1. The block below stages both previous files beside the installed copies and checks them against the recorded digests. It replaces either file only after both files pass. On any failure it leaves the installed files unchanged and removes its staging copy:
 
 ```sh
-git -C ~/ducklab show PREVIOUS:bin/ducklab-project > ~/.local/bin/ducklab-project
-git -C ~/ducklab show PREVIOUS:bin/ducklab-agent-output > ~/.local/bin/ducklab-agent-output
-git -C ~/ducklab show PREVIOUS:bin/ducklab-project | cmp - ~/.local/bin/ducklab-project
-git -C ~/ducklab show PREVIOUS:bin/ducklab-agent-output | cmp - ~/.local/bin/ducklab-agent-output
+( set -eu
+  umask 077
+  cd ~/.local/bin
+  stage=$(mktemp -d .ducklab-revert.XXXXXX)
+  trap 'rm -rf -- "$stage"' EXIT
+  for f in ducklab-project ducklab-agent-output; do
+    git -C ~/ducklab show "PREVIOUS:bin/$f" > "$stage/$f"
+  done
+  printf '%s  %s\n' PROJECT_SHA256 ducklab-project AGENT_OUTPUT_SHA256 ducklab-agent-output |
+    (cd "$stage" && sha256sum --check --strict --quiet)
+  chmod 0755 "$stage/ducklab-project" "$stage/ducklab-agent-output"
+  mv -f "$stage/ducklab-agent-output" ducklab-agent-output
+  mv -f "$stage/ducklab-project" ducklab-project
+)
+sha256sum ~/.local/bin/ducklab-project ~/.local/bin/ducklab-agent-output   # the recorded digests
 ```
+
+Then restart or reopen each viewer so it uses the reverted files.
 
 ## Tests
 
