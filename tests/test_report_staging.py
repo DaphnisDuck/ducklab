@@ -424,8 +424,16 @@ class StandingTest(unittest.TestCase):
         self.assertEqual(hashlib.sha256(source.read_bytes()).hexdigest(), self.handoffs[first])
 
 
+    def ledger_file(self):
+        return self.station.state / "standing.jsonl"
+
     def ledger(self):
-        return [json.loads(line) for line in (self.station.config / "report-stage-standing.jsonl").read_text().splitlines()]
+        return [json.loads(line) for line in self.ledger_file().read_text().splitlines()]
+
+    def staged_ids(self):
+        return [(project, identifier, entry["sha256"])
+                for project, reports in self.station.staged_json()["projects"].items()
+                for identifier, entry in reports.items()]
 
     def test_at_capacity_admission_retires_the_oldest_standing_entry_and_never_an_individual_one(self):
         handoffs = seed_standing_project(self.fixture, count=34, start=4)
@@ -438,13 +446,13 @@ class StandingTest(unittest.TestCase):
         oldest, middle, newest, later = self.ids[0], self.ids[1], self.ids[2], extra[28]
         self.admit(oldest)
         self.admit(middle)
-        self.assertEqual(len(self.approved()), 32)
+        self.assertEqual(len(self.staged_ids()), 32)
         self.admit(newest)
-        self.assertEqual(self.approved(), individuals + [(STANDING, middle, self.handoffs[middle]),
-                                                         (STANDING, newest, self.handoffs[newest])])
+        self.assertEqual(sorted(self.staged_ids()), sorted(individuals + [(STANDING, middle, self.handoffs[middle]),
+                                                                          (STANDING, newest, self.handoffs[newest])]))
+        self.assertEqual(self.approved(), individuals)  # the owner's file is never written
         self.assertFalse(self.served(STANDING, oldest))
-        self.assertTrue(all(self.served(project, identifier) for project, identifier, _ in self.approved()))
-        rotation = self.ledger()[-2]
+        rotation = self.ledger()[-1]
         self.assertEqual((rotation["op"], rotation["report_id"], rotation["retired"]),
                          ("admit", newest, [dict(project=STANDING, report_id=oldest, sha256=self.handoffs[oldest])]))
         before = (self.station.approvals.read_bytes(), self.ledger())
@@ -454,8 +462,10 @@ class StandingTest(unittest.TestCase):
         self.assertRefused(self.admit(oldest, check=False), "was retired")
         self.assertEqual(before, (self.station.approvals.read_bytes(), self.ledger()))
         self.admit(later)  # the next rotation retires middle, the oldest still active
-        self.assertEqual(self.approved()[-2:], [(STANDING, newest, self.handoffs[newest]),
-                                                (STANDING, later, self.handoffs[later])])
+        self.assertFalse(self.served(STANDING, middle))
+        self.assertTrue(self.served(STANDING, newest) and self.served(STANDING, later))
+        self.assertEqual(self.ledger()[-1]["retired"],
+                         [dict(project=STANDING, report_id=middle, sha256=self.handoffs[middle])])
 
     def test_individual_approvals_filling_capacity_refuse_admission_without_disturbing_serving(self):
         handoffs = seed_standing_project(self.fixture, count=31, start=4)
@@ -472,7 +482,7 @@ class StandingTest(unittest.TestCase):
     def test_denials_leave_approvals_ledger_and_serving_untouched(self):
         self.station.run("authorize", "--reference", REFERENCE)
         self.admit(self.ids[0])
-        files = (self.station.approvals, self.station.config / "report-stage-standing.jsonl", self.station.staged)
+        files = (self.station.approvals, self.ledger_file(), self.station.staged)
         before = [path.read_bytes() for path in files]
         for result, reason in (
                 (self.admit(self.ids[1], digest="1" * 64, check=False), "fetch failed"),  # digest mismatch
@@ -518,28 +528,156 @@ class StandingTest(unittest.TestCase):
         self.admit(self.ids[0])
         self.assertEqual(ledger, self.ledger())
 
-    def test_an_interrupted_admission_or_revocation_completes_on_the_next_run(self):
+    def test_an_admission_interrupted_after_its_record_is_served_by_the_next_refresh(self):
         self.station.run("authorize", "--reference", REFERENCE)
         approvals = self.station.approvals.read_bytes()
+        with self.ledger_file().open("a") as file:  # killed right after recording, before any refresh
+            file.write(json.dumps(dict(op="admit", at="2026-12-17T00:00:00Z", project=STANDING,
+                                       report_id=self.ids[0], sha256=self.handoffs[self.ids[0]],
+                                       reference=REFERENCE, privacy="operator designated the exact bytes",
+                                       retired=[])) + "\n")
+        self.station.refresh()
+        self.assertTrue(self.served(STANDING, self.ids[0]))
+        ledger = self.ledger()
+        self.admit(self.ids[0])  # the retry recognizes the same admission and records nothing
+        self.assertEqual((ledger, approvals), (self.ledger(), self.station.approvals.read_bytes()))
+
+    # Review 932d0013 regressions.
+
+    def test_f1_withdrawal_interrupted_after_its_record_is_never_republished_by_the_timer(self):
+        self.station.run("authorize", "--reference", REFERENCE)
+        first, second = self.ids[:2]
+        self.admit(first)
+        self.admit(second)
+        withdrawn = dict(project=STANDING, report_id=first, sha256=self.handoffs[first])
+        with self.ledger_file().open("a") as file:  # killed right after the durable withdrawal record
+            file.write(json.dumps(dict(op="withdraw", at="2026-12-17T00:00:00Z", reference=REFERENCE,
+                                       withdrawn=[withdrawn])) + "\n")
+        self.station.refresh()  # the installed timer's ordinary run, nothing else
+        self.assertFalse(self.served(STANDING, first))
+        self.assertTrue(self.served(STANDING, second) and self.served(STANDING, INDIVIDUAL)
+                        and self.served(PROJECT, REPORT))
+        self.assertRefused(self.admit(first, check=False), "withdrawn")
+
+    def test_f1_revoke_killed_mid_refresh_leaves_nothing_withdrawn_served_after_restart(self):
+        self.station.run("authorize", "--reference", REFERENCE)
         self.admit(self.ids[0])
-        ledger = self.station.config / "report-stage-standing.jsonl"
-        lines = ledger.read_text().splitlines(keepends=True)
-        ledger.write_text("".join(lines[:-1]))  # stopped after recording, before updating approvals
-        self.station.approvals.write_bytes(approvals)
+        self.station.mode("slow")
+        revoke = subprocess.Popen([sys.executable, "-B", str(STAGER), "revoke", "--authority"], env=self.station.env,
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        time.sleep(1)
+        revoke.kill()
+        revoke.wait()
+        self.assertFalse(self.served(STANDING, self.ids[0]))
+        self.station.mode("")
         self.station.refresh()
         self.assertFalse(self.served(STANDING, self.ids[0]))
-        self.admit(self.ids[0])  # the retry finishes the same admission, in the same place
-        self.assertEqual([record["op"] for record in self.ledger()], ["authorize", "admit", "applied"])
+        self.assertTrue(self.served(STANDING, INDIVIDUAL) and self.served(PROJECT, REPORT))
+
+    def test_f2_identical_individual_approval_survives_authority_withdrawal(self):
+        self.station.run("authorize", "--reference", REFERENCE)
+        admitted = (STANDING, self.ids[0], self.handoffs[self.ids[0]])
+        self.admit(self.ids[0])
+        # The owner approves the same exact tuple individually; no refresh observes the edit.
+        self.station.approve((PROJECT, REPORT, self.digest), (STANDING, INDIVIDUAL, self.handoffs[INDIVIDUAL]),
+                             admitted)
+        self.station.run("revoke", "--authority")
+        self.assertIn(admitted, self.approved())
         self.assertTrue(self.served(STANDING, self.ids[0]))
-        withdrawn = dict(project=STANDING, report_id=self.ids[0], sha256=self.handoffs[self.ids[0]])
-        with ledger.open("a") as file:  # stopped right after recording the revocation
-            file.write(json.dumps(dict(op="revoke", at="2026-12-17T00:00:00Z", reference=REFERENCE,
-                                       withdrawn=[withdrawn])) + "\n")
-        self.assertRefused(self.admit(self.ids[1], check=False), "no active standing authority")
+        self.station.refresh()
+        self.assertTrue(self.served(STANDING, self.ids[0]))
+
+    def test_f2_identical_individual_approval_survives_rotation_at_capacity_and_withdrawal(self):
+        handoffs = seed_standing_project(self.fixture, count=30, start=4)
+        self.handoffs.update(handoffs)
+        base = [(PROJECT, REPORT, self.digest), (STANDING, INDIVIDUAL, self.handoffs[INDIVIDUAL])] + [
+            (STANDING, identifier, digest) for identifier, digest in list(handoffs.items())[:28]]
+        self.station.approve(*base)
+        self.station.run("authorize", "--reference", REFERENCE)
+        promoted, displaced, newest = self.ids
+        self.admit(promoted)
+        self.admit(displaced)
+        self.station.approve(*base, (STANDING, promoted, self.handoffs[promoted]))  # owner promotes one
+        self.admit(newest)  # 31 individual + 2 standing: one standing entry must give way
+        self.assertTrue(self.served(STANDING, promoted) and self.served(STANDING, newest))
+        self.assertFalse(self.served(STANDING, displaced))
+        self.assertEqual(self.ledger()[-1]["retired"],
+                         [dict(project=STANDING, report_id=displaced, sha256=self.handoffs[displaced])])
+        self.station.run("revoke", "--authority")
+        self.assertFalse(self.served(STANDING, newest))
+        self.assertTrue(all(self.served(project, identifier) for project, identifier, _ in base))
+        self.assertTrue(self.served(STANDING, promoted))
+        self.assertEqual(len(self.approved()), 31)
+
+    def test_f2_individual_approval_with_other_bytes_is_served_and_the_standing_entry_is_diagnosed(self):
+        self.station.run("authorize", "--reference", REFERENCE)
+        identifier = self.ids[0]
+        self.admit(identifier)
+        source = self.fixture.home / f".local/state/ducklab/projects/{STANDING}/reports/{identifier}.md"
+        source.write_bytes(source.read_bytes().replace(b"body.", b"body, revised."))
+        revised = hashlib.sha256(source.read_bytes()).hexdigest()
+        self.station.approve((PROJECT, REPORT, self.digest), (STANDING, INDIVIDUAL, self.handoffs[INDIVIDUAL]),
+                             (STANDING, identifier, revised))
+        result = self.station.refresh(check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(f"{STANDING}/{identifier}: standing digest differs", result.stderr)
+        self.assertEqual(json.loads(self.station.lookup(STANDING, identifier).stdout)["sha256"], revised)
+        self.station.run("revoke", "--report", identifier)
+        self.station.refresh()
+        self.assertEqual(json.loads(self.station.lookup(STANDING, identifier).stdout)["sha256"], revised)
+
+    def test_f3_standing_state_is_bound_to_one_staging_path(self):
+        self.station.run("authorize", "--reference", REFERENCE)
+        self.admit(self.ids[0])
+        elsewhere = self.station.home / "elsewhere"
+        elsewhere.mkdir(mode=0o700)
+        other = str(elsewhere / "reports.json")
+        self.assertRefused(self.station.run("revoke", "--authority", "--staged", other, check=False),
+                           "no active standing authority")
+        self.assertTrue(self.served(STANDING, self.ids[0]))
+        self.station.refresh("--staged", other)
+        staged = json.loads(Path(other).read_text())["projects"]
+        self.assertNotIn(self.ids[0], staged.get(STANDING, {}))
+        self.assertIn(INDIVIDUAL, staged[STANDING])
+
+    def test_f4_unreadable_ledger_fails_closed_on_the_timer_and_withhold_still_works(self):
+        self.station.run("authorize", "--reference", REFERENCE)
+        self.admit(self.ids[0])
+        for damage in ("torn", "mode"):
+            with self.subTest(damage=damage):
+                ledger = self.ledger_file()
+                good = ledger.read_bytes()
+                if damage == "torn":
+                    ledger.write_bytes(good + b'{"op": "withdraw"')
+                else:
+                    ledger.chmod(0o620)
+                result = self.station.refresh(check=False)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("standing ledger", result.stderr)
+                self.assertFalse(self.served(STANDING, self.ids[0]))
+                self.assertTrue(self.served(STANDING, INDIVIDUAL) and self.served(PROJECT, REPORT))
+                self.assertNotEqual(self.station.run("revoke", "--authority", check=False).returncode, 0)
+                self.station.run("withhold")
+                self.assertFalse(self.served(STANDING, INDIVIDUAL))
+                ledger.write_bytes(good)
+                ledger.chmod(0o600)
+                self.station.refresh()
+                self.assertTrue(self.served(STANDING, self.ids[0]))
+
+    def test_f7_retry_of_an_unserved_admission_does_not_report_success(self):
+        handoffs = seed_standing_project(self.fixture, count=30, start=4)
+        self.station.run("authorize", "--reference", REFERENCE)
+        self.admit(self.ids[0])
+        full = [(PROJECT, REPORT, self.digest), (STANDING, INDIVIDUAL, self.handoffs[INDIVIDUAL])] + [
+            (STANDING, identifier, digest) for identifier, digest in handoffs.items()]
+        self.station.approve(*full)  # manual approvals take every slot; no owner action on standing
+        self.station.refresh()
         self.assertFalse(self.served(STANDING, self.ids[0]))
-        self.assertNotIn(self.ids[0], self.station.approvals.read_text())
-        self.assertEqual(self.ledger()[-1]["op"], "applied")
-        self.assertTrue(self.served(STANDING, INDIVIDUAL))
+        self.assertTrue(all(self.served(project, identifier) for project, identifier, _ in full))
+        retry = self.admit(self.ids[0], check=False)
+        self.assertNotEqual(retry.returncode, 0)
+        self.assertIn("not staged", retry.stderr)
+        self.assertTrue(all(self.served(project, identifier) for project, identifier, _ in full))
 
 
 if __name__ == "__main__":
