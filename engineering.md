@@ -115,7 +115,7 @@ Compliance with the development environment is part of successful assignment com
 
 Within scope, use your own engineering judgment for design, implementation, tooling, and ordinary decisions. Scotty resolves routine engineering decisions within approved scope from existing evidence, and escalates consequential decisions, genuine uncertainty and anything needing authorization, consolidating questions where practical. Review and handoffs provide course correction.
 
-Scotty drives each authorized assignment to completion through validation, finding disposition, in-scope corrections and successive fresh independent review rounds, until every required safeguard has passed or a genuine stop arises. Routine recovery and status need no owner prompt. A **genuine stop** is any escalation above, unresolved compliance, a security concern, lost, altered or compromised evidence, or a requested policy exception. It parks only the affected work, which Scotty escalates as `Waiting on owner` ([Communication](#communication)), following [Mandatory development environment compliance](#mandatory-development-environment-compliance) for compliance and exceptions; independent authorized work continues.
+Scotty drives each authorized assignment to completion through validation, finding disposition, in-scope corrections and successive fresh independent review rounds, until every required safeguard has passed or a genuine stop arises. Routine recovery and status need no owner prompt. A **genuine stop** is any escalation above, unresolved compliance, a security concern, lost, altered or compromised evidence, or a requested policy exception. It parks only the affected work, which Scotty escalates as `Waiting on owner` ([Communication](#communication)), following [Mandatory development environment compliance](#mandatory-development-environment-compliance) for compliance and exceptions. Independent authorized work continues.
 
 Authorization, execution and notification are separate steps. Where this policy permits, an owner approval can be bounded and conditional; it then covers only the stated action under its stated conditions.
 
@@ -123,14 +123,14 @@ The owner's attention goes to product direction, judgment and real-world feedbac
 
 ### Capture recovery
 
-A **capture defect** is a build or test run that skipped the mandatory `ducklab-project log` or masked its command's exit status, with its original run and output intact. Stop the affected noncompliant execution, then restore compliance:
+A **capture defect** is a build or test run that skipped the mandatory `ducklab-project log` or masked its command's exit status, with its original run and output intact. Stop the affected noncompliant execution. Then restore compliance with these steps.
 
 1. Keep the original runs, output and every genuine failure they show, unedited.
 2. Record the invalid result in the assignment evidence as excluded from qualifying evidence. It never counts as a pass.
 3. Repeat only the affected checks through `ducklab-project log`, each exiting with its command's actual status, and link each excluded result to its replacement run ID.
 4. When a review relied on an excluded result, or its independence or validity otherwise needs re-establishing, start a fresh independent Reviewer round on the exact head.
 
-Done when every excluded result links to a valid replacement, every genuine failure stays recorded and is dispositioned as a finding, and every review that step 4 requires carries an exact-head verdict from a fresh independent Reviewer round. A passing repeat never erases a genuine failure. Recovery restores compliance; it is neither an exception nor retrospective validation.
+Done when every excluded result links to a valid replacement, every genuine failure stays recorded and is dispositioned as a finding, and every review that step 4 requires carries an exact-head verdict from a fresh independent Reviewer round. A passing repeat never erases a genuine failure. Recovery restores compliance. It is neither an exception nor retrospective validation.
 
 Lost, altered or compromised evidence, or a defect this recovery cannot restore, is a [genuine stop](#autonomy).
 

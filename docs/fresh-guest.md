@@ -379,7 +379,7 @@ Done when both roles' sessions appear live. The original JSONL and its first rec
 
 ## Compliance checklist
 
-The observable checks behind [Mandatory development environment compliance](../engineering.md#mandatory-development-environment-compliance). Scotty runs them for every assignment and execution mode. A failed check stops the affected execution. Scotty restores a [capture defect](../engineering.md#capture-recovery) without an owner prompt; any other failed check parks the affected assignment for the owner's decision, while independent authorized work continues.
+The observable checks behind [Mandatory development environment compliance](../engineering.md#mandatory-development-environment-compliance). Scotty runs them for every assignment and execution mode. A failed check stops the affected execution. Scotty restores a [capture defect](../engineering.md#capture-recovery) without an owner prompt. Any other failed check parks the affected assignment for the owner's decision. Independent authorized work continues.
 
 **Preflight**, before dispatch:
 
