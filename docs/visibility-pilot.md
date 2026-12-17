@@ -198,7 +198,7 @@ ssh ducklab 'ducklab-agent-output --project ducklab projection --report ID --rep
 
 ## Staged reports
 
-Owner-approved reports are staged on the owner workstation in one private file that G-Dawg reads by exact project and report ID. A systemd user timer runs a oneshot refresh. Nothing stays running, nothing asks a model, and nothing scans Reports or infers approval. Only the owner's private approvals file decides what is staged. Adding an entry needs the owner's explicit authorization and an amendment to that file. This changes neither the [projection](#projection-11) nor how it is staged.
+Owner-approved reports are staged on the owner workstation in one private file that G-Dawg reads by exact project and report ID. A systemd user timer runs a oneshot refresh. Nothing stays running, nothing asks a model, and nothing scans Reports or infers approval. Only the owner's private approvals file decides what is staged. Adding an entry needs the owner's explicit authorization and an amendment to that file, or an [admission](#standing-ddsonic-handoffs) under the owner's standing authority. This changes neither the [projection](#projection-11) nor how it is staged.
 
 ### VM export
 
@@ -247,6 +247,23 @@ The owner keeps this private file at `~/.config/ducklab/report-stage.json` (mode
 - **Failed runs.** A refresh that cannot verify an approved report exits non-zero and writes `status: failed` with that report in `failures`. The previous entry stays only if it has the same project, ID and approved digest, so it holds the same approved bytes, and its unchanged `checked_at` shows how old it is. A failed run never adds unverified content.
 - **Revocation and rollback.** Anything not in the current approvals file is dropped on the next refresh, even when every fetch fails. If the approvals file is missing or invalid, the refresh writes `status: withheld` with no reports. `ducklab-report-stage withhold` does the same at once, with no network. Each write replaces the file atomically (a reader sees the old or the new file), under one lock, `.reports.lock`. A refresh that finds the lock held changes nothing. A linked or foreign destination is refused. A refresh reads the approvals file again just before it publishes. If the bytes changed during its fetches, or the file became unreadable or invalid, it exits non-zero and writes `status: withheld` with no reports, not the bodies it fetched. This check is not a recall. An edit made after the recheck takes effect only at the next refresh, and a staging file a reader has already read stays read. So any edit to the approvals file follows the order in [Workstation install](#workstation-install-examples).
 - **Bounds.** Each fetch runs `ssh -T -o BatchMode=yes -- ALIAS 'exec "$HOME/.local/bin/ducklab-agent-output" …'`, the installed export named directly because a noninteractive login's `PATH` may lack `~/.local/bin`, with arguments that were validated first and quoted. Its output is capped at 64 KiB and its time at `--timeout` (default 30 seconds). Remote errors are reduced to `fetch failed`, `fetch timed out`, `fetch output too large` or `export failed verification`.
+
+### Standing ddsonic handoffs
+
+The owner can grant a standing authority for final, privacy-checked ddsonic handoff reports (Report `020e1ee5b81c`). It covers project `ddsonic` only. It starts only when the owner activates it, and the owner can revoke it at any time. Ordinary publication stays passive. Report text, titles, tags and requests carry no admission authority.
+
+```sh
+ducklab-report-stage authorize --reference REPORT_ID          # owner, once, at activation
+ducklab-report-stage admit --project ddsonic --report ID --report-sha256 HEX
+ducklab-report-stage revoke --report ID                       # withdraw one standing entry
+ducklab-report-stage revoke --authority                       # withdraw the authority and its whole set
+```
+
+- **Admission.** The coordinator runs `admit` after reviewing the exact report bytes. This explicit designation is the privacy attestation. `admit` fetches the report through the export and rechecks its digest. It then records the tuple, the authority reference and the privacy disposition, and adds the entry to the approvals file. A refresh follows at once, and the timer keeps the entry fresh.
+- **Evidence.** Each standing operation appends one record to the private ledger `report-stage-standing.jsonl` beside the approvals file. The record is written before the approvals file changes. A run interrupted after its record is finished by the next standing operation. The ledger holds no report body. The approvals file keeps manifest v1, so the ledger alone tells standing entries from individual ones.
+- **Capacity.** Standing entries use spare slots within the 32-entry maximum. At capacity, a new admission retires the oldest active standing entry, and its record names the retired entry. An individually approved entry is never retired. If individual approvals fill every slot, the admission is refused.
+- **Retries and denials.** An identical retry changes nothing and keeps its place. A report admitted once can't be admitted again after it is retired or withdrawn. A revoked authority can't be renewed. A new authority needs a new owner approval reference. A digest mismatch, another project, an individually approved ID, a conflicting digest or a missing authority is refused. A refusal changes no file and doesn't affect serving.
+- **Withdrawal.** `revoke` records the withdrawal before anything else. It then follows the stop, withhold, update and refresh order below, with the staging lock standing in for the stopped timer. It waits for an active refresh to finish. Individually approved entries keep serving, and canonical reports are never touched. Bytes already read can't be recalled.
 
 ### Workstation install (examples)
 
@@ -359,4 +376,4 @@ If the block stops with an error or either line reads `FAILED`, the revert is ha
 
 ## Tests
 
-`tests/test_visibility_pilot.py`, `tests/test_agent_output_filters.py` and `tests/test_report_staging.py` use only synthetic bindings, snapshots, preferences, approvals and project stores in a throwaway `HOME`. The staging tests reach the export through a fake `ssh` that runs it locally.
+`tests/test_visibility_pilot.py`, `tests/test_agent_output_filters.py` and `tests/test_report_staging.py` use only synthetic bindings, snapshots, preferences, approvals and project stores in a throwaway `HOME`. The staging tests reach the export through a fake `ssh` that runs it locally. They also cover standing admission, rotation, withdrawal and interrupted runs.

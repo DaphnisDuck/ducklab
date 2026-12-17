@@ -5,6 +5,10 @@
 over the existing SSH alias with the VM's read-only `report-export`, rechecks the exact canonical digest,
 and atomically replaces one private, project-keyed staging file. `lookup` reads only that file.
 Nothing here scans reports, infers approval, starts an agent or keeps a process running.
+
+`authorize`, `admit` and `revoke` implement the owner's standing authority for ddsonic handoffs: the operator
+names one exact report, and the admission is recorded in a private append-only ledger beside the approvals
+file before the approvals file gains the entry. Revoking the authority withdraws only what it admitted.
 """
 
 import argparse
@@ -43,6 +47,10 @@ EXPORT_BYTES = 64 * 1024
 BODY_BYTES = 16 * 1024
 STAGED_BYTES = 4 * 1024 * 1024
 DEFAULT_TIMEOUT = 30
+STANDING_PROJECT = "ddsonic"  # the only project the owner's standing authority covers
+LEDGER_NAME = "report-stage-standing.jsonl"
+LEDGER_BYTES = 1024 * 1024
+PRIVACY = "operator designated the exact bytes"  # the explicit designation is the privacy attestation
 ENTRY_FIELDS = {"project", "report_id", "sha256", "body_sha256", "published_at", "issue", "actor", "title",
                 "bytes", "exported_at", "checked_at", "header", "body"}
 
@@ -320,7 +328,7 @@ def refresh(approvals_path, staged_path, timeout):
         return locked_refresh(approvals_path, staged_path, timeout)
 
 
-def locked_refresh(approvals_path, staged_path, timeout):
+def locked_refresh(approvals_path, staged_path, timeout, previous=None):
     """Replace the staging file with exactly the approved reports; withhold everything if approvals are invalid.
 
     An approved report whose fetch fails keeps its previously verified entry only if that entry has the
@@ -334,10 +342,8 @@ def locked_refresh(approvals_path, staged_path, timeout):
     except Refused:
         publish(staged_path, withheld())
         raise
-    try:
-        previous = read_stage(staged_path)["projects"]
-    except Refused:
-        previous = {}
+    if previous is None:
+        previous = staged_projects(staged_path)
     projects, failures = {}, []
     for project, identifier, digest in approved:
         try:
@@ -360,6 +366,272 @@ def locked_refresh(approvals_path, staged_path, timeout):
     for failure in failures:
         print(f"Ducklab: {failure['project']}/{failure['report_id']}: {failure['error']}", file=sys.stderr)
     return 1 if failures else 0
+
+
+def staged_projects(staged_path):
+    try:
+        return read_stage(staged_path)["projects"]
+    except Refused:
+        return {}
+
+
+def ledger_path(approvals_path):
+    return approvals_path.with_name(LEDGER_NAME)
+
+
+def check_tuple(record):
+    return isinstance(record, dict) and isinstance(record.get("project"), str) \
+        and PROJECT.fullmatch(record["project"]) and isinstance(record.get("report_id"), str) \
+        and REPORT_ID.fullmatch(record["report_id"]) and isinstance(record.get("sha256"), str) \
+        and SHA256.fullmatch(record["sha256"])
+
+
+RECORD_FIELDS = {"authorize": {"op", "at", "project", "reference"},
+                 "admit": {"op", "at", "project", "report_id", "sha256", "reference", "privacy", "retired"},
+                 "withdraw": {"op", "at", "reference", "withdrawn"},
+                 "revoke": {"op", "at", "reference", "withdrawn"},
+                 "applied": {"op", "at"}}
+
+
+class Standing:
+    """The standing authority's state, replayed strictly from the private ledger.
+
+    `entries` keeps every standing admission in admission order: (project, ID) -> [sha256, state], where state
+    is active, retired or withdrawn. A ledger that fails any check refuses every standing operation.
+    """
+
+    def __init__(self, path):
+        self.path, self.authority, self.ended, self.entries, self.pending = path, None, set(), {}, None
+        data = read_private(path, LEDGER_BYTES) or b""
+        if data and not data.endswith(b"\n"):
+            raise Refused("standing ledger is incomplete; nothing changed")
+        for line in data.splitlines():
+            self.replay(strict_json(line, "standing ledger"))
+
+    def replay(self, record):
+        op = record.get("op") if isinstance(record, dict) else None
+        if op not in RECORD_FIELDS or set(record) != RECORD_FIELDS[op] or not isinstance(record["at"], str) \
+                or not UTC.fullmatch(record["at"]):
+            raise Refused("standing ledger is malformed; nothing changed")
+        if op == "applied":
+            if self.pending is None:
+                raise Refused("standing ledger is malformed; nothing changed")
+            self.pending = None
+            return
+        if self.pending is not None or (op != "authorize" and record["reference"] != self.authority):
+            raise Refused("standing ledger is malformed; nothing changed")
+        if op == "authorize":
+            if record["project"] != STANDING_PROJECT or not REPORT_ID.fullmatch(record["reference"]) \
+                    or self.authority is not None or record["reference"] in self.ended:
+                raise Refused("standing ledger is malformed; nothing changed")
+            self.authority = record["reference"]
+            return
+        changes = record["retired"] if op == "admit" else record["withdrawn"]
+        if not isinstance(changes, list) or not all(check_tuple(change) for change in changes) \
+                or (op == "withdraw" and len(changes) != 1):
+            raise Refused("standing ledger is malformed; nothing changed")
+        for change in changes:
+            if self.entries.get((change["project"], change["report_id"])) != [change["sha256"], "active"]:
+                raise Refused("standing ledger is malformed; nothing changed")
+            self.entries[change["project"], change["report_id"]][1] = "retired" if op == "admit" else "withdrawn"
+        if op == "revoke":
+            if self.active():
+                raise Refused("standing ledger is malformed; nothing changed")
+            self.ended.add(self.authority)
+            self.authority = None
+        if op == "admit":
+            if not check_tuple(record) or record["project"] != STANDING_PROJECT or record["privacy"] != PRIVACY \
+                    or (record["project"], record["report_id"]) in self.entries:
+                raise Refused("standing ledger is malformed; nothing changed")
+            self.entries[record["project"], record["report_id"]] = [record["sha256"], "active"]
+        self.pending = record
+
+    def active(self):
+        return [(project, identifier, digest) for (project, identifier), (digest, state) in self.entries.items()
+                if state == "active"]
+
+    def append(self, record):
+        """Durably append RECORD (after replaying it, so the ledger never holds a record it would refuse)."""
+        record = dict(record, at=now())
+        self.replay(record)
+        private_dir(self.path.parent)
+        try:
+            fd = os.open(self.path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        except OSError:
+            raise Refused(f"{self.path.name} is a symbolic link or unusable") from None
+        try:
+            status = os.fstat(fd)
+            if not stat.S_ISREG(status.st_mode) or status.st_uid != os.getuid() or status.st_mode & 0o077:
+                raise Refused(f"{self.path.name} must be a private regular file")
+            os.write(fd, (json.dumps(record, sort_keys=True) + "\n").encode())
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        sync_dir(self.path.parent)
+
+
+def sync_dir(path):
+    directory = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+
+
+def write_approvals(path, alias, entries):
+    """Atomically replace the approvals file with ALIAS and ENTRIES in manifest v1, keeping it private."""
+    private_dir(path.parent)
+    status = os.lstat(path)
+    if not stat.S_ISREG(status.st_mode) or status.st_uid != os.getuid():
+        raise Refused(f"{path.name} must be a regular private file")
+    document = dict(schema=APPROVALS_SCHEMA, ssh_alias=alias,
+                    approved=[dict(project=project, report_id=identifier, sha256=digest)
+                              for project, identifier, digest in entries])
+    fd, temporary = tempfile.mkstemp(prefix=f".{path.stem}.", suffix=".incoming", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as file:
+            json.dump(document, file, indent=1)
+            file.write("\n")
+            file.flush()
+            os.fsync(file.fileno())
+        os.replace(temporary, path)
+    except BaseException:
+        try:
+            os.unlink(temporary)
+        except FileNotFoundError:
+            pass
+        raise
+    sync_dir(path.parent)
+
+
+def apply_pending(standing, approvals_path, staged_path):
+    """Bring the approvals file in line with the ledger's last unapplied record, then mark it applied.
+
+    Idempotent, so a run interrupted after its ledger record finishes on the next standing operation. Removals
+    first publish the withheld view, so no withdrawn body is served while the approvals file changes.
+    """
+    record = standing.pending
+    if record is None:
+        return None
+    alias, approved, _ = load_approvals(approvals_path)
+    if record["op"] == "admit":
+        removed = {(change["project"], change["report_id"], change["sha256"]) for change in record["retired"]}
+        added = [(record["project"], record["report_id"], record["sha256"])]
+    else:
+        removed, added = {(change["project"], change["report_id"], change["sha256"])
+                          for change in record["withdrawn"]}, []
+    previous = staged_projects(staged_path)
+    if removed:
+        publish(staged_path, withheld())
+        previous = {project: {identifier: entry for identifier, entry in reports.items()
+                              if (project, identifier, entry["sha256"]) not in removed}
+                    for project, reports in previous.items()}
+    entries = [entry for entry in approved if entry not in removed]
+    entries += [entry for entry in added if entry not in entries]
+    if entries != approved:
+        if len(entries) > MAX_APPROVALS:
+            raise Refused(f"approvals would exceed {MAX_APPROVALS} entries; nothing changed")
+        write_approvals(approvals_path, alias, entries)
+    standing.append(dict(op="applied"))
+    return previous
+
+
+def open_standing(approvals_path, staged_path, timeout):
+    """The ledger's state after finishing any update an earlier run recorded but did not apply."""
+    standing = Standing(ledger_path(approvals_path))
+    if standing.pending is not None:
+        previous = apply_pending(standing, approvals_path, staged_path)
+        print("Ducklab: completed an interrupted standing update", file=sys.stderr)
+        locked_refresh(approvals_path, staged_path, timeout, previous)
+    return standing
+
+
+def authorize(approvals_path, staged_path, reference):
+    if not REPORT_ID.fullmatch(reference):
+        raise Refused("invalid standing approval reference")
+    with Lock(staged_path, wait=True):
+        standing = open_standing(approvals_path, staged_path, DEFAULT_TIMEOUT)
+        if standing.authority == reference:
+            print(f"Ducklab: standing authority {reference} is already active for {STANDING_PROJECT}")
+            return 0
+        if standing.authority is not None:
+            raise Refused("another standing authority is active; revoke it first")
+        if reference in standing.ended:
+            raise Refused(f"standing authority {reference} was revoked; it cannot be renewed")
+        standing.append(dict(op="authorize", project=STANDING_PROJECT, reference=reference))
+    print(f"Ducklab: standing authority {reference} active for {STANDING_PROJECT}")
+    return 0
+
+
+def admit(approvals_path, staged_path, project, identifier, digest, timeout):
+    """Admit one exact ddsonic report under the active standing authority, then refresh."""
+    if project != STANDING_PROJECT:
+        raise Refused(f"standing admission covers only {STANDING_PROJECT}; nothing changed")
+    if not REPORT_ID.fullmatch(identifier) or not SHA256.fullmatch(digest):
+        raise Refused("invalid report ID or digest; nothing changed")
+    with Lock(staged_path, wait=True):
+        standing = open_standing(approvals_path, staged_path, timeout)
+        if standing.authority is None:
+            raise Refused("no active standing authority; nothing changed")
+        known = standing.entries.get((project, identifier))
+        if known is not None and known[1] != "active":
+            raise Refused(f"{project}/{identifier} was {known[1]}; it cannot be admitted again")
+        if known is not None and known[0] != digest:
+            raise Refused(f"{project}/{identifier} is admitted under another digest; nothing changed")
+        alias, approved, approvals_digest = load_approvals(approvals_path)
+        if known is None:
+            if any(entry[:2] == (project, identifier) for entry in approved):
+                raise Refused(f"{project}/{identifier} is already approved individually; nothing changed")
+            retired = []
+            if len(approved) >= MAX_APPROVALS:  # rolling window: retire the oldest standing entry still listed
+                retired = [entry for entry in standing.active() if entry in approved][:1]
+                if not retired:
+                    raise Refused(f"individual approvals fill all {MAX_APPROVALS} entries (capacity); "
+                                  "nothing changed")
+            entry = fetch(alias, project, identifier, digest, timeout)  # the exact bytes, verified now
+            current = read_private(approvals_path, APPROVALS_BYTES)
+            if current is None or sha256(current) != approvals_digest:
+                raise Refused("approvals changed during admission; nothing changed")
+            standing.append(dict(op="admit", project=project, report_id=identifier, sha256=digest,
+                                 reference=standing.authority, privacy=PRIVACY, retired=[
+                                     dict(project=old[0], report_id=old[1], sha256=old[2]) for old in retired]))
+        previous = apply_pending(standing, approvals_path, staged_path)
+        if previous is None:
+            previous = staged_projects(staged_path)
+        if known is None:
+            previous.setdefault(project, {})[identifier] = entry
+        status = locked_refresh(approvals_path, staged_path, timeout, previous)
+    done = "was already admitted" if known else "admitted"
+    print(f"Ducklab: {project}/{identifier} {done} under standing authority {standing.authority}")
+    return status
+
+
+def revoke(approvals_path, staged_path, identifier, timeout):
+    """Withdraw one standing entry (IDENTIFIER), or the authority and every entry it admitted (None).
+
+    The ledger records the revocation first, so no retry can re-admit what it withdraws. Individually
+    approved entries and the canonical reports are never touched.
+    """
+    if identifier is not None and not REPORT_ID.fullmatch(identifier):
+        raise Refused("invalid report ID; nothing changed")
+    with Lock(staged_path, wait=True):
+        standing = open_standing(approvals_path, staged_path, timeout)
+        if standing.authority is None:
+            raise Refused("no active standing authority; nothing changed")
+        reference = standing.authority
+        if identifier is None:
+            withdrawn, op, done = standing.active(), "revoke", f"standing authority {reference} revoked"
+        else:
+            withdrawn = [entry for entry in standing.active() if entry[:2] == (STANDING_PROJECT, identifier)]
+            op, done = "withdraw", f"{STANDING_PROJECT}/{identifier} withdrawn"
+            if not withdrawn:
+                raise Refused(f"no active standing entry {STANDING_PROJECT}/{identifier}; nothing changed")
+        standing.append(dict(op=op, reference=reference, withdrawn=[
+            dict(project=project, report_id=report_id, sha256=digest) for project, report_id, digest in withdrawn]))
+        previous = apply_pending(standing, approvals_path, staged_path)
+        status = locked_refresh(approvals_path, staged_path, timeout, previous)
+    print(f"Ducklab: {done}")
+    return status
 
 
 def lookup(staged_path, project, identifier):
@@ -386,6 +658,22 @@ def main():
     update.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT, choices=range(1, 121), metavar="SECONDS")
     hold = commands.add_parser("withhold", help="stop serving every staged report now (rollback)")
     hold.add_argument("--staged", type=Path, default=STAGED)
+    grant = commands.add_parser("authorize", help="owner: start the standing authority for ddsonic handoffs")
+    grant.add_argument("--reference", required=True, metavar="ID", help="the owner's approval Report ID")
+    enter = commands.add_parser("admit", help="admit one exact ddsonic handoff under the standing authority")
+    enter.add_argument("--project", required=True)
+    enter.add_argument("--report", required=True, metavar="ID")
+    enter.add_argument("--report-sha256", required=True, metavar="HEX")
+    end = commands.add_parser("revoke", help="withdraw one standing entry, or the authority and its whole set")
+    target = end.add_mutually_exclusive_group(required=True)
+    target.add_argument("--authority", action="store_true")
+    target.add_argument("--report", metavar="ID")
+    for command in (grant, enter, end):
+        command.add_argument("--approvals", type=Path, default=APPROVALS)
+        command.add_argument("--staged", type=Path, default=STAGED)
+    for command in (enter, end):
+        command.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT, choices=range(1, 121),
+                             metavar="SECONDS")
     find = commands.add_parser("lookup", help="print one staged report; reads only the staging file")
     find.add_argument("--staged", type=Path, default=STAGED)
     find.add_argument("--project", required=True)
@@ -393,6 +681,13 @@ def main():
     args = parser.parse_args()
     if args.action == "refresh":
         return refresh(args.approvals.absolute(), args.staged.absolute(), args.timeout)
+    if args.action == "authorize":
+        return authorize(args.approvals.absolute(), args.staged.absolute(), args.reference)
+    if args.action == "admit":
+        return admit(args.approvals.absolute(), args.staged.absolute(), args.project, args.report,
+                     args.report_sha256, args.timeout)
+    if args.action == "revoke":
+        return revoke(args.approvals.absolute(), args.staged.absolute(), args.report, args.timeout)
     if args.action == "withhold":
         return withhold(args.staged.absolute())
     return lookup(args.staged.absolute(), args.project, args.report)
