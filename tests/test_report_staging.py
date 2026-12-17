@@ -425,7 +425,7 @@ class StandingTest(unittest.TestCase):
 
 
     def ledger_file(self):
-        return self.station.state / "standing.jsonl"
+        return self.station.config / "report-stage.standing.jsonl"
 
     def ledger(self):
         return [json.loads(line) for line in self.ledger_file().read_text().splitlines()]
@@ -633,12 +633,87 @@ class StandingTest(unittest.TestCase):
         elsewhere.mkdir(mode=0o700)
         other = str(elsewhere / "reports.json")
         self.assertRefused(self.station.run("revoke", "--authority", "--staged", other, check=False),
-                           "no active standing authority")
+                           "bound to another staging path")
         self.assertTrue(self.served(STANDING, self.ids[0]))
         self.station.refresh("--staged", other)
         staged = json.loads(Path(other).read_text())["projects"]
         self.assertNotIn(self.ids[0], staged.get(STANDING, {}))
         self.assertIn(INDIVIDUAL, staged[STANDING])
+
+    def pilot(self):
+        """A synthetic owner Documents pilot folder that G-Dawg reads: where the projection is installed."""
+        folder = self.station.home / "Documents/pilot"
+        folder.mkdir(parents=True, mode=0o700)
+        return str(folder / "reports.json")
+
+    def test_standing_records_stay_beside_the_private_approvals_not_the_readable_projection(self):
+        staged = self.pilot()
+        self.station.refresh("--staged", staged)
+        self.station.run("authorize", "--reference", REFERENCE, "--staged", staged)
+        for identifier in self.ids[:2]:
+            self.station.run("admit", "--project", STANDING, "--report", identifier,
+                             "--report-sha256", self.handoffs[identifier], "--staged", staged)
+        self.station.run("revoke", "--report", self.ids[0], "--staged", staged)
+        folder = Path(staged).parent
+        self.assertEqual(sorted(path.name for path in folder.iterdir()), [".reports.lock", "reports.json"])
+        projection = Path(staged).read_text()
+        for private in (REFERENCE, self.ids[0], "privacy", "withdraw", "retired"):
+            self.assertNotIn(private, projection)
+        self.assertEqual(sorted(json.loads(projection)["projects"][STANDING]), sorted([INDIVIDUAL, self.ids[1]]))
+        records = self.ledger()
+        self.assertEqual([record["op"] for record in records], ["authorize", "admit", "admit", "withdraw"])
+        self.assertEqual((records[0]["reference"], records[0]["staged"]), (REFERENCE, staged))
+        self.assertEqual(records[-1]["withdrawn"][0]["report_id"], self.ids[0])
+        self.assertEqual(stat.S_IMODE(self.ledger_file().stat().st_mode), 0o600)
+        self.assertFalse((self.station.state / "standing.jsonl").exists())
+
+    def test_a_sibling_or_alternate_staged_path_cannot_change_or_expose_the_bound_authority(self):
+        staged = self.pilot()
+        self.station.run("authorize", "--reference", REFERENCE, "--staged", staged)
+        self.station.run("admit", "--project", STANDING, "--report", self.ids[0],
+                         "--report-sha256", self.handoffs[self.ids[0]], "--staged", staged)
+        sibling = str(Path(staged).with_name("copy.json"))
+        before = (self.ledger_file().read_bytes(), Path(staged).read_bytes())
+        for other in (sibling, str(self.station.staged)):
+            for args in (("authorize", "--reference", REFERENCE), ("authorize", "--reference", "0123456789ac"),
+                         ("admit", "--project", STANDING, "--report", self.ids[1],
+                          "--report-sha256", self.handoffs[self.ids[1]]),
+                         ("revoke", "--report", self.ids[0]), ("revoke", "--authority")):
+                with self.subTest(other=Path(other).name, command=args[0]):
+                    self.assertRefused(self.station.run(*args, "--staged", other, check=False),
+                                       "bound to another staging path")
+                    self.assertEqual(before, (self.ledger_file().read_bytes(), Path(staged).read_bytes()))
+            self.station.refresh("--staged", other)  # an ordinary refresh there serves individual approvals only
+            served = json.loads(Path(other).read_text())["projects"]
+            self.assertNotIn(self.ids[0], served.get(STANDING, {}))
+            self.assertIn(INDIVIDUAL, served[STANDING])
+            self.assertEqual(before[0], self.ledger_file().read_bytes())
+        self.assertEqual(sorted(path.name for path in Path(staged).parent.iterdir()),
+                         [".copy.lock", ".reports.lock", "copy.json", "reports.json"])
+        self.assertEqual(self.station.run("lookup", "--project", STANDING, "--report", self.ids[0],
+                                          "--staged", staged).returncode, 0)
+        self.station.run("revoke", "--authority", "--staged", staged)
+        self.station.run("authorize", "--reference", "0123456789ac", "--staged", sibling)  # a new binding only now
+        self.assertEqual(self.ledger()[-1]["staged"], sibling)
+
+    def test_the_binding_lock_is_the_private_ledger_and_manual_runs_need_no_new_file(self):
+        names = lambda: sorted(path.name for path in self.station.config.iterdir())
+        self.station.run("withhold")
+        self.station.refresh("--staged", self.pilot())
+        self.station.refresh()
+        self.assertEqual(names(), ["report-stage.json"])  # no standing file appears until the owner authorizes
+        self.station.run("authorize", "--reference", REFERENCE)
+        self.admit(self.ids[0])
+        before = (self.ledger_file().read_bytes(), self.station.staged.read_bytes())
+        with open(self.ledger_file(), "rb") as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            busy = self.station.refresh(check=False)
+            self.station.run("withhold")  # the owner's stop never waits on, or reads, the ledger
+        self.assertNotEqual(busy.returncode, 0)
+        self.assertIn("standing operation is running", busy.stderr)
+        self.assertEqual(before[0], self.ledger_file().read_bytes())
+        self.assertFalse(self.served(STANDING, self.ids[0]) or self.served(PROJECT, REPORT))
+        self.assertEqual(names(), ["report-stage.json", "report-stage.standing.jsonl"])
 
     def test_f4_unreadable_ledger_fails_closed_on_the_timer_and_withhold_still_works(self):
         self.station.run("authorize", "--reference", REFERENCE)
