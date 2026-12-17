@@ -379,7 +379,7 @@ Done when both roles' sessions appear live. The original JSONL and its first rec
 
 ## Compliance checklist
 
-The observable checks behind [Mandatory development environment compliance](../engineering.md#mandatory-development-environment-compliance). Scotty runs them for every assignment and execution mode. A check that cannot pass stops the assignment for the owner's decision.
+The observable checks behind [Mandatory development environment compliance](../engineering.md#mandatory-development-environment-compliance). Scotty runs them for every assignment and execution mode. A failed check stops the affected execution. Scotty restores a [capture defect](../engineering.md#capture-recovery) without an owner prompt. Any other failed check parks the affected assignment for the owner's decision. Independent authorized work continues.
 
 **Preflight**, before dispatch:
 
@@ -392,7 +392,7 @@ The observable checks behind [Mandatory development environment compliance](../e
 **During execution:**
 
 - Each Writer and Reviewer session is enrolled while it runs through [Live enrollment](#live-enrollment) (`ducklab-project --project NAME agent-output enroll ISSUE ACTOR UUID`); `ducklab-project agent-output list` shows it, and Agent Output shows its activity as it happens.
-- Every build and test runs through [`ducklab-project log`](build-and-test.md) and appears in Build & Test as it runs.
+- Every build and test runs through [`ducklab-project log`](build-and-test.md), exits with its command's actual status, and appears in Build & Test as it runs. Each result excluded under [Capture recovery](../engineering.md#capture-recovery) links to its replacement run ID.
 - The Writer and Reviewer have distinct `session_id`s; each review round starts a fresh Reviewer.
 - Original transcripts stay where the agent wrote them, unedited.
 
