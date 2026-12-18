@@ -754,6 +754,66 @@ class StandingTest(unittest.TestCase):
         self.assertIn("not staged", retry.stderr)
         self.assertTrue(all(self.served(project, identifier) for project, identifier, _ in full))
 
+    def test_a_ledger_record_without_an_active_authority_is_refused_as_a_whole(self):
+        self.station.run("authorize", "--reference", REFERENCE)
+        self.admit(self.ids[0])
+        self.station.run("revoke", "--report", self.ids[0])
+        self.station.run("revoke", "--authority")
+        self.station.run("authorize", "--reference", "0123456789ac")  # a valid renewal still replays
+        self.admit(self.ids[1])
+        self.station.run("revoke", "--authority")
+        good = self.ledger_file().read_bytes()
+        entry = lambda identifier: dict(project=STANDING, report_id=identifier, sha256=self.handoffs[identifier])
+        crafted = {"admit": dict(entry(self.ids[2]), op="admit", privacy="operator designated the exact bytes",
+                                 retired=[]),
+                   "withdraw": dict(op="withdraw", withdrawn=[entry(self.ids[1])]),
+                   "revoke": dict(op="revoke", withdrawn=[])}
+        for prefix in (good, b""):  # after a revoke, and with no authority ever recorded
+            for op, record in crafted.items():
+                with self.subTest(after_revoke=bool(prefix), op=op):
+                    record = dict(record, at="2026-12-17T00:00:00Z", reference=None)
+                    self.ledger_file().write_bytes(prefix + json.dumps(record).encode() + b"\n")
+                    result = self.station.refresh(check=False)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("standing ledger is malformed", result.stderr)
+                    self.assertTrue(self.served(STANDING, INDIVIDUAL) and self.served(PROJECT, REPORT))
+                    self.assertRefused(self.station.run("authorize", "--reference", "0123456789ad", check=False),
+                                       "standing ledger is malformed")
+                    self.assertFalse(self.served(STANDING, self.ids[2]))
+        self.ledger_file().write_bytes(good)
+        self.station.run("authorize", "--reference", "0123456789ad")
+        self.admit(self.ids[2])
+        self.assertTrue(self.served(STANDING, self.ids[2]) and not self.served(STANDING, self.ids[1]))
+
+    def test_standing_commands_refuse_a_staging_file_beside_or_above_the_private_ledger(self):
+        config_names = lambda: sorted(path.name for path in self.station.config.iterdir())
+        alias = self.station.home / "alias"
+        alias.symlink_to(self.station.config)
+        shared = [self.station.config / "reports.json", self.station.config.parent / "reports.json",
+                  self.station.home / "reports.json", alias / "reports.json"]
+        for staged in shared:
+            with self.subTest(staged=str(staged.relative_to(self.station.home))):
+                self.assertRefused(self.station.run("authorize", "--reference", REFERENCE, "--staged", str(staged),
+                                                    check=False), "private ledger")
+                self.assertEqual(config_names(), ["report-stage.json"])  # no ledger created
+        bound = str(self.station.config / "reports.json")  # a binding recorded before this guard existed
+        self.ledger_file().write_text(json.dumps(dict(op="authorize", at="2026-12-17T00:00:00Z", project=STANDING,
+                                                      reference=REFERENCE, staged=bound)) + "\n")
+        self.ledger_file().chmod(0o600)
+        before = self.ledger_file().read_bytes()
+        for args in (("admit", "--project", STANDING, "--report", self.ids[0],
+                      "--report-sha256", self.handoffs[self.ids[0]]),
+                     ("revoke", "--report", self.ids[0]), ("revoke", "--authority")):
+            with self.subTest(command=args[0]):
+                self.assertRefused(self.station.run(*args, "--staged", bound, check=False), "private ledger")
+                self.assertEqual(before, self.ledger_file().read_bytes())
+        self.ledger_file().unlink()
+        self.station.refresh("--staged", bound)  # manual-only refresh and withhold keep working without a ledger
+        self.assertIn(INDIVIDUAL, json.loads(Path(bound).read_text())["projects"][STANDING])
+        self.station.run("withhold", "--staged", bound)
+        self.assertEqual(json.loads(Path(bound).read_text())["projects"], {})
+        self.assertEqual(config_names(), [".reports.lock", "report-stage.json", "reports.json"])
+
 
 if __name__ == "__main__":
     unittest.main()

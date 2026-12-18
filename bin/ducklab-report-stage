@@ -494,7 +494,8 @@ class Standing:
     def replay(self, record):
         op = record.get("op") if isinstance(record, dict) else None
         if op not in RECORD_FIELDS or set(record) != RECORD_FIELDS[op] or not isinstance(record["at"], str) \
-                or not UTC.fullmatch(record["at"]) or (op != "authorize" and record["reference"] != self.authority):
+                or not UTC.fullmatch(record["at"]) \
+                or (op != "authorize" and (self.authority is None or record["reference"] != self.authority)):
             raise Refused("standing ledger is malformed")
         if op == "authorize":
             if record["project"] != STANDING_PROJECT or not REPORT_ID.fullmatch(record["reference"]) \
@@ -569,6 +570,13 @@ def staged_text(value):
     return isinstance(value, str) and value.startswith("/") and len(value) <= 4096 and not CONTROLS.search(value)
 
 
+def separate(approvals_path, staged_path):
+    """Refuse a staging directory that is, or contains, the private ledger's directory (after resolving links)."""
+    stage = Path(os.path.realpath(staged_path.parent))
+    if Path(os.path.realpath(ledger_path(approvals_path).parent)).is_relative_to(stage):
+        raise Refused("the staging file must not sit beside or above the private ledger; nothing changed")
+
+
 def bound_standing(approvals_path, staged_path):
     """The standing state, read under the exclusive ledger lock; refused unless STAGED_PATH is the bound path."""
     standing = Standing(ledger_path(approvals_path))
@@ -582,6 +590,7 @@ def bound_standing(approvals_path, staged_path):
 def authorize(approvals_path, staged_path, reference):
     if not REPORT_ID.fullmatch(reference) or not staged_text(str(staged_path)):
         raise Refused("invalid standing approval reference or staging path")
+    separate(approvals_path, staged_path)
     with LedgerLock(ledger_path(approvals_path), exclusive=True, create=True):
         standing = Standing(ledger_path(approvals_path))
         if standing.authority is not None and standing.staged != str(staged_path):
@@ -614,6 +623,7 @@ def admit(approvals_path, staged_path, project, identifier, digest, timeout):
         raise Refused(f"standing admission covers only {STANDING_PROJECT}; nothing changed")
     if not REPORT_ID.fullmatch(identifier) or not SHA256.fullmatch(digest):
         raise Refused("invalid report ID or digest; nothing changed")
+    separate(approvals_path, staged_path)
     with LedgerLock(ledger_path(approvals_path), exclusive=True):  # check the binding before any staging lock
         standing = bound_standing(approvals_path, staged_path)
         with Lock(staged_path, wait=True):
@@ -656,6 +666,7 @@ def revoke(approvals_path, staged_path, identifier, timeout):
     """
     if identifier is not None and not REPORT_ID.fullmatch(identifier):
         raise Refused("invalid report ID; nothing changed")
+    separate(approvals_path, staged_path)
     with LedgerLock(ledger_path(approvals_path), exclusive=True):  # check the binding before any staging lock
         standing = bound_standing(approvals_path, staged_path)
         with Lock(staged_path, wait=True):
