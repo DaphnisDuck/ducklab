@@ -493,12 +493,13 @@ class Standing:
 
     def replay(self, record):
         op = record.get("op") if isinstance(record, dict) else None
-        if op not in RECORD_FIELDS or set(record) != RECORD_FIELDS[op] or not isinstance(record["at"], str) \
-                or not UTC.fullmatch(record["at"]) \
+        if not isinstance(op, str) or op not in RECORD_FIELDS or set(record) != RECORD_FIELDS[op] \
+                or not isinstance(record["at"], str) or not UTC.fullmatch(record["at"]) \
                 or (op != "authorize" and (self.authority is None or record["reference"] != self.authority)):
             raise Refused("standing ledger is malformed")
         if op == "authorize":
-            if record["project"] != STANDING_PROJECT or not REPORT_ID.fullmatch(record["reference"]) \
+            if record["project"] != STANDING_PROJECT or not isinstance(record["reference"], str) \
+                    or not REPORT_ID.fullmatch(record["reference"]) \
                     or self.authority is not None or record["reference"] in self.ended \
                     or not staged_text(record["staged"]):
                 raise Refused("standing ledger is malformed")

@@ -785,6 +785,31 @@ class StandingTest(unittest.TestCase):
         self.admit(self.ids[2])
         self.assertTrue(self.served(STANDING, self.ids[2]) and not self.served(STANDING, self.ids[1]))
 
+    def test_a_ledger_record_of_the_wrong_shape_is_refused_and_withdraws_standing_service(self):
+        self.station.run("authorize", "--reference", REFERENCE)
+        self.admit(self.ids[0])
+        good = self.ledger_file().read_bytes()
+        authorize = json.loads(good.splitlines()[0])
+        line = lambda record: json.dumps(record).encode() + b"\n"
+        malformed = {"reference null": line(dict(authorize, reference=None)),
+                     "reference number": line(dict(authorize, reference=12)),
+                     "op list": good + line(dict(op=["revoke"], at="2026-12-17T00:00:00Z", reference=REFERENCE,
+                                                 withdrawn=[])),
+                     "op object": good + line(dict(op={}, at="2026-12-17T00:00:00Z"))}
+        for name, ledger in malformed.items():
+            with self.subTest(name):
+                self.ledger_file().write_bytes(good)
+                self.station.refresh()
+                self.assertTrue(self.served(STANDING, self.ids[0]))
+                self.ledger_file().write_bytes(ledger)
+                result = self.station.refresh(check=False)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("standing ledger is malformed", result.stderr)
+                self.assertNotIn("Traceback", result.stderr)
+                self.assertNotIn("Error:", result.stderr)
+                self.assertTrue(self.served(STANDING, INDIVIDUAL) and self.served(PROJECT, REPORT))
+                self.assertFalse(self.served(STANDING, self.ids[0]))
+
     def test_standing_commands_refuse_a_staging_file_beside_or_above_the_private_ledger(self):
         config_names = lambda: sorted(path.name for path in self.station.config.iterdir())
         alias = self.station.home / "alias"
