@@ -198,7 +198,7 @@ ssh ducklab 'ducklab-agent-output --project ducklab projection --report ID --rep
 
 ## Staged reports
 
-Owner-approved reports are staged on the owner workstation in one private file that G-Dawg reads by exact project and report ID. A systemd user timer runs a oneshot refresh. Nothing stays running, nothing asks a model, and nothing scans Reports or infers approval. Only the owner's private approvals file decides what is staged. Adding an entry needs the owner's explicit authorization and an amendment to that file. This changes neither the [projection](#projection-11) nor how it is staged.
+Owner-approved reports are staged on the owner workstation in one private file that G-Dawg reads by exact project and report ID. A systemd user timer runs a oneshot refresh. Nothing stays running, nothing asks a model, and nothing scans Reports or infers approval. Only the owner's private approvals file and, for ddsonic handoffs, an [admission](#standing-ddsonic-handoffs) under the owner's standing authority decide what is staged. Adding an entry to the approvals file needs the owner's explicit authorization and an amendment to that file. This changes neither the [projection](#projection-11) nor how it is staged.
 
 ### VM export
 
@@ -226,7 +226,7 @@ The owner keeps this private file at `~/.config/ducklab/report-stage.json` (mode
 
 ### Staging file (`ducklab.report-stage.v1`)
 
-`ducklab-report-stage refresh` writes `~/.local/state/ducklab/report-stage/reports.json`. Create that directory beforehand with mode `0700`. The file has this shape:
+`ducklab-report-stage refresh` writes `~/.local/state/ducklab/report-stage/reports.json`, or the file that `--staged` names. The installed pilot names a file in the owner's Documents pilot folder, which G-Dawg reads, as in [Workstation install](#workstation-install-examples). Create that directory beforehand with mode `0700`. The file has this shape:
 
 ```json
 {
@@ -234,7 +234,7 @@ The owner keeps this private file at `~/.config/ducklab/report-stage.json` (mode
  "captured_at": "2026-01-01T18:45:00Z",
  "status": "ok | failed | withheld",
  "approvals_sha256": "digest of the approvals file used, or null",
- "failures": [{"project": "ducklab", "report_id": "0123456789ab", "error": "fetch failed"}],
+ "failures": [{"project": "ducklab", "report_id": "0123456789ab or null", "error": "fetch failed"}],
  "projects": {"ducklab": {"0123456789ab": {
    "project": "ducklab", "report_id": "0123456789ab", "sha256": "…", "body_sha256": "…",
    "published_at": "2026-01-01T16:05:03Z", "exported_at": "…Z", "checked_at": "…Z",
@@ -245,8 +245,30 @@ The owner keeps this private file at `~/.config/ducklab/report-stage.json` (mode
 - **Lookup.** Read `projects[PROJECT][ID]`. A missing project or ID means not approved, so there's no body. Recheck `sha256` over `header` + `"\n\n"` + `body`, and `body_sha256` over `body`. `ducklab-report-stage lookup --project NAME --report ID` does this and reads only the staging file. A wrong project, an unapproved ID and a missing ID all give the same `no approved report NAME/ID`.
 - **Freshness.** `published_at` is the canonical publication time observed in the source. `checked_at` is when the workstation last verified that entry against the VM, and `exported_at` is the VM's time for that export. `captured_at` is when this file was written by the latest run. Compare each field only with earlier values of the same field, because the clocks can differ.
 - **Failed runs.** A refresh that cannot verify an approved report exits non-zero and writes `status: failed` with that report in `failures`. The previous entry stays only if it has the same project, ID and approved digest, so it holds the same approved bytes, and its unchanged `checked_at` shows how old it is. A failed run never adds unverified content.
-- **Revocation and rollback.** Anything not in the current approvals file is dropped on the next refresh, even when every fetch fails. If the approvals file is missing or invalid, the refresh writes `status: withheld` with no reports. `ducklab-report-stage withhold` does the same at once, with no network. Each write replaces the file atomically (a reader sees the old or the new file), under one lock, `.reports.lock`. A refresh that finds the lock held changes nothing. A linked or foreign destination is refused. A refresh reads the approvals file again just before it publishes. If the bytes changed during its fetches, or the file became unreadable or invalid, it exits non-zero and writes `status: withheld` with no reports, not the bodies it fetched. This check is not a recall. An edit made after the recheck takes effect only at the next refresh, and a staging file a reader has already read stays read. So any edit to the approvals file follows the order in [Workstation install](#workstation-install-examples).
+- **Revocation and rollback.** Anything not in the current approvals file is dropped on the next refresh, even when every fetch fails. If the approvals file is missing or invalid, the refresh writes `status: withheld` with no reports. `ducklab-report-stage withhold` does the same at once, with no network. Each write replaces the file atomically (a reader sees the old or the new file), under one lock, `.reports.lock`. A refresh that finds the lock held changes nothing. A linked or foreign destination is refused. A refresh reads the approvals file and the standing ledger again just before it publishes. If either one's bytes changed during its fetches, or it became unreadable or invalid, it exits non-zero and writes `status: withheld` with no reports, not the bodies it fetched. This check is not a recall. An edit made after the recheck takes effect only at the next refresh, and a staging file a reader has already read stays read. So any edit to the approvals file follows the order in [Workstation install](#workstation-install-examples).
 - **Bounds.** Each fetch runs `ssh -T -o BatchMode=yes -- ALIAS 'exec "$HOME/.local/bin/ducklab-agent-output" …'`, the installed export named directly because a noninteractive login's `PATH` may lack `~/.local/bin`, with arguments that were validated first and quoted. Its output is capped at 64 KiB and its time at `--timeout` (default 30 seconds). Remote errors are reduced to `fetch failed`, `fetch timed out`, `fetch output too large` or `export failed verification`.
+
+### Standing ddsonic handoffs
+
+The owner can grant a standing authority for final, privacy-checked ddsonic handoff reports (Report `020e1ee5b81c`). It covers project `ddsonic` only. It starts only when the owner activates it, and the owner can revoke it at any time. Ordinary publication stays passive. Report text, titles, tags and requests carry no admission authority.
+
+```sh
+ducklab-report-stage authorize --reference REPORT_ID --staged ~/Documents/PILOT/reports.json  # owner, once
+ducklab-report-stage admit --project ddsonic --report ID --report-sha256 HEX --staged ~/Documents/PILOT/reports.json
+ducklab-report-stage revoke --report ID --staged ~/Documents/PILOT/reports.json   # withdraw one standing entry
+ducklab-report-stage revoke --authority --staged ~/Documents/PILOT/reports.json   # withdraw the authority and its set
+```
+
+`PILOT` stands for the owner's Documents pilot folder. Give every standing command exactly the timer's `--staged` path.
+
+- **Admission.** The coordinator runs `admit` after reviewing the exact report bytes. This explicit designation is the privacy attestation. `admit` fetches the report through the export and rechecks its digest. It then records the tuple, the authority reference and the privacy disposition in the ledger and refreshes at once. It succeeds only if that refresh leaves the exact report staged. The timer keeps the entry fresh.
+- **Effective approvals.** The approvals file holds only individual approvals, and no standing command writes it. Each refresh, the timer's included, derives what it serves under the staging lock: every individual approval, then the active standing entries in the ledger. This union is an implementation decision for the owner's exact-candidate review. The report proposed writing standing entries into the approvals file. Deriving them keeps an individual approval independent even when it names the same project, ID and digest as a standing entry. That individual approval survives rotation, withdrawal and revocation. A standing entry whose ID is approved individually under another digest is never served. The refresh then names it in `failures` and exits non-zero until the operator withdraws it.
+- **Evidence and binding.** Each standing decision is one durable append to the private ledger `~/.config/ducklab/report-stage.standing.jsonl`, beside the approvals file, and takes effect on its own. The ledger holds the owner's authorization reference, every admitted, retired, withdrawn and revoked ID with its digest, and the privacy disposition, but no report body. Nothing standing is written beside the staging file that G-Dawg reads: `authorize`, `admit` and `revoke` refuse, before touching anything, a `--staged` path whose directory, after resolving links, is the ledger's directory or contains it. Ordinary refresh and `withhold` keep no such check, since they never write the ledger. `authorize` binds the authority to the one absolute `--staged` path it was given. While that authority lasts, `authorize`, `admit` and `revoke` with any other path, a sibling file included, refuse and change nothing, and a refresh of another path serves no standing entry. A new binding needs the authority revoked first. The ledger's own lock serializes the binding. Standing commands hold it exclusively. A refresh holds it shared and refuses at once if a standing command holds it. A refresh or `withhold` with no ledger creates no file, and `withhold` never reads the ledger.
+- **Capacity.** Individual approvals always keep their slots. Active standing entries use the spare slots, newest first. When a new admission doesn't fit, it retires the oldest standing entries that hold a slot, and its record names them. If individual approvals fill every slot, the admission is refused. When the owner adds individual approvals, the refresh stops serving the oldest standing entries that no longer fit and notes each one. No owner action is needed. Such an entry is displaced, not retired, so it returns if a slot frees before a later admission retires it. Withdraw it to end it.
+- **Retries and denials.** An identical retry records nothing and keeps its place. It fails if the entry isn't staged afterwards. A report admitted once can't be admitted again after it is retired or withdrawn. A revoked authority can't be renewed. A new authority needs a new owner approval reference. A digest mismatch, another project, an individually approved ID, a conflicting digest or a missing authority is refused, and the refusal writes nothing.
+- **Withdrawal.** `revoke` waits for an active refresh to finish. It then publishes the withheld view, appends the withdrawal and refreshes. A rotating admission withholds the same way before it records the retirement. Once the record exists, no refresh serves the withdrawn entries. If `revoke` stops early, run it again. A refusal that names no active entry or authority means the withdrawal was already recorded. Individually approved entries keep serving after the refresh. Canonical reports are never touched. Bytes already read can't be recalled.
+- **Unusable ledger.** A ledger that is torn, malformed, linked or writable by others is refused as a whole. A record other than `authorize` is malformed unless it names the authority active at that point; with no active authority, before the first `authorize` or after a `revoke`, every such record is refused. Refresh then serves individual approvals only and exits non-zero, and every standing command refuses. To stop serving at once, follow the [stop and withhold order](#workstation-install-examples). It needs no ledger. Repair the ledger only with the owner's approval.
+- **Trust.** `authorize` checks only that the reference has the form of a Report ID. It can't confirm that the owner approved it. Standing commands assume a trusted operator on the owner workstation who runs `authorize` only on the owner's direct instruction.
 
 ### Workstation install (examples)
 
@@ -260,7 +282,7 @@ Description=Stage owner-approved Ducklab reports (read-only)
 [Service]
 Type=oneshot
 UMask=0077
-ExecStart=%h/.local/bin/ducklab-report-stage refresh
+ExecStart=%h/.local/bin/ducklab-report-stage refresh --staged %h/Documents/PILOT/reports.json
 ```
 
 ```ini
@@ -279,9 +301,9 @@ WantedBy=timers.target
 Qualify by hand before enabling the timer:
 
 ```sh
-install -d -m 700 ~/.local/state/ducklab/report-stage
-ducklab-report-stage refresh; echo "exit $?"
-ducklab-report-stage lookup --project ducklab --report ID
+install -d -m 700 ~/Documents/PILOT
+ducklab-report-stage refresh --staged ~/Documents/PILOT/reports.json; echo "exit $?"
+ducklab-report-stage lookup --project ducklab --report ID --staged ~/Documents/PILOT/reports.json
 systemctl --user daemon-reload && systemctl --user enable --now ducklab-report-stage.timer
 systemctl --user list-timers ducklab-report-stage.timer; journalctl --user -u ducklab-report-stage.service -n 20
 ```
@@ -289,11 +311,11 @@ systemctl --user list-timers ducklab-report-stage.timer; journalctl --user -u du
 To revoke an approval or stop serving reports, follow this order. A staging file that a reader has already read can't be recalled, and a timer left running can refill the file after `withhold`. The order makes a deliberate revocation or rollback take effect without a latch, a daemon or another approval system:
 
 1. Stop the timer: `systemctl --user disable --now ducklab-report-stage.timer`.
-2. Run `ducklab-report-stage withhold`. It waits for any active refresh to finish, then serves nothing.
+2. Run `ducklab-report-stage withhold --staged ~/Documents/PILOT/reports.json`. It waits for any active refresh to finish, then serves nothing. It works even when the standing ledger is unusable.
 3. Edit the approvals file atomically: write a private copy and rename it over the file.
-4. Only then run `ducklab-report-stage refresh` by hand or re-enable the timer. To stop serving altogether, skip this step.
+4. Only then run `ducklab-report-stage refresh --staged ~/Documents/PILOT/reports.json` by hand or re-enable the timer. To stop serving altogether, skip this step.
 
-Keep the approvals file and the staging file as the pilot's evidence.
+Keep the approvals file, the standing ledger and the staging file as the pilot's evidence.
 
 ## Install
 
@@ -359,4 +381,4 @@ If the block stops with an error or either line reads `FAILED`, the revert is ha
 
 ## Tests
 
-`tests/test_visibility_pilot.py`, `tests/test_agent_output_filters.py` and `tests/test_report_staging.py` use only synthetic bindings, snapshots, preferences, approvals and project stores in a throwaway `HOME`. The staging tests reach the export through a fake `ssh` that runs it locally.
+`tests/test_visibility_pilot.py`, `tests/test_agent_output_filters.py` and `tests/test_report_staging.py` use only synthetic bindings, snapshots, preferences, approvals and project stores in a throwaway `HOME`. The staging tests reach the export through a fake `ssh` that runs it locally. They also cover standing admission, rotation, withdrawal, interrupted runs, identical individual approvals, an unusable ledger, a ledger kept beside the approvals file away from a synthetic Documents pilot folder, sibling or alternate staging paths that can't change or expose the bound authority, ledger records without an active authority or of the wrong shape, and staging paths beside or above the ledger.
