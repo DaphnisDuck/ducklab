@@ -1,0 +1,764 @@
+#!/usr/bin/env python3
+"""Bounded Ducklab maintenance: worktree retention and the shared Go build cache.
+
+`retention audit` only reads. `retention remove` takes one approved plan by digest, names every item in it
+exactly, checks each again right before acting, and uses `git worktree remove` without --force. `gocache` cleans one verified cache with Go's own command, and only while no Go work is running. `summary` reduces the health report to fixed condition names and numbers.
+Guide: docs/operations.md, Guest housekeeping.
+"""
+
+import argparse
+from collections import Counter, namedtuple
+from concurrent.futures import ThreadPoolExecutor
+import errno
+import fcntl
+import hashlib
+from importlib.machinery import SourceFileLoader
+from importlib.util import module_from_spec, spec_from_loader
+import json
+import os
+import math
+from pathlib import Path
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import time
+
+
+def load_health():
+    """The installed ducklab-health beside this file: one inventory, process table and parking check for both."""
+    sys.dont_write_bytecode = True  # no __pycache__ beside installed commands
+    loader = SourceFileLoader("ducklab_health", str(Path(__file__).resolve().parent / "ducklab-health"))
+    module = module_from_spec(spec_from_loader(loader.name, loader))
+    loader.exec_module(module)
+    return module
+
+
+health = load_health()
+HOME, STATE, GIB = health.HOME, health.STATE, health.GIB
+RECORDS = STATE / "maintenance"
+# Shared by every `ducklab-project log` run for as long as it lasts; exclusive here while Go cleans.
+GOCACHE_LOCK = STATE / "gocache.lock"
+GOCACHE = HOME / ".cache/go-build"
+# Below ELIGIBLE: nothing. Up to and including REQUIRED: only at a verified parking point. Above it: whenever
+# Go is idle. Above LIMIT: also a warning, whatever happens next.
+ELIGIBLE, REQUIRED, LIMIT = 20 * GIB, 30 * GIB, 40 * GIB
+CLEAN_SECONDS = 300
+KEEP_RECORDS = 500
+SUMMARY_SCHEMA = "ducklab.health-summary.v1"
+# Everything a summary may say; ducklab-health-mail on the workstation accepts no other name.
+CONDITIONS = ("disk-high", "disk-growth", "cache-large", "orphan-processes", "busy-processes", "unclosed-runs",
+              "health-stale", "go-cache-limit", "go-cache-uncleaned")
+PLAN_SCHEMA = "ducklab.retention-plan.v1"
+PLAN_ITEMS, PLAN_BYTES = 200, 256 * 1024
+WORKTREE_ITEM = {"kind", "project", "path", "head", "branch"}
+ARTIFACT_ITEM = {"kind", "project", "path"}
+APPROVAL = re.compile(r"[#A-Za-z0-9][#A-Za-z0-9_.-]{0,47}")
+PRIVATE_CACHE = re.compile(r"([0-9a-f]{12})-[A-Za-z0-9_]{8}")
+RESULT = re.compile(r" (PASS|FAIL) · exit \d+ · | ADJUDICATED ")
+# Names that say an item is a candidate, or approval, evidence or recovery material. They only ever keep it.
+PROTECTED = re.compile(r"(^|[/_.-])(release|candidate|rc\d*|recover\w*|backup|approv\w*|accept\w*|evidence)([/_.-]|$)", re.I)
+# What a Git operation in progress leaves in a worktree's own Git directory.
+OPERATIONS = ("MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_LOG", "rebase-merge", "rebase-apply", "sequencer",
+              "index.lock", "HEAD.lock")
+# The only entries a finished worktree's own Git directory may hold; whatever else is there keeps the worktree.
+ORDINARY = {"HEAD", "ORIG_HEAD", "FETCH_HEAD", "COMMIT_EDITMSG", "index", "gitdir", "commondir", "logs", "refs"}
+OBJECT = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?(?![0-9a-f])")
+CITABLE = re.compile(r"[._-]*[A-Za-z0-9][A-Za-z0-9._-]*")
+# One layer of escaping: terminal colors, JSON, C and Markdown backslashes, (repeated) URL escapes, HTML entities.
+# Every run is taken whole and never retried, so the time is linear in the text. LETTERS adds \\n and the like,
+# which could also be a real backslash before a name; both readings are searched.
+CODES = (rb"\x1b\[[0-9;?]*+[A-Za-z]?"
+         # Exactly four digits after u and eight after U: a name that follows may itself start with hex digits.
+         rb"|\\++(?:u([0-9a-fA-F]{4})|U([0-9a-fA-F]{8})|u\{([0-9a-fA-F]{1,8})\}|x([0-9a-fA-F]{2})|([0-3][0-7]{2})|(%s))?"
+         rb"|%%(?:25)*+([0-9a-fA-F]{2})?"
+         rb"|&(?:amp;)*+(?:#[xX]([0-9a-fA-F]{1,8});|#([0-9]{1,8});|[A-Za-z]{1,32};)?")
+ESCAPES = (re.compile(CODES % b"(?!)"), re.compile(CODES % b"[abefnrtv]"))
+BASES = (16, 16, 16, 16, 8, None, 16, 16, 10)  # of what CODES captures, in order; None is the letter
+ROUNDS = 8  # layers decoded before the text counts as unreadable
+UNREADABLE = re.compile(rb"(?<!\\)\\{1024}|%(?:25){512}|&(?:amp;){256}")
+# Read in pieces, so memory does not follow a record's size. The overlap holds a whole name, escaped several times over.
+PIECE, OVERLAP = 2 ** 20, 2 ** 14
+SPACED = bytes(byte if chr(byte).isalnum() and byte < 128 else 32 for byte in range(256))
+RECORD_BYTES = 256 * 2 ** 20
+GO_TOOLS = {"go", "compile", "link", "asm", "cgo", "vet", "cover"}
+
+
+def silent(*_, **__):
+    """An output for a health check whose answer, not its lines, is wanted."""
+
+
+def gib(size):
+    return "unknown" if size is None else f"{size / GIB:.1f}GiB"
+
+
+def append_record(name, record, keep=KEEP_RECORDS):
+    """Add RECORD to a private JSON-lines file that keeps only its newest KEEP lines."""
+    RECORDS.mkdir(parents=True, exist_ok=True)
+    path = RECORDS / name
+    lines = path.read_text(errors="replace").splitlines()[1 - keep:] if path.exists() else []
+    temporary = path.with_suffix(".tmp")
+    try:
+        temporary.write_text("\n".join([*lines, json.dumps(record)]) + "\n")
+        temporary.replace(path)
+    except OSError:
+        temporary.unlink(missing_ok=True)  # half a record would only hold on to space
+        raise
+
+
+def go_binary():
+    """The Go command a logged run would use, whatever PATH a timer has."""
+    path = f"{HOME}/.local/bin:{HOME}/.local/opt/go1.27.4/bin:{os.environ.get('PATH', os.defpath)}"
+    found = shutil.which("go", path=path)
+    if not found:
+        raise ValueError("no go command found")
+    return found
+
+
+def run_go(arguments, timeout, environment, **options):
+    # From STATE, outside every module, so no go.mod or go.work selects another toolchain.
+    return subprocess.run([go_binary(), *arguments], cwd=STATE, env=dict(environment, GOTOOLCHAIN="local"),
+                          stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout, **options)
+
+
+def verify_gocache():
+    """Refuse unless Go itself names the standard cache, and that is a real Go cache apart from modules and toolchains."""
+    shown = run_go(["env", "GOCACHE", "GOMODCACHE", "GOROOT"], 30, os.environ)
+    values = shown.stdout.splitlines()
+    if shown.returncode or len(values) != 3 or not all(values):
+        raise ValueError("go env did not name its cache, module cache and toolchain")
+    if values[0] != str(GOCACHE):
+        raise ValueError("Go's build cache is not the standard ~/.cache/go-build; clean it by hand")
+    if not GOCACHE.exists():
+        return False
+    if GOCACHE.resolve() != GOCACHE or not GOCACHE.is_dir() or GOCACHE.stat().st_uid != os.getuid():
+        raise ValueError("~/.cache/go-build is not this user's own directory, reached without links")
+    readme = GOCACHE / "README"
+    if not readme.is_file() or "Go build system" not in readme.read_text(errors="replace")[:200]:
+        raise ValueError("~/.cache/go-build does not carry Go's own cache marker")
+    for other in map(Path, values[1:]):
+        if other.resolve().is_relative_to(GOCACHE) or GOCACHE.is_relative_to(other.resolve()):
+            raise ValueError("the build cache overlaps the module cache or toolchain")
+    return True
+
+
+def gocache_size():
+    result = subprocess.run(["du", "-sxk", "--", str(GOCACHE)], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                            stderr=subprocess.DEVNULL, text=True, timeout=180)
+    # du exits 1 when an entry vanishes under it, and still prints the total.
+    if not result.stdout.split("\t")[0].isdigit():
+        raise ValueError("du could not measure ~/.cache/go-build")
+    return int(result.stdout.split("\t")[0]) * 1024
+
+
+def unclosed_runs():
+    """Projects with a logged run that has no recorded result, unread: a damaged record counts as well."""
+    return sorted({path.parent.parent.name for path in (STATE / "projects").glob("*/open-runs/*.json")})
+
+
+def go_processes():
+    """PIDs of this user's Go builds and test binaries, however they were started."""
+    found = []
+    for process in health.processes().values():
+        try:
+            executable = os.readlink(health.PROC / str(process.pid) / "exe").removesuffix(" (deleted)")
+        except OSError:
+            executable = process.argv[0] if process.argv else ""
+        if process.name in GO_TOOLS or executable.endswith(".test") or "/go-build" in executable:
+            found.append(process.pid)
+    return sorted(found)
+
+
+def not_idle(parking):
+    """Why the cache may not be cleaned now, or None. Call it with the lock held."""
+    if runs := unclosed_runs():
+        return "active or unclosed logged run in " + ",".join(runs)
+    if pids := go_processes():
+        return "Go build or test running as pid " + ",".join(map(str, pids))
+    if parking and health.park(silent, parking, None, None):
+        return f"the parking check of {parking} is blocked"
+    return None
+
+
+def clean_gocache(parking):
+    """(action, reason) of one attempt. Nothing waits: a busy guest is tried again at the next timer run."""
+    with GOCACHE_LOCK.open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return "deferred", "a logged run holds the cache lock"
+        if busy := not_idle(parking):
+            return "deferred", busy
+        # Explicit cache, user Go settings off. Go inherits the lock, so it outlives a killed ducklab-maintain.
+        environment = dict(HOME=str(HOME), PATH=os.defpath, GOCACHE=str(GOCACHE), GOENV="off")
+        try:
+            result = run_go(["clean", "-cache"], CLEAN_SECONDS, environment, pass_fds=[lock.fileno()])
+        except subprocess.TimeoutExpired:
+            return "failed", f"go clean -cache exceeded {CLEAN_SECONDS}s"
+        if result.returncode:
+            return "failed", f"go clean -cache exited {result.returncode}"
+        if pids := go_processes():
+            return "cleaned", "Go was idle at the start; pid " + ",".join(map(str, pids)) + " started meanwhile"
+        return "cleaned", "Go was idle"
+
+
+def gocache(output, apply, parking):
+    before = after = None
+    try:
+        before = after = gocache_size() if verify_gocache() else 0
+        if before > LIMIT:
+            output("WARN", "gocache-limit", size=gib(before),
+                   note="above 40GiB: find what grows it, even if it was cleaned")
+        if before < ELIGIBLE:
+            action, reason = "none", "below 20GiB"
+        elif before <= REQUIRED and not parking:
+            action, reason = "eligible", "20 to 30GiB: clean at a parking point with --at-parking"
+        elif not apply:
+            action, reason = "would-clean", "add --apply"
+        else:
+            action, reason = clean_gocache(parking)
+            try:
+                after = gocache_size()
+            except (ValueError, OSError, subprocess.SubprocessError):
+                after = None  # what happened stands; only the new size is unknown
+    except (ValueError, OSError, subprocess.SubprocessError) as error:
+        action = "failed"
+        reason = f"{type(error).__name__}" if isinstance(error, subprocess.SubprocessError) else str(error)
+    delta = None if before is None or after is None else after - before
+    output("INFO" if action in ("none", "eligible", "cleaned") else "WARN", "gocache", action=action, before=gib(before),
+           after=gib(after), delta="unknown" if delta is None else f"{delta / GIB:+.1f}GiB", reason=reason)
+    if apply:  # last: a full disk, the likeliest time to need the lines above, may refuse the record
+        try:
+            append_record("gocache.jsonl", dict(at=time.time(), action=action, reason=reason, before=before,
+                                                after=after, delta=delta))
+        except OSError as error:
+            output("WARN", "gocache-record", error=errno.errorcode.get(error.errno, "unknown"),
+                   note="this result is only in this output")
+            return 2
+    return 2 if action == "failed" else 0
+
+
+def unescaped(match):
+    """The ASCII character an escape stands for, else a space."""
+    for code, base in zip(match.groups(), BASES):
+        if code and base:
+            value = int(code, base)
+            return bytes([value]) if value < 128 else b" "
+        if code:
+            return b"\x1b" if code == b"e" else b" "
+    return b" "
+
+
+def readings(text):
+    """Every reading of TEXT to search: as written, then with each further layer of escapes removed.
+
+    Raises ValueError when it is escaped too deeply to tell what it says.
+    """
+    if b"\0" in text:  # UTF-16 or UTF-32, or binary data
+        yield text
+        text = text.replace(b"\0", b"")
+    if UNREADABLE.search(text):
+        raise ValueError("escaped too deeply")
+    yield text
+    for escapes in ESCAPES:
+        layer = text
+        for _ in range(ROUNDS):
+            decoded = escapes.sub(unescaped, layer)
+            if decoded == layer:
+                break
+            layer = decoded
+            yield layer
+        else:
+            raise ValueError("escaped too deeply")
+
+
+def tree_files(root, unsearched):
+    """Paths below ROOT, following no links. A directory that cannot be listed goes to UNSEARCHED."""
+    def failed(error):
+        if not isinstance(error, FileNotFoundError):
+            unsearched.add(Path(error.filename))
+    for folder, folders, files in os.walk(root, onerror=failed):
+        yield from (Path(folder, name) for name in (*folders, *files))
+
+
+class Citations:
+    """Which names durable records mention. A mention always keeps the item: only a person can tell its role."""
+
+    def __init__(self, names, approval=None):
+        # As words: whatever stands between or around them, a separator, markup or a space, is the same mention.
+        self.names = [(name, name.encode().translate(SPACED).split()) for name in names]
+        self.approval = approval  # the one Report that may list the items, since it approves removing them
+        self.seen = {}
+        self.unsearched = set()  # records that could not be read, as of the last kinds()
+
+    def records(self):
+        for project in (STATE / "projects").glob("*"):
+            yield from (("report", path) for path in tree_files(project / "reports", self.unsearched)
+                        if path.suffix == ".md")
+            yield "activity", project / "activity.jsonl"
+            yield from (("record", path) for path in tree_files(project / "pilot", self.unsearched))
+            yield from (("evidence", path) for path in tree_files(project / "release-evidence", self.unsearched))
+        # Recovery, rollout and acceptance records, but not the copied trees below them.
+        for folder in STATE.glob("*"):
+            if folder.name not in ("projects", "health", "maintenance"):
+                yield from (("record", path) for path in (folder, *folder.glob("*"), *folder.glob("*/*")))
+        for path in (HOME / ".config/systemd/user").glob("**/*"):
+            yield "unit", path
+
+    def matching(self, text):
+        """Names in TEXT. Memory follows its length, whatever it holds: only the names looked for are compared."""
+        found = set()
+        for reading in readings(text):
+            words = reading.translate(SPACED).split()
+            present, line = set(words), None
+            for name, parts in self.names:
+                if name not in found and present.issuperset(parts):
+                    line = line or b" " + b" ".join(words) + b" "
+                    if b" " + b" ".join(parts) + b" " in line:
+                        found.add(name)
+        return found
+
+    def mentioned(self, path, status):
+        """Names in one record, read again only when the file has changed."""
+        key = status.st_mtime_ns, status.st_size
+        if self.seen.get(path, (None,))[0] != key:
+            found, tail = set(), b""
+            with path.open("rb") as file:
+                while chunk := file.read(PIECE):
+                    found |= self.matching(tail + chunk)
+                    tail = chunk[-OVERLAP:]
+            self.seen[path] = key, found
+        return self.seen[path][1]
+
+    def kinds(self):
+        """{name: kinds of record that mention it}, as of now. What cannot be searched goes to unsearched."""
+        cited = {}
+        self.unsearched.clear()
+        for kind, path in self.records():
+            if path == self.approval:
+                continue
+            found = set()
+            try:
+                status = path.lstat()
+                if kind == "evidence":  # laid out by hand: its file names and links say something too
+                    found |= self.matching(os.fsencode(path.name))
+                    if stat.S_ISLNK(status.st_mode):
+                        found |= self.matching(os.fsencode(os.readlink(path)))
+                if stat.S_ISREG(status.st_mode) and status.st_size <= RECORD_BYTES:
+                    found |= self.mentioned(path, status)
+                elif stat.S_ISREG(status.st_mode) or kind == "evidence" and not stat.S_ISDIR(status.st_mode):
+                    self.unsearched.add(path)  # too large, or a link or special file whose content is elsewhere
+                elif stat.S_ISDIR(status.st_mode) and not os.access(path, os.R_OK | os.X_OK):
+                    self.unsearched.add(path)
+            except FileNotFoundError:
+                continue  # never there, or gone since it was listed
+            except (OSError, ValueError):
+                self.unsearched.add(path)
+            for name in found:
+                cited.setdefault(name, set()).add(kind)
+        return cited
+
+
+Now = namedtuple("Now", "cited unsearched runs used unreadable commands")
+
+
+def used_paths(table):
+    """{pid: text naming every path the process has open, runs from, or was given}. Matched, never printed."""
+    used = {}
+    for process in table.values():
+        folder, links = health.PROC / str(process.pid), [process.cwd or "", *process.argv]
+        for link in (folder / "exe", *(folder / "fd").glob("*")):
+            try:
+                links.append(os.readlink(link))
+            except OSError:
+                continue
+        try:
+            links.append((folder / "environ").read_bytes().decode(errors="replace"))
+        except OSError:
+            pass
+        used[process.pid] = "\0".join(links)
+    return used
+
+
+def observe(citations):
+    """Everything outside Git that can keep an item, read together. An unreadable run record raises."""
+    table = health.processes()
+    runs = []
+    for path in (STATE / "projects").glob("*/open-runs/*.json"):
+        try:
+            runs.append(json.loads(path.read_text()))
+        except FileNotFoundError:
+            continue  # it closed while this was looking
+    cited = citations.kinds()
+    return Now(cited, bool(citations.unsearched), [(run["run"], Path(run["cwd"])) for run in runs], used_paths(table),
+               any(process.cwd is None and process.name not in health.LOGIN for process in table.values()),
+               [path.resolve() for path in (HOME / ".local/bin").glob("*") if path.is_symlink()])
+
+
+def users(now, path):
+    named = re.compile(re.escape(str(path)) + r"(?![A-Za-z0-9._-])")
+    return "+".join(str(pid) for pid, text in now.used.items() if named.search(text))
+
+
+def why_keep_worktree(repo, entry, mains, now):
+    """The first reason to keep a linked worktree, cheapest checks first, or "" for a candidate."""
+    path, head, branch = Path(entry["worktree"]), entry.get("HEAD", ""), entry.get("branch", "")
+    if "locked" in entry:
+        return "locked"
+    if not path.is_dir() or path.resolve() != path:
+        return "missing-or-linked-directory"
+    if branch in mains or PROTECTED.search(branch.removeprefix("refs/heads/")) or PROTECTED.search(path.name):
+        return "protected-name"
+    if not CITABLE.fullmatch(path.name):
+        return "name-cannot-be-searched"
+    if path.name in now.cited:
+        return "cited:" + "+".join(sorted(now.cited[path.name]))
+    if now.unsearched:
+        return "unsearched-record"
+    if any(cwd.is_relative_to(path) for _, cwd in now.runs):
+        return "unclosed-run"
+    if pids := users(now, path):
+        return "in-use:" + pids
+    if now.unreadable:
+        return "unreadable-process"
+    if any(command.is_relative_to(path) for command in now.commands):
+        return "linked-command"
+    if not health.merged(repo, head, mains):
+        return "unmerged"
+
+    def asked(*arguments):
+        result = health.git(path, *arguments)
+        if result.returncode:
+            raise ValueError(f"git {arguments[0]} failed")
+        return result.stdout
+
+    if asked("tag", "--points-at", "HEAD"):
+        return "tagged"
+    folder = Path(asked("rev-parse", "--absolute-git-dir").removesuffix("\n"))
+    if folder.parent != repo / ".git/worktrees":
+        return "unexpected-git-directory"
+    if any((folder / name).exists() for name in OPERATIONS):
+        return "git-operation"
+    # Its own configuration, sparse checkout, submodules, refs, a drafted message, or anything not known here.
+    if any(item.name not in ORDINARY for item in folder.iterdir()) \
+            or any(item.is_file() for item in (folder / "refs").glob("**/*")):
+        return "own-git-state"
+    # Commits only this worktree's reflog, ORIG_HEAD or FETCH_HEAD still reaches are lost with it.
+    visited = set(asked("reflog", "show", "--format=%H", "HEAD").split())
+    for name in ("ORIG_HEAD", "FETCH_HEAD"):
+        for line in (folder / name).read_text().splitlines() if (folder / name).exists() else ():
+            if not (commit := OBJECT.match(line)):
+                return "own-git-state"
+            visited.add(commit[0])
+    if visited and asked("rev-list", "-n1", "--ignore-missing", *sorted(visited), "--not", "--branches", "--tags",
+                         "--remotes"):
+        return "unique-commits"
+    if any(line[0].islower() or line[0] == "S" for line in asked("ls-files", "-v").splitlines()):
+        return "hidden-changes"  # assume-unchanged or skip-worktree files, which status does not compare
+    status = asked("status", "--porcelain", "--ignored", "--untracked-files=all", "--ignore-submodules=none")
+    return f"not-clean:{len(status.splitlines())}" if status else ""
+
+
+def private_caches(project):
+    return sorted((STATE / "projects" / project / "gocache").glob("*"))
+
+
+def why_keep_artifact(project, path, now):
+    """The first reason to keep a private per-run Go cache, the one kind of artifact handled here."""
+    name = PRIVATE_CACHE.fullmatch(path.name)
+    if not name or path.parent != STATE / "projects" / project / "gocache":
+        return "not-a-private-run-cache"
+    if path.resolve() != path or not path.is_dir() or path.stat().st_uid != os.getuid():
+        return "missing-or-linked-directory"
+    run = name[1]
+    if any(run == identifier for identifier, _ in now.runs):
+        return "unclosed-run"
+    log = STATE / "projects" / project / "runs" / f"{run}.log"
+    if not log.is_file() or not any(f" {run} " in line and RESULT.search(line)
+                                    for line in log.read_text(errors="replace").splitlines()):
+        return "no-recorded-result"
+    if path.name in now.cited:
+        return "cited:" + "+".join(sorted(now.cited[path.name]))
+    if now.unsearched:
+        return "unsearched-record"
+    if pids := users(now, path):
+        return "in-use:" + pids
+    return "unreadable-process" if now.unreadable else ""
+
+
+def describe(item):
+    return dict(type=item["kind"], project=item["project"], path=health.tilde(item["path"]),
+                **({"branch": item["branch"], "head": item["head"][:12]} if item["kind"] == "worktree" else {}))
+
+
+def worktree_item(project, entry):
+    return dict(kind="worktree", project=project, path=entry["worktree"], head=entry.get("HEAD", ""),
+                branch=entry.get("branch", "detached").removeprefix("refs/heads/"))
+
+
+def audit(output, names, plan, seconds, totals):
+    deadline = time.monotonic() + seconds
+    work = []
+    for project in names or health.projects():
+        repo = health.checkout(project)
+        mains = health.mainlines(repo)
+        work += [(worktree_item(project, entry), why_keep_worktree, (repo, entry, mains))
+                 for entry in health.linked_worktrees(repo)]
+        work += [(dict(kind="gocache", project=project, path=str(path)), why_keep_artifact, (project, path))
+                 for path in private_caches(project)]
+    citations = Citations({Path(item["path"]).name for item, *_ in work})
+    now = observe(citations)
+
+    def judge(job):
+        _, why, arguments = job
+        if time.monotonic() >= deadline:
+            return "not-assessed"
+        try:
+            return why(*arguments, now)
+        except (ValueError, OSError, subprocess.SubprocessError) as error:
+            return f"check-failed:{type(error).__name__}"
+
+    with ThreadPoolExecutor(min(4, os.cpu_count() or 1)) as pool:
+        verdicts = list(pool.map(judge, work))
+    candidates = [item for (item, *_), reason in zip(work, verdicts) if not reason]
+    if citations.unsearched:
+        output("WARN", "retention-unsearched", records=len(citations.unsearched), **(
+            {} if totals else {"paths": ",".join(map(health.tilde, sorted(citations.unsearched)[:5]))}),
+               note="unreadable, oversized or too deeply escaped records keep every item")
+    kept = {}  # reasons per project, without their details
+    for (item, *_), reason in zip(work, verdicts):
+        kept.setdefault(item["project"], Counter())[reason.partition(":")[0]] += 1
+        if not totals:
+            output("INFO", "retention", verdict="keep" if reason else "candidate", **describe(item), reasons=reason)
+    for project, reasons in kept.items() if totals else ():
+        found = reasons.pop("", 0)
+        output("INFO", "retention-project", project=project, candidates=found, keep=reasons.total(),
+               reasons=",".join(f"{reason}:{count}" for reason, count in reasons.most_common()))
+    planned = candidates[:PLAN_ITEMS]
+    if plan:
+        rows = ",\n  ".join(json.dumps(item) for item in planned)
+        with open(plan, "x") as file:  # one item per line, so a reviewer can cut lines
+            file.write(f'{{"schema": "{PLAN_SCHEMA}", "created_at": {int(time.time())}, "items": [\n  {rows}\n]}}\n')
+    output("INFO", "retention-total", candidates=len(candidates), keep=len(work) - len(candidates),
+           planned=len(planned) if plan else 0, unassessed=verdicts.count("not-assessed"))
+    return 0
+
+
+def load_plan(path, digest):
+    with open(path, "rb") as file:
+        data = file.read(PLAN_BYTES + 1)
+    if len(data) > PLAN_BYTES or hashlib.sha256(data).hexdigest() != digest:
+        raise ValueError("the plan is not the approved one: its SHA-256 differs")
+    document = json.loads(data)
+    if not isinstance(document, dict) or set(document) != {"schema", "created_at", "items"} \
+            or document["schema"] != PLAN_SCHEMA or not isinstance(document["items"], list) \
+            or not 0 < len(document["items"]) <= PLAN_ITEMS:
+        raise ValueError(f"the plan must be a {PLAN_SCHEMA} document with 1 to {PLAN_ITEMS} items")
+    for item in document["items"]:
+        if not isinstance(item, dict):
+            raise ValueError("a plan item is not an exact worktree or gocache entry")
+        fields = {"worktree": WORKTREE_ITEM, "gocache": ARTIFACT_ITEM}.get(item.get("kind"))
+        if fields != set(item) or not all(isinstance(value, str) for value in item.values()):
+            raise ValueError("a plan item is not an exact worktree or gocache entry")
+    if len({item["path"] for item in document["items"]}) != len(document["items"]):
+        raise ValueError("the plan names one path twice")
+    return document["items"]
+
+
+def approving_report(approval, digest):
+    """The Report named by --approval if it quotes this exact plan's digest, else None."""
+    for path in (STATE / "projects").glob("*/reports/*.md"):
+        if path.stem == approval and digest in path.read_text(errors="replace"):
+            return path
+    return None
+
+
+def current_reason(item, citations):
+    """Why ITEM may not be removed at this moment, or "". A check that cannot finish is a reason."""
+    project, path = item["project"], Path(item["path"])
+    try:
+        now = observe(citations)
+        if item["kind"] == "gocache":
+            return why_keep_artifact(project, path, now)
+        repo = health.checkout(project)
+        entry = next((entry for entry in health.linked_worktrees(repo) if worktree_item(project, entry) == item), None)
+        return why_keep_worktree(repo, entry, health.mainlines(repo), now) if entry else "changed-or-gone"
+    except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError) as error:
+        return f"check-failed:{type(error).__name__}"
+
+
+def remove_item(item):
+    """Remove one checked item by its native means; the failure, or ""."""
+    path = Path(item["path"])
+    if item["kind"] == "gocache":
+        shutil.rmtree(path)  # refuses links, and does not follow any
+    else:
+        # Long enough that a large tree is not cut off half-removed. Git refuses changed or untracked files itself.
+        result = health.git(health.checkout(item["project"]), "worktree", "remove", "--", str(path), timeout=600)
+        if result.returncode:
+            return f"git worktree remove exited {result.returncode}"
+    return "still present afterwards" if path.exists() else ""
+
+
+def remove(output, plan, digest, approval, apply, seconds):
+    if not APPROVAL.fullmatch(approval):
+        raise ValueError("--approval takes the Report ID or issue that records the approval")
+    items, deadline, bad = load_plan(plan, digest), time.monotonic() + seconds, 0
+    citations = Citations({Path(item["path"]).name for item in items}, approving_report(approval, digest))
+
+    def receipt(item, outcome, reason=""):
+        if apply:
+            append_record("receipts.jsonl", dict(at=time.time(), plan=digest, approval=approval, outcome=outcome,
+                                                 reason=reason, **item), keep=20000)
+
+    if apply:
+        RECORDS.mkdir(parents=True, exist_ok=True)
+    with open(RECORDS / "retention.lock" if apply else os.devnull, "a") as lock:
+        if apply:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        for item in items:
+            if time.monotonic() >= deadline:
+                outcome, reason = "refused", "out of time; run the same plan again"
+            elif reason := current_reason(item, citations):
+                outcome = "refused"
+            elif not apply:
+                outcome = "would-remove"
+            else:
+                receipt(item, "removing")
+                try:
+                    reason = remove_item(item)
+                except (OSError, subprocess.SubprocessError) as error:
+                    reason = f"stopped by {type(error).__name__}; look at it by hand"
+                outcome = "failed" if reason else "removed"
+            if outcome != "would-remove":
+                receipt(item, outcome, reason)
+            bad += outcome in ("refused", "failed")
+            output("WARN" if outcome in ("refused", "failed") else "INFO", "retention", outcome=outcome,
+                   **describe(item), reasons=reason)
+            if outcome == "failed":
+                break  # something is not as expected; leave the rest alone
+    return 1 if bad else 0
+
+
+def unclosed_count():
+    """Logged runs whose launcher has ended without a result. A damaged record counts; an active run does not."""
+    boot, table, count = (health.PROC / "sys/kernel/random/boot_id").read_text().strip(), health.processes(), 0
+    for path in (STATE / "projects").glob("*/open-runs/*.json"):
+        try:
+            row = json.loads(path.read_text())
+            count += not (row["boot"] == boot and health.same_process(table, row["pid"], row["start"]))
+        except FileNotFoundError:
+            continue  # it closed while this was looking
+        except (ValueError, KeyError, TypeError):
+            count += 1
+    return count
+
+
+def gocache_conditions(now, size):
+    """From the cache's SIZE now, which needs no record, and the last day's recorded sizes, for one since cleaned."""
+    records, lines = [], []
+    try:
+        with open(RECORDS / "gocache.jsonl", "rb") as file:
+            file.seek(max(0, os.fstat(file.fileno()).st_size - 2 ** 20))
+            lines = file.read(2 ** 20).splitlines()
+    except OSError:
+        pass  # like a damaged line below, a missing or unreadable history must not hide the current size
+    for line in lines:
+        try:
+            record = json.loads(line)
+            row = dict(at=float(record["at"]), action=record["action"], before=int(record["before"] or 0))
+            if 0 <= row["before"] < 2 ** 50 and row["at"] <= now + 3600:
+                records.append(row)
+        except (ValueError, KeyError, TypeError, OverflowError, RecursionError):
+            continue
+    day = [size, *(record["before"] for record in records if now - record["at"] <= 86400)]
+    found = {}
+    if max(day) > LIMIT:
+        found["go-cache-limit"] = math.ceil(max(day) / GIB)
+    last = records[-3:]
+    if last and (last[-1]["action"] == "failed" or [record["action"] for record in last] == ["deferred"] * 3):
+        found["go-cache-uncleaned"] = math.ceil(last[-1]["before"] / GIB)
+    return found
+
+
+def summary(interval):
+    """Print one JSON document of condition names and numbers: no process, path, project, run or message text."""
+    warned = []
+
+    def collect(level, kind, **fields):
+        if level == "WARN":
+            warned.append((kind, fields))
+
+    sizes = health.cache_sizes()  # one bounded measurement for the report and for the Go cache
+    health.report(collect, interval, False, sizes)
+    now, found = time.time(), {}
+    for kind, fields in warned:
+        if kind == "disk":
+            percent, growth = int(fields["used"].rstrip("%")), fields["growth"]
+            if percent >= health.DISK_PERCENT:
+                found["disk-high"] = percent
+            if growth != "unknown" and float(growth.partition("GiB")[0]) >= health.GROWTH_GIB:
+                found["disk-growth"] = round(float(growth.partition("GiB")[0]))
+        elif kind == "cache" and fields.get("path") != health.tilde(GOCACHE):  # that one has its own conditions
+            found["cache-large"] = found.get("cache-large", 0) + 1
+        elif kind in ("orphan", "busy"):
+            found[f"{kind}-processes"] = found.get(f"{kind}-processes", 0) + 1
+    if unclosed := unclosed_count():
+        found["unclosed-runs"] = unclosed
+    samples = health.load_samples()
+    if samples and now - samples[-1]["at"] > 3 * 3600:  # the hourly timer has stopped recording
+        found["health-stale"] = round((now - samples[-1]["at"]) / 3600)
+    found.update(gocache_conditions(now, (sizes or {}).get(str(GOCACHE), 0)))
+    print(json.dumps(dict(schema=SUMMARY_SCHEMA, captured_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now)),
+                          conditions={name: found[name] for name in CONDITIONS if name in found})))
+    return 0
+
+
+def main():
+    os.umask(0o077)
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    commands = parser.add_subparsers(dest="action", required=True)
+    cache = commands.add_parser("gocache", help="measure the shared Go build cache; with --apply, clean it when due")
+    cache.add_argument("--apply", action="store_true", help="clean when due and idle, and record the outcome")
+    cache.add_argument("--at-parking", metavar="PROJECT", help="this is PROJECT's parking point: 20 to 30GiB is due too")
+    retention = commands.add_parser("retention", help="worktrees and abandoned private Go caches")
+    steps = retention.add_subparsers(dest="step", required=True)
+    auditing = steps.add_parser("audit", help="candidates, and why everything else is kept; removes nothing")
+    auditing.add_argument("project", nargs="*")
+    auditing.add_argument("--plan", metavar="FILE", help=f"write up to {PLAN_ITEMS} candidates to a new plan file")
+    auditing.add_argument("--totals", action="store_true", help="counts per project instead of every item (the timer)")
+    removing = steps.add_parser("remove", help="check an approved plan again; with --apply, remove what still passes")
+    removing.add_argument("--plan", required=True, metavar="FILE")
+    removing.add_argument("--sha256", required=True, metavar="HEX", help="the approved plan's digest")
+    removing.add_argument("--approval", required=True, metavar="REFERENCE", help="Report ID or issue recording approval")
+    removing.add_argument("--apply", action="store_true")
+    for step in (auditing, removing):
+        step.add_argument("--max-seconds", type=float, default=600, help="start no further item after this long")
+    for command in (cache, auditing, removing):
+        command.add_argument("--json", action="store_true", help="one JSON object per line")
+    brief = commands.add_parser("summary", help="condition names and numbers only, for the workstation's mail helper")
+    brief.add_argument("--interval", type=float, default=2.0, metavar="SECONDS", help="CPU sampling time")
+    args = parser.parse_args()
+    if args.action == "summary":
+        if not 0 < args.interval <= 60:
+            raise ValueError("--interval takes up to 60 seconds")
+        return summary(args.interval)
+    output = health.Output(args.json)
+    if args.action == "gocache":
+        return gocache(output, args.apply, args.at_parking)
+    if args.step == "audit":
+        return audit(output, args.project, args.plan, args.max_seconds, args.totals)
+    return remove(output, args.plan, args.sha256, args.approval, args.apply, args.max_seconds)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(130)
+    except BrokenPipeError:
+        os._exit(2)
+    except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError) as error:
+        print(f"Ducklab: {error}", file=sys.stderr)
+        sys.exit(2)

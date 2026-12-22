@@ -1,0 +1,9 @@
+[Unit]
+Description=Hourly Ducklab guest health check
+
+[Timer]
+OnCalendar=*:45
+RandomizedDelaySec=5min
+
+[Install]
+WantedBy=timers.target

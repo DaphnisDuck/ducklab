@@ -1,0 +1,9 @@
+[Unit]
+Description=Hourly Ducklab Go build cache maintenance
+
+[Timer]
+OnCalendar=*:30
+RandomizedDelaySec=5min
+
+[Install]
+WantedBy=timers.target

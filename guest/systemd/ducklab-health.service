@@ -1,0 +1,12 @@
+[Unit]
+Description=Ducklab read-only health report
+Documentation=file:%h/ducklab/docs/operations.md
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/ducklab-health report --record
+Nice=19
+IOSchedulingClass=idle
+NoNewPrivileges=yes
+TimeoutStartSec=5min
+SyslogIdentifier=ducklab-health

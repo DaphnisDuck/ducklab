@@ -1,0 +1,9 @@
+[Unit]
+Description=Mail new Ducklab guest health conditions to the owner
+
+[Service]
+Type=oneshot
+UMask=0077
+ExecStart=%h/.local/bin/ducklab-health-mail check
+TimeoutStartSec=8min
+SyslogIdentifier=ducklab-health-mail

@@ -8,7 +8,7 @@ Ducklab is an experimental setup for owner-directed software work with Claude an
 
 [`docs/fresh-guest.md`](docs/fresh-guest.md) brings up a fresh, isolated Debian 13 guest from a verified clean image. Its [Compliance checklist](docs/fresh-guest.md#compliance-checklist) lists the preflight, during-execution and closeout checks for every assignment, including [Night Duck](docs/fresh-guest.md#night-duck).
 
-[`docs/operations.md`](docs/operations.md) covers running VMs and cleaning up workspaces across hosts. Read it before you provision, start, back up, restore or retire a guest, and before you clean up at the end of an assignment or a release.
+[`docs/operations.md`](docs/operations.md) covers running VMs, cleaning up workspaces across hosts, and [Guest housekeeping](docs/operations.md#guest-housekeeping): the health report, the parking check, worktree and cache maintenance, and health mail. Read it before you provision, start, back up, restore or retire a guest, and before you clean up at the end of an assignment or a release.
 
 [`docs/visibility-pilot.md`](docs/visibility-pilot.md) describes the opt-in, `ducklab`-only visibility pilot: bound Codex threads in Agent Output, a read-only JSON projection of the project's stores, the established Scotty and G-Dawg communication boundary, and installation.
 
@@ -63,8 +63,29 @@ model_reasoning_effort = "medium"
 Claude: launch from a trusted, isolated assignment worktree:
 
 ```sh
-claude --effort medium --setting-sources user,project
+claude --model claude-opus-5-6 --effort medium --setting-sources user,project
 ```
+
+`claude-opus-5-6` at medium effort is the owner-authorized exact model for every Claude role. Use the full model name, not the `opus` alias, which follows the latest release. Never add `--fallback-model`: when the model is unavailable, stop and report it. The launcher's Claude tab and the detached [Workflow](docs/fresh-guest.md#clean-guest-acceptance) command already pass both flags.
+
+Set the same values as the user defaults, in `~/.claude/settings.json`, so that a launch without the flags still matches. Merge these keys into the existing file:
+
+```json
+{
+  "model": "claude-opus-5-6",
+  "effortLevel": "medium",
+  "env": {
+    "CLAUDE_CODE_SUBAGENT_MODEL": "claude-opus-5-6",
+    "CLAUDE_CODE_SUBAGENT_MODEL_FORCE": "1",
+    "CLAUDE_CODE_SUBAGENT_EFFORT": "medium"
+  }
+}
+```
+
+- **Subagents.** The three [environment variables](https://code.claude.com/docs/en/env-vars) hold every subagent to the same model and effort. `CLAUDE_CODE_SUBAGENT_MODEL` names the model, `CLAUDE_CODE_SUBAGENT_MODEL_FORCE=1` applies it even where a delegation or an agent definition names another, and `CLAUDE_CODE_SUBAGENT_EFFORT` sets the effort. The guest environment, the Claude tab and the detached command set them too. With Claude Code 2.1.355, a bounded probe on the development guest showed `claude-opus-5-6` for both the parent and an Explore subagent.
+- **No overrides.** No role runs at a higher effort. Do not use `/model` or `/effort` to change a running session, name another model for a delegation, or set `ANTHROPIC_MODEL`, `CLAUDE_CODE_EFFORT_LEVEL` or `fallbackModel`. Any of these needs the owner's prior written exception.
+- **What actually ran.** `--effort medium` sets the session's effort, but a `CLAUDE_CODE_EFFORT_LEVEL` variable takes precedence over the saved setting, so check that it is unset. The original transcript records the model of each response (`message.model`).
+- **Existing guests.** Rerun `ducklab-guest-setup user` to add the variables to the guest environment. Until then `ducklab-guest-setup sanity` reports them missing, even where the user settings already have them.
 
 Keep `--strict-mcp-config` and the existing proxy and default permission settings where they apply.
 
@@ -72,7 +93,7 @@ Keep `--strict-mcp-config` and the existing proxy and default permission setting
 
 ## Tests
 
-`python3 -m unittest discover -s tests` exercises `bin/ducklab-agent-output` against synthetic transcripts in a throwaway `HOME`; it never reads real transcripts or touches live panes. The same command runs `tests/test_project_log.py`, which covers `ducklab-project log` in throwaway Git checkouts; [`docs/build-and-test.md`](docs/build-and-test.md) describes where logged commands run and their options. `tests/test_visibility_pilot.py` covers the visibility pilot with synthetic bindings, snapshots and stores.
+`python3 -m unittest discover -s tests` exercises `bin/ducklab-agent-output` against synthetic transcripts in a throwaway `HOME`; it never reads real transcripts or touches live panes. The same command runs `tests/test_project_log.py`, which covers `ducklab-project log` in throwaway Git checkouts; [`docs/build-and-test.md`](docs/build-and-test.md) describes where logged commands run and their options. `tests/test_visibility_pilot.py` covers the visibility pilot with synthetic bindings, snapshots and stores. `tests/test_health.py` covers `ducklab-health` against a synthetic `/proc`, `tests/test_maintain.py` covers `ducklab-maintain` with fake `go` and `du` and real Git worktrees, `tests/test_health_mail.py` covers `ducklab-health-mail` with a fake `ssh` and a fake mail relay, `tests/test_project_lifecycle.py` the Claude defaults and leftover processes, and `tests/test_agent_output_polling.py` what each live-view poll opens.
 
 ## License
 

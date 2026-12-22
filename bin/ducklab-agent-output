@@ -220,12 +220,16 @@ def enroll(issue, actor, identifier):
     print(f"{issue}  {actor}  {path.stem[:8]}")
 
 
+def registration(path):
+    entry = json.loads(path.read_text())
+    transcript = TRANSCRIPTS / entry["transcript"]
+    if SESSION_ID.fullmatch(path.stem) and LABEL.fullmatch(entry["issue"]) and LABEL.fullmatch(entry["actor"]):
+        return path.stem, entry["issue"], entry["actor"], transcript
+    return None
+
+
 def inventory():
-    for path in sorted(SESSIONS.glob("*.json")):
-        entry = json.loads(path.read_text())
-        transcript = TRANSCRIPTS / entry["transcript"]
-        if SESSION_ID.fullmatch(path.stem) and LABEL.fullmatch(entry["issue"]) and LABEL.fullmatch(entry["actor"]):
-            yield path.stem, entry["issue"], entry["actor"], transcript
+    return filter(None, map(registration, sorted(SESSIONS.glob("*.json"))))
 
 
 def child_name(path):
@@ -391,6 +395,7 @@ class Transcript:
         self.mark = b""  # the last bytes before offset, to notice contents rewritten in place
         self.commands = {}
         self.inode = None
+        self.seen = None  # the settled file_mark() already read to its end (Live.poll)
 
     def read(self):
         """Every complete record after the last one read, whatever its size.
@@ -535,10 +540,67 @@ def by_time(block):
     return block[0].timestamp()
 
 
+def file_mark(path):
+    """What changes when PATH (links followed) is written or replaced; None if it is missing."""
+    try:
+        status = os.stat(path)
+    except OSError:
+        return None
+    return status.st_dev, status.st_ino, status.st_size, status.st_mtime_ns
+
+
+def settled(*marks):
+    """Whether these marks are old enough to trust: a later change within one clock tick would look the same."""
+    limit = time.time_ns() - 2_000_000_000
+    return all(mark is None or mark[3] < limit for mark in marks)
+
+
+class Catalog:
+    """The enrolled sources, relisted only where a registration or a directory changed.
+
+    Every poll still checks every registration, transcript and subagent directory with a stat, so new
+    sessions and subagents appear on the next poll; settled history is not opened, parsed or walked again.
+    """
+
+    def __init__(self):
+        self.entries = {}
+        self.listings = {}
+
+    def inventory(self):
+        entries = {}
+        for path in sorted(SESSIONS.glob("*.json")):
+            mark = signature(path)
+            known = self.entries.get(path)
+            entries[path] = known if known and known[0] == mark else (mark, registration(path))
+        self.entries = entries
+        found = [entry for _, entry in entries.values() if entry]
+        self.listings = {entry: self.listings[entry] for entry in found if entry in self.listings}
+        return found
+
+    def sources(self, entry):
+        known = self.listings.get(entry)
+        # A transcript's own identity matters here, not its size: an append does not change the listing.
+        identity = (file_mark(entry[3]) or ())[:2]
+        if known and known[0] == identity and all(file_mark(folder) == mark for folder, mark in known[1].items()):
+            return known[2]
+        # Mark each directory before listing it, so a change during the listing is seen on the next poll.
+        top = entry[3].with_suffix("") / "subagents"
+        folders = {top: file_mark(top)}
+        for parent, names, _ in os.walk(top):
+            folders.update((path, file_mark(path)) for path in (Path(parent, name) for name in names))
+        infos = list(sources(entry))
+        if settled(*folders.values()):
+            self.listings[entry] = identity, folders, infos
+        else:
+            self.listings.pop(entry, None)
+        return infos
+
+
 class Live:
     """Read positions in every enrolled source and the build log, so each entry is shown once."""
 
     def __init__(self):
+        self.catalog = Catalog()
         self.trackers = {}
         self.build = 0
         self.agents = set()  # every agent seen so far, shown or not, for the chooser
@@ -551,16 +613,20 @@ class Live:
         """
         blocks, total, trackers = [], 0, {}
         accept = visible or (lambda block: True)
-        for entry in inventory():
-            for info in sources(entry):
+        for entry in self.catalog.inventory():
+            for info in self.catalog.sources(entry):
                 tracker = trackers[info[0]] = self.trackers.get(info[0]) or Transcript(info)
                 self.agents.add(tracker.origin[0])
+                mark = file_mark(info[0])
+                if mark is not None and mark == tracker.seen:
+                    continue
                 recent = deque(maxlen=keep)
                 try:
                     for block in tracker.read():
                         if accept(block):
                             recent.append(block)
                             total += 1
+                    tracker.seen = mark if mark and settled(mark) else None
                 except FileNotFoundError:
                     pass
                 blocks.extend(recent)

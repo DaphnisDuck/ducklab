@@ -1,0 +1,508 @@
+#!/usr/bin/env python3
+"""Read-only Ducklab housekeeping checks: a health report, a worktree inventory and the parking check.
+
+Nothing here stops a process or deletes a file. Findings name processes by PID, short name and working
+directory only: arguments and environments can hold credentials and are never printed.
+Guide: docs/operations.md, Guest housekeeping.
+"""
+
+import argparse
+from collections import namedtuple
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import time
+
+HOME = Path.home()
+STATE = HOME / ".local/state/ducklab"
+SAMPLES = STATE / "health/samples.jsonl"
+PROC = Path(os.environ.get("DUCKLAB_PROC", "/proc"))  # tests substitute a synthetic tree
+NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
+HZ = os.sysconf("SC_CLK_TCK")
+GIB = 2 ** 30
+# Report thresholds. They flag something for a person to look at; nothing acts on them.
+DISK_PERCENT, GROWTH_GIB, CACHE_GIB = 85, 10, 20
+BUSY_PERCENT, BUSY_AGE, ORPHAN_AGE = 5, 3600, 60
+KEEP_SAMPLES = 14 * 24
+# Daemons that detach on purpose; everything else without a living parent is worth a look.
+DAEMONS = {"systemd", "(sd-pam)", "herdr", "tmux: server", "dbus-daemon", "ssh-agent", "gpg-agent"}
+LOGIN = {"systemd", "(sd-pam)", "sshd", "sshd-session"}  # never readable, never project work
+SHELLS = {"bash", "sh", "dash", "zsh", "fish"}
+
+Process = namedtuple("Process", "pid ppid sid tty ticks start name argv cgroup cwd")
+
+
+def tilde(path):
+    path = str(path)
+    return "~" + path[len(str(HOME)):] if path == str(HOME) or path.startswith(f"{HOME}/") else path
+
+
+class Output:
+    """One finding per line: LEVEL KIND key=value..., or one JSON object; journald priorities under systemd."""
+
+    def __init__(self, as_json=False):
+        self.json = as_json
+        try:
+            stream = os.fstat(sys.stdout.fileno())
+            self.journal = os.environ.get("JOURNAL_STREAM") == f"{stream.st_dev}:{stream.st_ino}"
+        except (OSError, ValueError):
+            self.journal = False
+
+    def __call__(self, level, kind, **fields):
+        if self.json:
+            line = json.dumps(dict(level=level, kind=kind, **fields))
+        else:
+            line = " ".join([level, kind, *(f"{key}={shlex.quote(str(value)) if ' ' in str(value) else value}"
+                                             for key, value in fields.items())])
+        prefix = {"WARN": "<4>", "INFO": "<6>"}[level] if self.journal else ""
+        print(prefix + line, flush=True)
+
+
+def processes():
+    """This user's live processes, as {pid: Process}. A process that ends while being read is skipped."""
+    found = {}
+    for folder in PROC.glob("[0-9]*"):
+        try:
+            if folder.stat().st_uid != os.getuid():
+                continue
+            head, _, tail = (folder / "stat").read_text(errors="replace").rpartition(")")
+            fields = tail.split()
+            if fields[0] in "ZX":
+                continue
+            argv = (folder / "cmdline").read_bytes().decode(errors="replace").split("\0")[:-1]
+            cgroup = (folder / "cgroup").read_text().strip()
+        except (OSError, IndexError):
+            continue
+        try:
+            cwd = os.readlink(folder / "cwd").removesuffix(" (deleted)")
+        except OSError:
+            cwd = None
+        pid = int(folder.name)
+        found[pid] = Process(pid, int(fields[1]), int(fields[3]), int(fields[4]), int(fields[11]) + int(fields[12]),
+                             int(fields[19]), head.partition("(")[2], argv, cgroup, cwd)
+    return found
+
+
+def script(process):
+    """A Python process's script name, else the process name."""
+    if process.name.startswith("python") and len(process.argv) > 1 and not process.argv[1].startswith("-"):
+        return Path(process.argv[1]).name
+    return process.name
+
+
+MAIN_PIDS = {}  # one answer per unit; None when systemd could not say
+
+
+def main_pid(cgroup):
+    """The main PID of the service a control group belongs to, 0 outside any service, None if unknown."""
+    owner, _, below = cgroup.rpartition("/user@")
+    path = below.partition("/")[2] if owner else cgroup
+    unit = next((part for part in reversed(path.split("/")) if part.endswith(".service")), None)
+    if unit is None:
+        return 0
+    key = bool(owner), unit
+    if key not in MAIN_PIDS:
+        MAIN_PIDS[key] = None
+        # A manager that has once failed to answer in time is not asked again.
+        if "timeout" not in MAIN_PIDS:
+            try:
+                shown = subprocess.run(["systemctl", *(["--user"] if owner else []), "show", "-p", "MainPID", "--value",
+                                        "--", unit], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=3)
+                if shown.returncode == 0 and shown.stdout.strip().isdigit():
+                    MAIN_PIDS[key] = int(shown.stdout)
+            except subprocess.TimeoutExpired:
+                MAIN_PIDS["timeout"] = None
+            except OSError:
+                pass
+    return MAIN_PIDS[key]
+
+
+def orphaned(process, table):
+    """Its parent is gone: init or the user manager adopted it, and it is not a service's own main process.
+
+    When systemd cannot name the main process, the answer is yes: better a needless look than a hidden orphan.
+    """
+    parent = table.get(process.ppid)
+    adopted = process.ppid == 1 or (parent is not None and parent.name == "systemd")
+    return adopted and process.name not in DAEMONS and main_pid(process.cgroup) != process.pid
+
+
+def viewer_project(process):
+    """The project an open Agent Output view follows ("?" if it names none), or None for anything else."""
+    names = [Path(argument).name for argument in process.argv[:3]]
+    if "ducklab-agent-output" not in names or "follow" not in process.argv:
+        return None
+    for index, argument in enumerate(process.argv):
+        if argument == "--project":
+            return process.argv[index + 1] if index + 1 < len(process.argv) else "?"
+        if argument.startswith("--project="):
+            return argument.partition("=")[2]
+    return "?"
+
+
+def described(process, **extra):
+    return dict(pid=process.pid, name=script(process), **extra,
+                cwd="unreadable" if process.cwd is None else tilde(process.cwd))
+
+
+def cpu_totals():
+    values = [int(value) for value in (PROC / "stat").read_text().split("\n", 1)[0].split()[1:9]]
+    return sum(values), values[3] + values[4]
+
+
+def git(path, *arguments, timeout=60):
+    """Git without inherited GIT_* state, optional locks or a filesystem monitor, so reading changes nothing."""
+    env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    env.update(GIT_OPTIONAL_LOCKS="0", LC_ALL="C")
+    return subprocess.run(["git", "-C", str(path), "-c", "core.fsmonitor=false", *arguments], env=env,
+                          stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout)
+
+
+def checkout(name):
+    """The project's primary checkout, or an error; the same location rule as ducklab-project."""
+    path = HOME / name
+    if not NAME.fullmatch(name) or path.is_symlink() or not (path / ".git").is_dir():
+        raise ValueError(f"project {name!r} needs a primary Git checkout at {tilde(path)}")
+    return path.resolve()
+
+
+def projects():
+    known = sorted(path.name for path in (STATE / "projects").glob("*") if NAME.fullmatch(path.name))
+    return [name for name in known if (HOME / name / ".git").is_dir() and not (HOME / name).is_symlink()]
+
+
+def linked_worktrees(repo):
+    """Every linked worktree Git has registered, as dictionaries of its porcelain fields."""
+    result = git(repo, "worktree", "list", "--porcelain", "-z")
+    if result.returncode:
+        raise ValueError(f"cannot list the worktrees of {tilde(repo)}: {result.stderr.strip()}")
+    entries = []
+    for block in result.stdout.split("\0\0"):
+        fields = dict(line.partition(" ")[::2] for line in block.split("\0") if line)
+        if "worktree" in fields:
+            entries.append(fields)
+    return entries[1:]
+
+
+def mainlines(repo):
+    """The refs that preserve merged work."""
+    return [ref for ref in ("refs/heads/main", "refs/remotes/origin/main", "refs/heads/master",
+                            "refs/remotes/origin/master")
+            if git(repo, "rev-parse", "--verify", "--quiet", ref).returncode == 0]
+
+
+def merged(repo, head, mains):
+    return any(git(repo, "merge-base", "--is-ancestor", head, ref).returncode == 0 for ref in mains)
+
+
+def within(process, roots):
+    return process.cwd is not None and any(Path(process.cwd).is_relative_to(root) for root in roots)
+
+
+def cache_sizes():
+    """Bytes under each directory of ~/.cache and each project's per-run Go caches, or None if du ran too long."""
+    roots = [path for path in [HOME / ".cache", *(STATE / "projects").glob("*/gocache")] if path.is_dir()]
+    if not roots:
+        return {}
+    try:
+        result = subprocess.run(["du", "-xk", "--max-depth=1", "--", *map(str, roots)], stdin=subprocess.DEVNULL,
+                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=180)
+    except subprocess.TimeoutExpired:
+        return None
+    sizes = {}
+    for line in result.stdout.splitlines():
+        size, _, path = line.partition("\t")
+        if Path(path).parent == HOME / ".cache" or (Path(path) in roots and Path(path) != HOME / ".cache"):
+            sizes[path] = int(size) * 1024
+    return sizes
+
+
+def load_samples():
+    try:
+        text = SAMPLES.read_text(errors="replace")
+    except OSError:
+        return []  # optional history: without it, only the growth figure is missing
+    samples, now = [], time.time()
+    for line in text.splitlines():
+        try:
+            sample = json.loads(line)
+            row = dict(at=float(sample["at"]), disk_used=int(sample["disk_used"]))
+            if 0 <= row["at"] <= now + 3600 and abs(row["disk_used"]) < 2 ** 60:
+                samples.append(row)
+        except (ValueError, KeyError, TypeError, OverflowError, RecursionError):
+            continue  # a damaged sample only costs one comparison
+    return samples
+
+
+def report_disk(output, record):
+    usage = shutil.disk_usage(HOME)
+    percent = 100 * usage.used / (usage.used + usage.free)
+    now, samples = time.time(), load_samples()
+    # Compare with the oldest sample of the last day, or the newest older one after a gap.
+    recent = [sample for sample in samples if now - sample["at"] <= 86400]
+    base = recent[0] if recent else samples[-1] if samples else None
+    growth, fast = "unknown", False
+    if base:
+        change, hours = (usage.used - base["disk_used"]) / GIB, (now - base["at"]) / 3600
+        growth, fast = f"{change:+.1f}GiB/{hours:.0f}h", change >= GROWTH_GIB
+    output("WARN" if percent >= DISK_PERCENT or fast else "INFO", "disk", used=f"{percent:.0f}%",
+           free=f"{usage.free / GIB:.1f}GiB", growth=growth)
+    if record:
+        SAMPLES.parent.mkdir(parents=True, exist_ok=True)
+        temporary = SAMPLES.with_suffix(".tmp")
+        kept = [*samples, dict(at=now, disk_used=usage.used)][-KEEP_SAMPLES:]
+        temporary.write_text("".join(json.dumps(sample) + "\n" for sample in kept))
+        temporary.replace(SAMPLES)
+
+
+def report(output, interval, record, sizes):
+    total, idle = cpu_totals()
+    before, began = processes(), time.monotonic()
+    time.sleep(interval)
+    table, elapsed = processes(), time.monotonic() - began
+    total_after, idle_after = cpu_totals()
+    span = max(1, total_after - total)
+    uptime = float((PROC / "uptime").read_text().split()[0])
+
+    def cpu(process):
+        earlier = before.get(process.pid)
+        same = earlier is not None and earlier.start == process.start
+        return 100 * (process.ticks - earlier.ticks) / HZ / elapsed if same else 0.0
+
+    def age(process):
+        return max(0, uptime - process.start / HZ)
+
+    def timing(process):
+        return dict(cpu=f"{cpu(process):.0f}%", age=f"{age(process) / 3600:.1f}h")
+
+    report_disk(output, record)
+    if sizes is None:
+        output("WARN", "cache", total="unknown", note="du exceeded 180s")
+    else:
+        output("INFO", "cache", total=f"{sum(sizes.values()) / GIB:.1f}GiB", directories=len(sizes))
+        for path, size in sorted(sizes.items(), key=lambda item: -item[1]):
+            if size >= CACHE_GIB * GIB:
+                output("WARN", "cache", path=tilde(path), size=f"{size / GIB:.1f}GiB")
+    output("INFO", "cpu", busy=f"{100 - 100 * (idle_after - idle) / span:.0f}%", processes=len(table))
+    for process in sorted(table.values()):
+        project = viewer_project(process)
+        if project is not None:
+            output("INFO", "viewer", pid=process.pid, project=project, **timing(process))
+        elif orphaned(process, table) and age(process) >= ORPHAN_AGE:
+            output("WARN", "orphan", **described(process, **timing(process)))
+        if cpu(process) >= BUSY_PERCENT and age(process) >= BUSY_AGE:
+            output("WARN", "busy", **described(process, **timing(process)))
+    for name in projects():
+        try:
+            output("INFO", "worktrees", project=name, linked=len(linked_worktrees(checkout(name))))
+        except (ValueError, subprocess.TimeoutExpired):
+            output("WARN", "worktrees", project=name, linked="unknown")
+
+
+def worktrees(output, names):
+    table = processes()
+    for name in names or projects():
+        repo = checkout(name)
+        mains = mainlines(repo)
+        for entry in linked_worktrees(repo):
+            path, head = Path(entry["worktree"]), entry.get("HEAD", "")
+            reasons, days = [], "unknown"
+            if "locked" in entry:
+                reasons.append("locked")
+            if not path.is_dir():
+                reasons.append("missing-directory")
+            else:
+                status = git(path, "status", "--porcelain")
+                if status.returncode:
+                    reasons.append("status-failed")
+                elif status.stdout:
+                    reasons.append(f"uncommitted:{len(status.stdout.splitlines())}")
+                users = [str(process.pid) for process in table.values() if within(process, [path])]
+                if users:
+                    reasons.append("in-use:" + "+".join(users))
+            if not merged(repo, head, mains):
+                reasons.append("unmerged")
+            committed = git(repo, "show", "-s", "--format=%ct", head)
+            if committed.returncode == 0 and committed.stdout.strip():
+                days = int((time.time() - int(committed.stdout)) / 86400)
+            output("INFO", "worktree", verdict="keep" if reasons else "review", project=name, path=tilde(path),
+                   branch=entry.get("branch", "detached").removeprefix("refs/heads/"), head=head[:12],
+                   commit_age_days=days, reasons=",".join(reasons) or "merged,clean,unused")
+
+
+def descriptor(pid, number):
+    try:
+        return os.readlink(PROC / str(pid) / "fd" / str(number))
+    except OSError:
+        return None
+
+
+def ancestors(table):
+    """This process and those above it: the caller, not something left behind."""
+    pid, found = os.getpid(), set()
+    while pid in table and pid not in found:
+        found.add(pid)
+        pid = table[pid].ppid
+    return found
+
+
+def readers(table):
+    """The rest of the caller's pipeline: siblings that read this output, as in `park NAME | tee LOG`."""
+    own, found = table.get(os.getpid()), set()
+    pipes = {link for link in (descriptor(os.getpid(), 1), descriptor(os.getpid(), 2)) if link and "pipe:" in link}
+    siblings = [process.pid for process in table.values() if own and process.ppid == own.ppid]
+    while more := {pid for pid in siblings if pid not in found and descriptor(pid, 0) in pipes}:
+        found |= more
+        pipes |= {link for pid in more if (link := descriptor(pid, 1)) and "pipe:" in link}
+    return found
+
+
+def quiet_pane(process, table):
+    """An idle interactive shell or a lightweight Ducklab pane, which may stay open in a parked project.
+
+    Decided from the shape of the arguments, never their content. A logged command is never a quiet pane.
+    """
+    if process.name in DAEMONS:
+        return True
+    if process.tty == 0 or orphaned(process, table):
+        return False
+    arguments = process.argv[1:]
+    if process.name in SHELLS:
+        # A script, `-c` or redirected input means the shell is running something.
+        stdin = descriptor(process.pid, 0) or ""
+        return stdin.startswith(("/dev/pts/", "/dev/tty")) and \
+            all(argument in ("-i", "-l", "-il", "-li", "--login") for argument in arguments)
+    if process.name == "tail":
+        return bool(arguments) and arguments[-1].startswith(f"{STATE}/") and arguments[-1].endswith("/build.log")
+    if script(process) != "ducklab-project":
+        return False
+    verbs = arguments[1:]
+    if verbs[:1] == ["--project"]:
+        verbs = verbs[2:]
+    elif verbs and verbs[0].startswith("--project="):
+        verbs = verbs[1:]
+    return verbs in ([], ["activity-view"], ["build-view"], ["reports-view"])
+
+
+def same_process(table, pid, start):
+    return pid in table and table[pid].start == start
+
+
+def surviving_leftovers(name, boot, table):
+    """Processes the log launcher recorded as outliving their command that are still the same live process."""
+    try:
+        text = (STATE / "projects" / name / "leftovers.jsonl").read_text()
+    except FileNotFoundError:
+        return []
+    return [row for row in map(json.loads, text.splitlines())
+            if row["boot"] == boot and same_process(table, row["pid"], row["start"])]
+
+
+def open_runs(name):
+    """Logged runs with no recorded result: still going, or their launcher was killed."""
+    runs = []
+    for path in sorted((STATE / "projects" / name / "open-runs").glob("*.json")):
+        try:
+            runs.append(json.loads(path.read_text()))
+        except FileNotFoundError:
+            continue  # it closed while this was looking
+    return runs
+
+
+def park(output, name, issue, worktree):
+    """Whether NAME, or one assignment in it, can be parked: 0 when clear, 1 while anything is still running."""
+    repo, whole = checkout(name), issue is None and worktree is None
+    linked = [Path(entry["worktree"]).resolve() for entry in linked_worktrees(repo)]
+    roots = [repo, *linked] if whole else []
+    if worktree is not None:
+        if Path(worktree).resolve() not in linked:
+            raise ValueError(f"{worktree} is not a linked worktree of {name}")
+        roots = [Path(worktree).resolve()]
+
+    def concerns(row):
+        return whole or row["issue"] == issue or any(Path(row["cwd"]).is_relative_to(root) for root in roots)
+
+    # Runs before processes before leftovers: a run that closes meanwhile has already recorded its leftovers.
+    runs = [row for row in open_runs(name) if concerns(row)]
+    boot = (PROC / "sys/kernel/random/boot_id").read_text().strip()
+    table = processes()
+    above, blocked = ancestors(table), 0
+    caller = above | readers(table)
+    recorded = {row["pid"]: row for row in surviving_leftovers(name, boot, table) if concerns(row)}
+    launchers = set()
+    for row in runs:
+        active = row["boot"] == boot and same_process(table, row["pid"], row["start"])
+        if active:
+            launchers.add(row["pid"])
+            if row["pid"] in above:
+                continue  # this check is itself being logged
+        child = row["child"] if row["boot"] == boot and row["child"] and same_process(table, *row["child"]) else None
+        blocked += 1
+        output("WARN", "run", run=row["run"], issue=row["issue"], state="active" if active else "unclosed",
+               launcher=row["pid"] if active else "ended", command=child[0] if child else "ended")
+    for process in sorted(table.values()):
+        project = viewer_project(process)
+        if process.pid in recorded:
+            blocked += 1
+            output("WARN", "leftover", **described(process, run=recorded[process.pid]["run"]))
+        elif project in (name, "?"):
+            blocked += whole
+            output("WARN" if whole else "INFO", "viewer", pid=process.pid, project=project)
+        elif project is None and within(process, roots) and process.pid not in caller | launchers \
+                and not quiet_pane(process, table):
+            blocked += 1
+            output("WARN", "process", **described(process))
+        elif whole and orphaned(process, table) and process.pid not in caller:
+            output("INFO", "orphan", **described(process), note="outside the worktrees of this project; review it")
+    hidden = sum(process.cwd is None and process.name not in LOGIN for process in table.values())
+    if hidden:
+        output("INFO", "unreadable", processes=hidden, note="working directory not readable; check them by hand")
+    scope = "project" if whole else "assignment"
+    output("WARN" if blocked else "INFO", "park", project=name, scope=scope,
+           result="blocked" if blocked else "clear", running=blocked)
+    return 1 if blocked else 0
+
+
+def main():
+    os.umask(0o077)
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    commands = parser.add_subparsers(dest="action", required=True)
+    health = commands.add_parser("report", help="disk, caches, CPU, orphans, viewers; always exits 0 on findings")
+    health.add_argument("--record", action="store_true", help="also save one disk sample, for growth (the timer does)")
+    health.add_argument("--interval", type=float, default=2.0, metavar="SECONDS", help="CPU sampling time")
+    trees = commands.add_parser("worktrees", help="linked worktrees, flagged review or keep; removes nothing")
+    trees.add_argument("project", nargs="*")
+    parking = commands.add_parser("park", help="exit 1 while the project or assignment still has something running")
+    parking.add_argument("project")
+    parking.add_argument("--issue", help="only this assignment's logged runs and leftovers")
+    parking.add_argument("--worktree", help="only this linked worktree's runs and processes")
+    for command in (health, trees, parking):
+        command.add_argument("--json", action="store_true", help="one JSON object per line")
+    args = parser.parse_args()
+    output = Output(args.json)
+    if args.action == "report":
+        if not 0 < args.interval <= 60:
+            raise ValueError("--interval takes up to 60 seconds")
+        report(output, args.interval, args.record, cache_sizes())
+    elif args.action == "worktrees":
+        worktrees(output, args.project)
+    else:
+        return park(output, args.project, args.issue, args.worktree)
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(130)
+    except BrokenPipeError:
+        os._exit(2)  # a truncated answer must never read as "clear"
+    except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError) as error:
+        print(f"Ducklab: {error}", file=sys.stderr)
+        sys.exit(2)

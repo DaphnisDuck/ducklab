@@ -96,6 +96,7 @@ Keep what is unique or needed for recovery, and dispose of what can be reproduce
 
 ### Who and when
 
+- **At assignment completion or parking**, run the [parking check](#parking-check).
 - **At assignment completion**, each agent cleans up its own workspace as part of its handoff. Scotty confirms the cleanup at closeout. An interrupted or parked assignment keeps everything it needs to resume.
 - **At release or milestone closure**, Scotty also checks the release worktrees, branches, payloads and test environments that the release left behind.
 - **Periodically**, Scotty checks free space and growth on each host it uses (`df -h`, `du -sh`, `git worktree list`, `virsh list --all`). Good times are release closure, before a large batch or Night Duck queue, and whenever space runs low. Clean up whatever the check finds, under the same rules.
@@ -149,3 +150,161 @@ Always keep the following:
 - original agent session state
 
 Removing a historical recovery generation, migration staging or retained base image is an owner decision. Present the item, what depends on it, and the verified replacement.
+
+## Guest housekeeping
+
+`ducklab-health` looks for the things that quietly use up a guest: leftover processes, open viewers, disk growth, large caches and old worktrees. It never stops a process or deletes anything; [`ducklab-maintain`](#removing-worktrees) holds the few actions that do. It names a process by PID, short name and working directory, never by its arguments or environment, which can hold credentials.
+
+### Parking check
+
+Work is parked only when nothing of it is still running. Run this for each finished or parked assignment, and for the whole project when no work continues in it:
+
+```sh
+ducklab-health park NAME --issue ISSUE --worktree WORKTREE   # one assignment; repeat for each worktree
+ducklab-health park NAME                                     # the whole project
+```
+
+Exit 0 with `result=clear` means parked. Exit 1 means something is still running, and exit 2 means the check could not finish, which is not a pass. What blocks parking:
+
+| Finding | Meaning | What to do |
+| --- | --- | --- |
+| `leftover` | A process that outlived its [logged command](build-and-test.md#processes-that-outlive-the-command) and is still running. | Confirm it belongs to your assignment, then stop that PID. |
+| `run` | A [logged run](build-and-test.md#interrupted-and-unclosed-runs) with no recorded result. `state=active`: it is still going. `state=unclosed`: its launcher was killed, or could not identify what it left. | Wait for an active run. For an unclosed one, find what it left, then adjudicate it. |
+| `process` | A process working inside the project's checkout or worktrees. | Finish or stop it if it is yours; otherwise ask its owner. |
+| `viewer` | An open Agent Output view of the project. It keeps polling every enrolled session. | Close the pane, or press Ctrl+C in it. Transcripts and enrollments stay. |
+
+`--issue` covers the runs and leftovers logged under that issue, and `--worktree` those started in that worktree plus every process working in it. Give both.
+
+Idle interactive shells, Herdr itself and the launcher's other panes do not block. A shell running a script, `-c` or redirected input does, and so does any logged run. An open viewer does not block a single assignment, because other work may be using it.
+
+Stop only processes you can identify as your assignment's own, by PID, with a plain `kill`. Never match by name: other projects run the same tools. Some things the check cannot see, and they need a person's judgment:
+
+- A process that moved out of the project and was not started through `ducklab-project log`. The whole-project check lists it as `INFO orphan` once its parent has ended.
+- What a killed launcher's command had started, beyond the command itself. Its unclosed run blocks until someone has looked.
+- A loop typed at a prompt, or a script loaded with `source`, looks like an idle shell. The programs it starts are still seen while they run.
+- Runs started by a launcher from before this check existed have no `open-runs/` file. Let them finish before relying on the check.
+
+### Health report
+
+`ducklab-health report` prints one line per finding. `WARN` marks something to look at:
+
+- `disk`: at least 85% used, or at least 10 GiB of growth since the oldest sample in the last day
+- `cache`: a directory of `~/.cache`, or a project's leftover per-run Go caches, of at least 20 GiB
+- `orphan`: a process whose parent has ended, except known daemons and a service's own main process; if systemd cannot name that main process, it is listed too
+- `busy`: a process at least an hour old that is still using 5% of a core
+
+`viewer`, `cpu` and `worktrees` lines are context. `--json` prints the same findings as one JSON object per line.
+
+The [optional timer](fresh-guest.md#agent-tooling) runs it hourly at idle priority. It writes only one small file, `~/.local/state/ducklab/health/samples.jsonl`, which holds two weeks of disk totals for the growth figure. Findings go to the user journal, with `WARN` lines at warning priority:
+
+```sh
+journalctl --user -u ducklab-health.service -p warning --since -1d
+```
+
+The journal stays in the guest; only the [health mail](#health-mail) summary, without names or paths, leaves it. The journal can be forwarded later through journald's own tools, but the lines contain project names and worktree paths, so forwarding them needs the owner's authorization.
+
+### Worktree inventory
+
+`ducklab-health worktrees [NAME...]` lists every linked worktree with a verdict. `keep` gives its reasons: `uncommitted`, `unmerged`, `in-use`, `locked` or `missing-directory`. `review` means only that the worktree is clean, unused and merged. It is a candidate for [Before removing anything](#before-removing-anything), which also covers what this command cannot see. [Removing worktrees](#removing-worktrees) checks more, including ignored files and references. A squash-merged branch shows as `unmerged`.
+
+### Removing worktrees
+
+`ducklab-maintain retention` turns the inventory into an exact plan and removes only what an approved plan names:
+
+```sh
+ducklab-maintain retention audit NAME --plan PLAN.json    # reads only; writes a new plan of up to 200 candidates
+sha256sum PLAN.json                                       # after cutting every line a person wants kept
+ducklab-maintain retention remove --plan PLAN.json --sha256 HEX --approval REFERENCE           # dry run
+ducklab-maintain retention remove --plan PLAN.json --sha256 HEX --approval REFERENCE --apply
+```
+
+`audit` gives the first reason it found to keep each item. A candidate passed all of these checks:
+
+- Its exact head is in `main` or `master`, local or `origin`, and isn't tagged.
+- It has no uncommitted, untracked, ignored or hidden (`skip-worktree`, `assume-unchanged`) files, no Git operation in progress, and no commit that only its own reflog, `ORIG_HEAD` or `FETCH_HEAD` still reaches.
+- Its own Git directory holds nothing beyond Git's ordinary files: no `config.worktree`, sparse checkout, submodule, private ref, drafted message or unknown entry.
+- It isn't locked. No process works in it, has a file in it open, or names it. No unclosed logged run started in it, and no command in `~/.local/bin` links into it.
+- Its directory name appears in no Report, Activity, pilot, recovery or rollout record, user unit, or project `release-evidence/` store, including the store's file names. The search reads through several layers of JSON, Markdown, URL and HTML escapes, terminal colors, and UTF-16. It compares words only, whatever stands between them, and errs towards keeping: `snake\_case`, `snake case` and `snake_case-r2` all keep `snake_case`. Its directory and branch names don't say candidate, release, approval, acceptance, evidence, backup or recovery.
+
+If a record can't be read, is over 256 MiB, is escaped too deeply to decode, or is a link inside `release-evidence/`, every item is kept as `unsearched-record` and the audit prints a `retention-unsearched` warning.
+
+`remove` repeats every check for each item right before acting on it, then uses `git worktree remove` without `--force`. Anything that changed is refused and the rest continues. A failed removal stops the run. Branches, tags, Reports, sessions and recovery material are never touched. The only other kind of item is a finished run's abandoned private Go cache under `projects/NAME/gocache/`. Each step is recorded in `~/.local/state/ducklab/maintenance/receipts.jsonl`. To undo a removal, run `git worktree add PATH BRANCH`; for a detached one, use the head from the receipt.
+
+Some things need a person before approval, because the tool can't see them:
+
+- **Provenance**: whether the assignment is closed, and whether someone means to resume a session there.
+- **References elsewhere**: handoffs, issues, PRs and records outside this guest, copies of recovery trees, whose contents it doesn't read, and content that isn't readable text: archives, Git bundles, base64, a name broken up by other words, such as an HTML tag inside it, or a name that starts with two hex digits right after an encoded percent sign (`50%25cafe-work`), which reads as a doubly encoded character.
+- **Last-moment writes**: a process that isn't in the worktree at the last check can still write there while Git removes it. Git refuses if it sees a changed or untracked file, but it deletes ignored files without asking. Make sure nothing outside Ducklab, such as a script or editor task, still writes to a worktree before you approve it.
+- **The approval itself**: `--approval` records a Report ID or issue, but the tool can't confirm who approved it. Approve the digest, not just the list. If a Report lists the plan's items, it must also quote the plan's SHA-256, and its ID must be the `--approval` reference. Otherwise its mention keeps them.
+
+To protect a worktree whatever happens, use Git's own `git worktree lock --reason WHY PATH`. Both commands start no further item after `--max-seconds` (default 600). An item `audit` didn't reach is kept.
+
+The optional weekly timer, [installed separately](fresh-guest.md#agent-tooling), runs only `retention audit --totals`. It writes no plan, removes nothing, and leaves one line per project and a total in the user journal. It assesses items for at most four minutes and is stopped after ten. A growing candidate count is a prompt to run the steps above by hand; nothing else follows from it. To read it, or to stop it:
+
+```sh
+journalctl --user -u ducklab-retention.service -n 20 -o cat
+systemctl --user disable --now ducklab-retention.timer
+```
+
+### Go build cache
+
+Go's shared build cache has no size limit of its own. `ducklab-maintain gocache` measures it and says what is due:
+
+| Size | What happens |
+| --- | --- |
+| Below 20 GiB | Nothing. |
+| 20 GiB to exactly 30 GiB | Eligible, but only at a verified parking point: `ducklab-maintain gocache --apply --at-parking NAME`. |
+| Above 30 GiB | Required. `--apply`, as the timer runs it, cleans as soon as Go is idle. |
+| Above 40 GiB | Also a `gocache-limit` warning, even if it is cleaned at once. Find out what grows it. |
+
+It runs `go clean -cache` on `~/.cache/go-build` and nothing else, and only after Go itself has confirmed that path as its cache. Modules, toolchains and the fuzz cache stay. It is deferred, never forced, in any of these cases:
+
+- Any project has an active or [unclosed run](build-and-test.md#interrupted-and-unclosed-runs).
+- Any Go build, test or test binary is running, however it was started.
+- A logged run holds `~/.local/state/ducklab/gocache.lock`.
+- The parking check of the project named by `--at-parking` is blocked.
+
+Logged runs share that lock and never wait for each other. A run that starts during a clean waits for it to finish, at most about five minutes. A standalone `go` command doesn't take the lock: one started in the middle of a clean can fail, and then just needs repeating.
+
+Don't run `gocache` through `ducklab-project log`, because it would defer to its own run. With `--apply`, each result goes to `~/.local/state/ducklab/maintenance/gocache.jsonl` (the newest 500) with its action, reason and sizes. Without `--apply` it only reports.
+
+The warning and the result are printed before the record is written. If the record can't be written, for example on a full disk, a `gocache-record` warning names the error and the command exits 2. The journal, if it can still write, is then the only trace of that run. [Health mail](#health-mail) measures the cache itself, so it reports a cache that is over 40 GiB now with or without a record. For one that has since been cleaned it relies on the last day's records, so if that record was lost, no mail mentions the limit. Deferrals that couldn't be recorded don't count towards `go-cache-uncleaned` either.
+
+The hourly timer is [installed separately](fresh-guest.md#agent-tooling). To stop it: `systemctl --user disable --now ducklab-maintain.timer`.
+
+### Other caches
+
+Leave the module cache (`go clean -modcache`) alone unless the owner agrees, because an offline guest may be unable to download it again. Other directories under `~/.cache` belong to the assignment that made them: check ownership, then remove that one directory. Never clear `~/.cache` as a whole. Prefer `--isolated-gocache` for one-off clean builds, since the launcher removes that cache itself.
+
+### Health mail
+
+The guest can't send mail, and its egress stays that way. Instead, `ducklab-health-mail` on the owner workstation runs `ducklab-maintain summary` in the guest over the existing SSH alias. The summary is one JSON document of fixed condition names and whole numbers. The helper refuses anything else, and takes the message wording from its own list. No process, path, project, run or repository content is in the summary or the mail.
+
+A condition is journalled at every check and mailed once, when it is new. It counts as new again only after a day's absence. If the relay refuses a message, the next check tries again. A healthy guest sends nothing. Three failed checks in a row are a condition too (`guest-unreachable`).
+
+Install on the workstation, with the owner's approval, after the guest has the matching `ducklab-maintain`. `SENDMAIL` is the absolute path of the relay's sendmail-compatible command, which must accept `-i -t` and set the sender itself. The address goes only in this private file:
+
+```sh
+install -m 0755 bin/ducklab-health-mail ~/.local/bin/
+install -d -m 0700 ~/.config/ducklab
+(umask 077; cat > ~/.config/ducklab/health-mail.json) <<'JSON'
+{"schema": "ducklab.health-mail.v1", "ssh_alias": "ducklab", "to": "OWNER_ADDRESS", "sendmail": "SENDMAIL"}
+JSON
+```
+
+Then verify real delivery once, by hand, before enabling anything. The first command sends one labelled test message through a transient unit, without contacting the guest. Exit 0 means only that the relay accepted it, so confirm that it arrived. The second runs one real check, which mails only if there is a condition:
+
+```sh
+systemd-run --user --wait --pipe --collect ~/.local/bin/ducklab-health-mail test
+systemd-run --user --wait --pipe --collect ~/.local/bin/ducklab-health-mail check
+```
+
+Enable the hourly check, and read its results:
+
+```sh
+install -D -m 0644 -t ~/.config/systemd/user workstation/systemd/ducklab-health-mail.service workstation/systemd/ducklab-health-mail.timer
+systemctl --user daemon-reload && systemctl --user enable --now ducklab-health-mail.timer
+journalctl --user -u ducklab-health-mail.service -n 20 -o cat
+```
+
+To undo: `systemctl --user disable --now ducklab-health-mail.timer`, then remove the two units, the command, the settings file and `~/.local/state/ducklab/health-mail/`.

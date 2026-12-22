@@ -1,0 +1,10 @@
+[Unit]
+Description=Weekly Ducklab read-only retention audit
+
+[Timer]
+OnCalendar=weekly
+RandomizedDelaySec=1h
+Persistent=true
+
+[Install]
+WantedBy=timers.target

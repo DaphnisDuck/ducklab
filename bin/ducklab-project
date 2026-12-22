@@ -4,11 +4,14 @@
 from collections import deque
 from datetime import datetime
 import base64
+import ctypes
+import errno
 import fcntl
 import json
 import os
 from pathlib import Path
 import re
+import select as polling
 import shlex
 import shutil
 import signal
@@ -16,6 +19,8 @@ import socket
 import subprocess
 import sys
 import tempfile
+import termios
+import threading
 import time
 import uuid
 from zoneinfo import ZoneInfo
@@ -28,6 +33,10 @@ NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
 PROJECT = REPO = REPO_GIT = DATA = ACTIVITY = BUILD = RUNS = REPORTS = CONFIG = None
 LAUNCHER = str(Path(__file__).resolve())
 ZONE = "America/Chicago"
+# The owner-authorized exact model for every Claude role: no alias, no fallback. README, Agent settings.
+CLAUDE_MODEL, CLAUDE_EFFORT = "claude-opus-5-6", "medium"
+CLAUDE_SUBAGENTS = {"CLAUDE_CODE_SUBAGENT_MODEL": CLAUDE_MODEL, "CLAUDE_CODE_SUBAGENT_MODEL_FORCE": "1",
+                    "CLAUDE_CODE_SUBAGENT_EFFORT": CLAUDE_EFFORT}
 VIEWS = ("Terminal", "Agent Output", "Activity", "Build & Test", "Reports")
 SIDEBAR_CONFIG = """
 [ui.sidebar.spaces]
@@ -249,19 +258,201 @@ def execution_directory(scratch):
     return cwd
 
 
+def adopt_orphans():
+    """Have the kernel give this launcher any descendant whose parent exits, so survivors can be named."""
+    try:
+        return ctypes.CDLL(None, use_errno=True).prctl(36, 1, 0, 0, 0) == 0  # PR_SET_CHILD_SUBREAPER
+    except (OSError, AttributeError):
+        return False
+
+
+def reap_adopted(command_pid):
+    """Collect adopted orphans that exit while the command runs, as init would; never the command itself.
+
+    Without this, a test polling for its own orphan's death would keep seeing a zombie.
+    """
+    try:
+        while (ended := os.waitid(os.P_ALL, 0, os.WEXITED | os.WNOWAIT)) and ended.si_pid != command_pid:
+            os.waitpid(ended.si_pid, 0)
+    except ChildProcessError:
+        pass
+
+
+def descendants():
+    """Live (not zombie) processes below this launcher as {pid: (name, start time in clock ticks)}."""
+    found, parents = {}, {}
+    for path in Path("/proc").glob("[0-9]*/stat"):
+        try:
+            head, _, tail = path.read_text(errors="replace").rpartition(")")
+        except OSError:
+            continue
+        fields = tail.split()
+        parents.setdefault(int(fields[1]), []).append(
+            (int(path.parent.name), head.partition("(")[2], int(fields[19]), fields[0]))
+    queue = [os.getpid()]
+    while queue:
+        for pid, name, start, state in parents.get(queue.pop(), ()):
+            queue.append(pid)
+            if state not in "ZX":
+                found[pid] = name, start
+    return found
+
+
+def leftovers(grace):
+    """Descendants still running once the command has ended, after a short grace for normal teardown."""
+    deadline = time.monotonic() + grace
+    while (found := descendants()) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    return found
+
+
+def process_start(pid):
+    """PID's start time in clock ticks, which with the boot ID tells it from a later process; None if it ended."""
+    try:
+        fields = Path(f"/proc/{pid}/stat").read_text(errors="replace").rpartition(")")[2].split()
+    except OSError:
+        return None
+    return int(fields[19]) if fields and fields[0] not in "ZX" else None
+
+
+def boot_id():
+    return Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+
+
+def write_record(path, record):
+    """Replace PATH as a whole, so a crash never leaves half a record."""
+    path.parent.mkdir(exist_ok=True)
+    temporary = path.with_name(f".{path.name}.tmp")
+    temporary.write_text(json.dumps(record))
+    temporary.replace(path)
+
+
+def echo(data):
+    """Show DATA; once the reader or terminal has gone, keep running and recording without it."""
+    try:
+        sys.stdout.buffer.write(data)
+        sys.stdout.buffer.flush()
+    except OSError as error:
+        if error.errno not in (errno.EPIPE, errno.EIO):
+            raise
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+
+
+# Signals that end a logged run early. One the caller chose to ignore (nohup, a background job) stays ignored.
+STOPPING = (signal.SIGHUP, signal.SIGINT, signal.SIGTERM)
+# After the command ends or the launcher is signalled: how long others may keep the output open.
+DRAIN = 2.0
+
+
+class Interrupts:
+    """The first stopping signal received, and a descriptor that becomes readable when it arrives."""
+
+    def __init__(self):
+        self.signal = None
+        self.wake, writer = os.pipe2(os.O_CLOEXEC | os.O_NONBLOCK)
+        signal.set_wakeup_fd(writer, warn_on_full_buffer=False)
+        for number in STOPPING:
+            if signal.getsignal(number) != signal.SIG_IGN:
+                signal.signal(number, self.received)
+
+    def received(self, number, _):
+        self.signal = self.signal or number
+
+
+def follow_output(child, interrupts, emit):
+    """Pass on CHILD's output until it has ended; returns (status or None, end time, output closed).
+
+    The command's end is watched directly, not inferred from its output closing: a descendant can hold
+    that open for as long as it lives. After the end, or a signal, the output has DRAIN seconds to close;
+    whatever is in the pipe by then is still read. Status is None when a signal came before the end.
+    """
+    output, ended = child.stdout.fileno(), os.pidfd_open(child.pid)
+    poller = polling.poll()
+    for descriptor in (output, ended, interrupts.wake):
+        poller.register(descriptor, polling.POLLIN)
+    pending, closed, status, finish, deadline = [], False, None, None, None  # pending: an unfinished line's parts
+
+    def read(size):
+        nonlocal closed
+        data = os.read(output, size)
+        if not data:
+            closed = True
+            poller.unregister(output)
+        *lines, rest = data.split(b"\n")
+        for line in lines:
+            emit(b"".join([*pending, line, b"\n"]))
+            pending.clear()
+        if rest:
+            pending.append(rest)
+        return len(data)
+
+    while not (closed and finish) and (deadline is None or time.monotonic() < deadline):
+        wait = None if deadline is None else max(0, deadline - time.monotonic()) * 1000
+        events = {descriptor for descriptor, _ in poller.poll(wait)}
+        if output in events:
+            read(65536)
+        if interrupts.wake in events:
+            poller.unregister(interrupts.wake)
+        if interrupts.signal and not finish:
+            finish = time.monotonic()
+        elif ended in events and not finish:
+            status, finish = child.wait(), time.monotonic()
+        if ended in events:
+            poller.unregister(ended)
+        if finish and deadline is None:
+            deadline = finish + DRAIN
+    if not closed:
+        # A fixed amount, so a survivor that keeps writing cannot extend it.
+        left = int.from_bytes(fcntl.ioctl(output, termios.FIONREAD, bytes(4)), sys.byteorder)
+        while left > 0 and not closed:
+            left -= read(left)
+    if pending:
+        emit(b"".join(pending))
+    return status, finish, closed
+
+
+def share_gocache(lock, interrupts, marker):
+    """Hold the Go cache lock shared, so `ducklab-maintain gocache` cannot clean the cache under this run.
+
+    Runs never wait for each other. A cleanup already in progress is short and bounded; a stopping signal
+    ends the wait, and the command is then not started.
+    """
+    waiting = False
+    while not interrupts.signal:
+        try:
+            return fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            if not waiting:
+                marker("WAITING for a Go build cache cleanup to finish")
+            waiting = True
+            time.sleep(0.1)
+
+
 def run_build(issue, actor, command, *, scratch=False, isolated_gocache=False):
     cwd = execution_directory(scratch)
     identifier = uuid.uuid4().hex[:12]
     prefix = f"{issue} {actor} {identifier}"
     run = RUNS / f"{identifier}.log"
+    interrupts = Interrupts()
 
     def marker(value):
         record = f"[{central()}] {prefix} {value}\n".encode()
         append(run, record)
         append(BUILD, record)
-        sys.stdout.buffer.write(record)
-        sys.stdout.buffer.flush()
+        echo(record)
 
+    def emit(line):
+        append(run, line)
+        append(BUILD, f"  {prefix} | ".encode() + line.rstrip(b"\n") + b"\n")
+        echo(line)
+
+    gocache_lock = (STATE / "gocache.lock").open("a")  # released when this returns; the command does not inherit it
+    # Present from before the command starts until its result is recorded: a launcher that is killed
+    # leaves it behind, and the parking check refuses until the run is adjudicated.
+    opened = DATA / "open-runs" / f"{identifier}.json"
+    state = dict(run=identifier, issue=issue, actor=actor, cwd=str(cwd), at=time.time(), boot=boot_id(),
+                 pid=os.getpid(), start=process_start(os.getpid()), child=None)
+    write_record(opened, state)
     environment = dict(os.environ)
     gocache = None
     if isolated_gocache:
@@ -270,35 +461,86 @@ def run_build(issue, actor, command, *, scratch=False, isolated_gocache=False):
         (DATA / "gocache").mkdir(mode=0o700, exist_ok=True)
         gocache = Path(tempfile.mkdtemp(prefix=f"{identifier}-", dir=DATA / "gocache"))
         environment["GOCACHE"] = str(gocache)
-    started = time.monotonic()
+    adopting, survivors, closed = adopt_orphans(), {}, True
+    started = finish = time.monotonic()
+    status = child = None
     try:
         marker(f"cwd {shlex.quote(str(cwd))}")
         if gocache:
             marker(f"GOCACHE {shlex.quote(str(gocache))} (isolated, fresh, removed after the run)")
         marker(f"$ {shlex.join(command)}")
+        share_gocache(gocache_lock, interrupts, marker)
         try:
-            with subprocess.Popen(command, cwd=cwd, env=environment,
-                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as child:
-                for line in child.stdout:
-                    append(run, line)
-                    append(BUILD, f"  {prefix} | ".encode() + line.rstrip(b"\n") + b"\n")
-                    sys.stdout.buffer.write(line)
-                    sys.stdout.buffer.flush()
-                status = child.wait()
+            if not interrupts.signal:
+                child = subprocess.Popen(command, cwd=cwd, env=environment,
+                                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         except FileNotFoundError:
             marker(f"Command not found: {command[0]}")
             status = 127
-        except PermissionError:
+        except OSError:  # no permission, or not a format the kernel can execute
             marker(f"Could not execute: {command[0]}")
             status = 126
+        if child:
+            write_record(opened, dict(state, child=[child.pid, process_start(child.pid)]))
+            if adopting:
+                threading.Thread(target=reap_adopted, args=(child.pid,), daemon=True).start()
+            status, finish, closed = follow_output(child, interrupts, emit)
+            survivors = leftovers(1.0 if closed else 0)
     finally:
-        # Covers success, failure, a command that cannot start, and Ctrl+C; not a killed launcher.
+        # Covers success, failure, a command that cannot start, and a stopping signal; not a killed launcher.
         if gocache:
             shutil.rmtree(gocache, ignore_errors=True)
-    if status < 0:
+    if status is None:
+        marker(f"INTERRUPTED by {signal.Signals(interrupts.signal).name}")
+        status = 128 + interrupts.signal
+    elif status < 0:
         status = 128 - status
-    marker(f"{'PASS' if status == 0 else 'FAIL'} · exit {status} · {time.monotonic() - started:.1f}s")
+    if survivors:
+        # Reported, never stopped: the parking check (ducklab-health park) blocks until they are gone.
+        for pid, (name, start) in survivors.items():
+            append(DATA / "leftovers.jsonl", (json.dumps(dict(
+                at=time.time(), run=identifier, issue=issue, actor=actor, cwd=str(cwd), boot=state["boot"],
+                pid=pid, start=start, name=name)) + "\n").encode())
+        names = ", ".join(f"{pid} {name}" for pid, (name, _) in survivors.items())
+        marker(f"LEFTOVER {len(survivors)} process{'es' if len(survivors) > 1 else ''} still running: {names}"
+               + ("" if closed else "; output still open, the rest is not captured"))
+    # Something may remain that could not be named: say so and leave the run open for adjudication.
+    unnamed = child and (not adopting or not survivors and not closed and not output_closed(child))
+    if unnamed:
+        marker(f"UNRESOLVED possible survivors could not be identified; adjudicate {identifier} before parking")
+    marker(f"{'PASS' if status == 0 else 'FAIL'} · exit {status} · {finish - started:.1f}s")
+    if not unnamed:
+        opened.unlink()
     return status
+
+
+def output_closed(child):
+    """Whether nothing holds CHILD's output open any more."""
+    poller = polling.poll()
+    poller.register(child.stdout.fileno(), 0)
+    return any(event & polling.POLLHUP for _, event in poller.poll(0))
+
+
+def adjudicate(issue, actor, identifier, reason):
+    """Close a run whose launcher never recorded a result; its log and state are kept, never turned into a pass."""
+    path = DATA / "open-runs" / f"{identifier}.json"
+    if not path.is_file():
+        raise ValueError(f"no open run {identifier} in {PROJECT}")
+    state = json.loads(path.read_text())
+    if state["issue"] != issue:
+        raise ValueError(f"run {identifier} belongs to {state['issue']}, not {issue}")
+    if state["boot"] == boot_id():
+        known = [(state["pid"], state["start"]), *([state["child"]] if state["child"] else [])]
+        running = [str(pid) for pid, start in known if start is not None and process_start(pid) == start]
+        if running:
+            raise ValueError(f"run {identifier} still has running processes: {', '.join(running)}")
+    record = f"[{central()}] {issue} {actor} {identifier} ADJUDICATED no result recorded; {reason}\n".encode()
+    append(RUNS / f"{identifier}.log", record)
+    append(BUILD, record)
+    write_record(DATA / "adjudicated-runs" / path.name,
+                 dict(state, adjudicated=dict(at=time.time(), actor=actor, reason=reason)))
+    path.unlink()
+    print(f"{identifier} adjudicated")
 
 
 def report_inventory():
@@ -490,7 +732,9 @@ def order_tabs(tabs):
 
 def agent_view():
     os.environ["TZ"] = ZONE
-    subprocess.run(["claude", "agents", "--cwd", str(REPO), "--model", "opus", "--effort", "medium"], cwd=REPO)
+    os.environ.update(CLAUDE_SUBAGENTS)
+    subprocess.run(["claude", "agents", "--cwd", str(REPO), "--model", CLAUDE_MODEL, "--effort", CLAUDE_EFFORT],
+                   cwd=REPO)
 
 
 def in_herdr():
@@ -550,6 +794,7 @@ USAGE = """Usage: ducklab-project [--project NAME] COMMAND  (NAME is a checkout 
        ducklab-project [--setup-only|--layout|agents]
        ducklab-project event ISSUE ACTOR started|progress|waiting|resumed|done MESSAGE
        ducklab-project log ISSUE ACTOR [--scratch] [--isolated-gocache] -- COMMAND [ARGS...]
+       ducklab-project adjudicate ISSUE ACTOR RUN_ID REASON  (close a run that recorded no result)
        ducklab-project publish ISSUE ACTOR FILE.md|-
        ducklab-project reports | report ID [--raw] | build-log ID
        ducklab-project agent-output [enroll ISSUE ACTOR ID|list|show ID [CHILD_ID]|
@@ -631,6 +876,8 @@ def main(args):
                         raise ValueError(f"duplicate log option {option}")
                 return run_build(issue, actor, command, scratch="--scratch" in options,
                                  isolated_gocache="--isolated-gocache" in options)
+            elif verb == "adjudicate" and len(rest) >= 2 and ID.fullmatch(rest[0]) and " ".join(rest[1:]).strip():
+                adjudicate(issue, actor, rest[0], " ".join(" ".join(rest[1:]).split()))
             elif verb == "publish" and len(rest) == 1:
                 publish_report(issue, actor, rest[0])
             else:

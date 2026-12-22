@@ -1,0 +1,12 @@
+[Unit]
+Description=Ducklab read-only retention audit
+Documentation=file:%h/ducklab/docs/operations.md
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/ducklab-maintain retention audit --totals --max-seconds 240
+Nice=19
+IOSchedulingClass=idle
+NoNewPrivileges=yes
+TimeoutStartSec=10min
+SyslogIdentifier=ducklab-retention

@@ -1,0 +1,12 @@
+[Unit]
+Description=Ducklab Go build cache maintenance
+Documentation=file:%h/ducklab/docs/operations.md
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/ducklab-maintain gocache --apply
+Nice=19
+IOSchedulingClass=idle
+NoNewPrivileges=yes
+TimeoutStartSec=15min
+SyslogIdentifier=ducklab-maintain
