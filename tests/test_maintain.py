@@ -10,7 +10,7 @@ import subprocess
 import time
 import unittest
 
-from test_health import HealthTest
+from test_health import HEALTH, HealthTest
 from test_project_log import LAUNCHER, PROJECT, git
 
 MAINTAIN = LAUNCHER.parent / "ducklab-maintain"
@@ -642,6 +642,52 @@ class SummaryTest(MaintainTest):
         for count in range(1, 4):  # one busy hour is normal; three in a row are not
             self.maintain("gocache", "--apply")
             self.assertEqual(self.summary()[1].get("go-cache-uncleaned"), 31 if count == 3 else None)
+
+
+class MaintenanceSummaryTest(MaintainTest):
+    def setUp(self):
+        super().setUp()
+        self.shared = self.fixture.root / "maintenance"
+        self.shared.mkdir()
+        folder = self.fixture.root / "commands"
+        folder.mkdir()
+        shutil.copy(HEALTH, folder)
+        installed = '"/var/lib/ducklab-maintenance"'
+        self.assertTrue(installed in MAINTAIN.read_text())
+        self.program = folder / "ducklab-maintain"
+        self.program.write_text(MAINTAIN.read_text().replace(installed, f'"{self.shared}"'))
+        self.program.chmod(0o755)
+
+    def conditions(self, hours=1, hold=None, **status):
+        document = dict(state="finished", outcome="unchanged", finished_at=time.time() - hours * 3600, packages=0, tools=[])
+        (self.shared / "status.json").write_text(json.dumps({**document, **status}))
+        (self.shared / "hold.json").unlink(missing_ok=True)
+        if hold is not None:
+            (self.shared / "hold.json").write_text(json.dumps(dict(at=time.time() - hold * 3600)))
+        result = subprocess.run([str(self.program), "summary", "--interval", "0.01"], env=self.fixture.env,
+                                cwd=self.fixture.root, capture_output=True, text=True, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return {name: value for name, value in json.loads(result.stdout)["conditions"].items() if name.startswith("maintenance")}
+
+    def test_quiet_unless_something_changed_or_needs_someone(self):
+        self.assertEqual(self.conditions(), {})
+        self.assertEqual(self.conditions(outcome="deferred", reasons=["agent-session"]), {})
+        self.assertEqual(self.conditions(packages=3, rebooted_at=time.time(), tools=[dict(outcome="activated"), dict(outcome="held")]),
+                         {"maintenance-updated": 3, "maintenance-tools": 1, "maintenance-rebooted": 1})
+        self.assertEqual(self.conditions(hours=13, packages=3, rebooted_at=time.time() - 13 * 3600), {})
+        self.assertEqual(self.conditions(hold=0.2), {}, "a run in progress")
+        self.assertEqual(self.conditions(hold=5), {"maintenance-hold": 5})
+        for trouble in (dict(outcome="failed"), dict(remaining=["sudo"]), dict(tools=[dict(outcome="rolled-back")]),
+                        dict(reboot_pending=True, reboot_since=time.time() - 4 * 86400)):
+            with self.subTest(trouble=trouble):
+                self.assertEqual(self.conditions(**trouble), {"maintenance-owner-action": 1})
+        self.assertEqual(self.conditions(reboot_pending=True, reboot_since=time.time() - 3600), {})
+        self.assertEqual(self.conditions(hours=100), {"maintenance-stale": 4})
+        (self.shared / "pause.json").write_text(json.dumps(dict(until=time.time() + 3600)))
+        self.assertEqual(self.conditions(hours=100), {}, "the owner paused it")
+
+    def test_damaged_state_is_something_for_the_owner(self):
+        self.assertEqual(self.conditions(packages="many"), {"maintenance-owner-action": 1})
 
 
 if __name__ == "__main__":

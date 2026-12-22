@@ -1,0 +1,327 @@
+#!/usr/bin/python3 -I
+"""One lease between the workstation's backups and guest maintenance. Root-owned and run by root.
+
+Backups share the lease; maintenance holds it alone. Whoever cannot have it does not start and exits 75. The lock
+goes to the command as well, so it lasts until both have ended. A marker written before the command starts stays
+behind when the holder is killed or the machine stops, and keeps the other side out until that is resolved.
+Maintenance also needs a recent recovery image: the last success of the one backup that /etc/ducklab-lease.json
+names for the guest, or the owner's own dated receipt. And every backup unit named there must really run its backup
+through this program, as systemd has it loaded at that moment. Anything missing, old or unclear refuses.
+
+    ducklab-backup-lease backup NAME [--wait SECONDS] [--not-guest] -- COMMAND...
+    ducklab-backup-lease maintenance -- COMMAND...     (exit 0: the guest is settled. 75 or 3: this run changed
+                                                        nothing, so an earlier block stays. Anything else: a block)
+    ducklab-backup-lease attest TAKEN REFERENCE         (the owner has verified an image of the guest from then)
+    ducklab-backup-lease status
+    ducklab-backup-lease clear NAME REASON
+Guide: docs/scheduled-maintenance.md.
+"""
+
+import argparse
+from datetime import datetime
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import signal
+import stat
+import subprocess
+import sys
+import time
+
+STATE = Path("/var/lib/ducklab-lease")
+IDENTITY = Path("/etc/ducklab-lease.json")  # the owner's: which backup covers the guest, exactly, and for how long
+SCHEMA = "ducklab.recovery.v1"
+PROGRAM = "/usr/local/libexec/ducklab/ducklab-backup-lease"  # as every named backup unit must call it
+BUSCTL = "/usr/bin/busctl"
+SYSTEMD = ("org.freedesktop.systemd1", "/org/freedesktop/systemd1", "org.freedesktop.systemd1")
+UNIT = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.@-]{0,200}\.service")
+UUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
+REFERENCE = re.compile(r"[#A-Za-z0-9][#A-Za-z0-9_.-]{0,63}")
+MOST_HOURS = 192  # a weekly backup and its longest run; the guest applies the same limit
+NAME = re.compile(r"[a-z][a-z0-9-]{0,31}")
+MAINTENANCE = "maintenance"
+BUSY = 75
+SETTLED = (0, BUSY, 3)  # leaves no block of its own; 3: the owner has something to do
+
+
+def write(name, document):
+    temporary = STATE / f".{name}.tmp"
+    with open(temporary, "w") as file:
+        file.write(json.dumps(document) + "\n")
+        file.flush()
+        os.fsync(file.fileno())
+    temporary.replace(STATE / name)
+    folder = os.open(STATE, os.O_RDONLY)
+    os.fsync(folder)
+    os.close(folder)
+
+
+def markers():
+    return {path.name.removesuffix(".marker"): path for path in STATE.glob("*.marker")}
+
+
+def started(pid):
+    """PID's start time, which tells it from a later process; None if it has ended."""
+    try:
+        fields = Path(f"/proc/{pid}/stat").read_text().rpartition(")")[2].split()
+    except OSError:
+        return None
+    return int(fields[19]) if fields[0] not in "ZX" else None
+
+
+def boot():
+    return Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+
+
+def interrupted(path):
+    try:
+        row = json.loads(path.read_text())
+        return row["boot"] != boot() or started(row["pid"]) != row["start"]
+    except FileNotFoundError:
+        return False  # it ended while this was looking
+    except (ValueError, KeyError, TypeError):
+        return True
+
+
+def history():
+    try:
+        row = json.loads((STATE / "history.json").read_text())
+        return dict(deferred=int(row["deferred"]), owner_action=bool(row["owner_action"]))
+    except (OSError, ValueError, KeyError, TypeError):
+        return dict(deferred=0, owner_action=False)
+
+
+def trusted(path):
+    """The JSON object in a file that only the owner of the state directory, root, can have written."""
+    with open(os.open(path, os.O_RDONLY | os.O_NOFOLLOW)) as file:
+        status = os.fstat(file.fileno())
+        if not stat.S_ISREG(status.st_mode) or status.st_uid != STATE.stat().st_uid or status.st_mode & 0o022:
+            raise ValueError(f"{path.name} is not root's own file")
+        document = json.load(file)
+    if not isinstance(document, dict) or document.get("schema") != SCHEMA:
+        raise ValueError(f"{path.name} is not a {SCHEMA} document")
+    return document
+
+
+def identity():
+    row = trusted(IDENTITY)
+    if set(row) != {"schema", "backup", "target", "max_age_hours", "command", "units"} or not NAME.fullmatch(row["backup"]) \
+            or not UUID.fullmatch(row["target"]) or type(row["max_age_hours"]) is not int \
+            or not 0 < row["max_age_hours"] <= MOST_HOURS or not isinstance(row["command"], list) or not row["command"]:
+        raise ValueError("ducklab-lease.json does not identify one backup, guest, age and command")
+    if not isinstance(row["units"], dict) or not all(
+            UNIT.fullmatch(unit) and isinstance(words, list) and all(isinstance(word, str) for word in words)
+            and "--" in words[1:-1] and NAME.fullmatch(words[0]) for unit, words in row["units"].items()):
+        raise ValueError("ducklab-lease.json does not give each backup unit its name, options, -- and command")
+    guest = [words for words in row["units"].values() if words[0] == row["backup"]]
+    if len(guest) != 1 or guest[0][guest[0].index("--") + 1:] != row["command"] or len(row["units"]) < 2:
+        raise ValueError("ducklab-lease.json must name the unit of the guest's backup, with its command, and the workstation's")
+    return row
+
+
+def bus(*arguments):
+    """The values in busctl's answer, one JSON document per line."""
+    shown = subprocess.run([BUSCTL, "--system", "--json=short", *arguments], stdin=subprocess.DEVNULL,
+                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=30, check=True)
+    return [json.loads(line)["data"] for line in shown.stdout.splitlines()]
+
+
+def check_units(holding):
+    """Raise unless systemd would run each named backup exactly as reviewed and, HOLDING the lock, none is running.
+
+    These are the loaded properties, drop-ins included, not the files or the text that systemctl prints.
+    """
+    service, manager, interface = SYSTEMD
+    for unit, words in identity()["units"].items():
+        [[path]] = bus("call", service, manager, f"{interface}.Manager", "LoadUnit", "s", unit)
+        loaded, stale, active = bus("get-property", service, path, f"{interface}.Unit", "LoadState", "NeedDaemonReload",
+                                    "ActiveState")
+        condition, before, commands, after = bus("get-property", service, path, f"{interface}.Service", "ExecCondition",
+                                                 "ExecStartPre", "ExecStart", "ExecStartPost")
+        if loaded != "loaded" or stale is not False:
+            raise ValueError(f"{unit} is not loaded as it is on disk")
+        if condition or before or after or [row[:3] for row in commands] != [[PROGRAM, [PROGRAM, "backup", *words], False]]:
+            raise ValueError(f"{unit} does not run its backup exactly as reviewed, through the lease")
+        if holding and active not in ("inactive", "failed"):  # so it cannot have the lease
+            raise ValueError(f"{unit} is active without the lease")
+
+
+def digest(command):
+    return hashlib.sha256(json.dumps(command).encode()).hexdigest()
+
+
+def recovery():
+    """(guest UUID, when its image was taken) of a usable recovery image; raises for anything else."""
+    known = identity()
+    try:
+        row = trusted(STATE / "recovery.json")
+    except FileNotFoundError:
+        raise ValueError("no verified backup of the guest is recorded") from None
+    if (row["backup"], row["target"]) != (known["backup"], known["target"]) \
+            or row["kind"] != "owner" and row["command"] != digest(known["command"]):
+        raise ValueError("the recorded backup is not the one identified for the guest")
+    if not 0 <= time.time() - row["taken"] <= known["max_age_hours"] * 3600:
+        raise ValueError("the recorded backup is too old")
+    return row["target"], int(row["taken"])
+
+
+def record_recovery(known, kind, taken, **more):
+    write("recovery.json", dict(schema=SCHEMA, kind=kind, backup=known["backup"], target=known["target"], taken=taken, **more))
+
+
+def ready():
+    """recovery(), once the backups are known to keep out of maintenance's way."""
+    check_units(holding=True)
+    return recovery()
+
+
+FAILURES = (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError)
+
+
+def refuse(name, reason, attention=False):
+    print(f"ducklab-backup-lease: {name} not started: {reason}", file=sys.stderr, flush=True)
+    if name == MAINTENANCE:
+        row = history()
+        write("history.json", dict(deferred=row["deferred"] + 1, owner_action=row["owner_action"] or attention))
+    return BUSY
+
+
+def hold(name, wait, command, not_guest=False):
+    kind, deadline = fcntl.LOCK_EX if name == MAINTENANCE else fcntl.LOCK_SH, time.monotonic() + wait
+    lock = os.open(STATE / "lock", os.O_RDONLY | os.O_CREAT, 0o600)
+    while True:
+        try:
+            fcntl.flock(lock, kind | fcntl.LOCK_NB)
+            break
+        except BlockingIOError:
+            if time.monotonic() >= deadline:
+                return refuse(name, "a backup is running" if name == MAINTENANCE else "guest maintenance is running")
+            time.sleep(0.5)
+    # With the lock held, a marker of the other side is live only if backups overlap, and those never matter here.
+    others = sorted(set(markers()) - {name}) if name == MAINTENANCE else [MAINTENANCE] * (MAINTENANCE in markers() and not not_guest)
+    if others:
+        return refuse(name, f"interrupted and not resolved: {', '.join(others)}")
+    # Seen with the lock held. DUCKLAB_UNSETTLED asks the command for a 0 once the guest has proved to be settled.
+    unsettled = name == MAINTENANCE and name in markers()
+    environment, covering = dict(os.environ, DUCKLAB_UNSETTLED="1" if unsettled else ""), None
+    if name == MAINTENANCE:
+        try:
+            environment["DUCKLAB_RECOVERY"] = "{} {}".format(*ready())
+        except FAILURES as error:
+            if not unsettled:
+                return refuse(name, f"no safe way back: {error}", attention=True)
+            environment["DUCKLAB_RECOVERY"] = ""  # may settle what it left; the guest then refuses to change anything
+    else:
+        covering = start_covering(name, command)
+    taken = time.time()
+    if not unsettled:  # an open block stays exactly as it is
+        write(f"{name}.marker", dict(boot=boot(), pid=os.getpid(), start=started(os.getpid()), at=time.time()))
+    # Ended by a signal, this process just stops: the marker stays, and the command keeps the lock.
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+    status = subprocess.Popen(command, pass_fds=[lock], env=environment).wait()
+    if covering and status == 0:
+        record_recovery(covering, "backup", taken, command=digest(command))
+    settled = status >= 0 if name != MAINTENANCE else status == 0 if unsettled else status in SETTLED
+    if name == MAINTENANCE:
+        write("history.json", dict(deferred=history()["deferred"] + 1 if status == BUSY else 0, owner_action=status == 3))
+    if settled:
+        (STATE / f"{name}.marker").unlink()
+    return status if status >= 0 else 128 - status
+
+
+def start_covering(name, command):
+    """The identity if this is the backup that covers the guest. The last receipt ends here: a failure leaves none."""
+    try:
+        known = identity()
+    except FAILURES as error:
+        print(f"ducklab-backup-lease: {name} leaves no recovery receipt: {error}", file=sys.stderr, flush=True)
+        return None
+    if name != known["backup"]:
+        return None
+    (STATE / "recovery.json").unlink(missing_ok=True)
+    if command != known["command"]:
+        print(f"ducklab-backup-lease: {name} leaves no recovery receipt: another command", file=sys.stderr, flush=True)
+        return None
+    return known
+
+
+def attest(taken, reference):
+    known, moment = identity(), datetime.fromisoformat(taken)
+    if moment.tzinfo is None:
+        raise ValueError("give the time the image was taken with its UTC offset")
+    if not 0 <= time.time() - moment.timestamp() <= known["max_age_hours"] * 3600:
+        raise ValueError("that image is too old, or from the future")
+    if not REFERENCE.fullmatch(reference):
+        raise ValueError("the reference is one short name, such as the generation")
+    if known["backup"] in markers():
+        raise ValueError("that backup is running or was interrupted")
+    record_recovery(known, "owner", moment.timestamp(), reference=reference)
+    return 0
+
+
+def clear(name, reason):
+    if name == MAINTENANCE:
+        raise ValueError("only maintenance that verifies the guest clears its own block; start it again")
+    lock = os.open(STATE / "lock", os.O_RDONLY | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        raise ValueError("a backup or maintenance is running; try again when it has ended") from None
+    (STATE / f"{name}.marker").unlink()
+    print(f"{name} cleared: {reason}")
+    return 0
+
+
+def main():
+    os.umask(0o022)
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    commands = parser.add_subparsers(dest="action", required=True)
+    backup = commands.add_parser("backup")
+    backup.add_argument("name")
+    backup.add_argument("--wait", type=float, default=0, metavar="SECONDS", help="how long to wait for maintenance")
+    backup.add_argument("--not-guest", action="store_true", help="it neither stops nor copies the guest: only a live "
+                                                                 "run keeps it waiting, not an unresolved one")
+    commands.add_parser(MAINTENANCE)
+    commands.add_parser("status")
+    attesting = commands.add_parser("attest")
+    attesting.add_argument("taken")
+    attesting.add_argument("reference")
+    clearing = commands.add_parser("clear")
+    clearing.add_argument("name")
+    clearing.add_argument("reason")
+    arguments = sys.argv[1:]
+    split = arguments.index("--") if "--" in arguments else len(arguments)
+    args, command = parser.parse_args(arguments[:split]), arguments[split + 1:]
+    if bool(command) != (args.action in ("backup", MAINTENANCE)):
+        raise ValueError("backup and maintenance take -- and the command to run; status and clear do not")
+    if not NAME.fullmatch(getattr(args, "name", MAINTENANCE)) or (args.action == "backup" and args.name == MAINTENANCE):
+        raise ValueError("a backup name has lower-case letters, digits and dashes")
+    if args.action == "attest":
+        return attest(args.taken, args.reference)
+    if args.action == "status":
+        try:
+            image = recovery() and "ok"
+        except FAILURES as error:
+            image = str(error)
+        try:
+            units = check_units(holding=False) or "ok"
+        except FAILURES as error:
+            units = str(error)
+        print(json.dumps(dict(schema="ducklab.lease.v1", recovery=image, units=units, **history(),
+                              interrupted=sorted(name for name, path in markers().items() if interrupted(path)))))
+        return 0
+    if args.action == "clear":
+        return clear(args.name, args.reason)
+    return hold(getattr(args, "name", MAINTENANCE), getattr(args, "wait", 0), command,
+                getattr(args, "not_guest", False))
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except FAILURES as error:
+        print(f"ducklab-backup-lease: {error}", file=sys.stderr)
+        sys.exit(2)

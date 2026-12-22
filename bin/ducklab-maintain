@@ -49,7 +49,11 @@ KEEP_RECORDS = 500
 SUMMARY_SCHEMA = "ducklab.health-summary.v1"
 # Everything a summary may say; ducklab-health-mail on the workstation accepts no other name.
 CONDITIONS = ("disk-high", "disk-growth", "cache-large", "orphan-processes", "busy-processes", "unclosed-runs",
-              "health-stale", "go-cache-limit", "go-cache-uncleaned")
+              "health-stale", "go-cache-limit", "go-cache-uncleaned", "maintenance-updated", "maintenance-tools",
+              "maintenance-rebooted", "maintenance-hold", "maintenance-owner-action", "maintenance-stale")
+# Root-owned, written only by the guest's maintenance service; absent where that is not installed.
+SCHEDULED = Path("/var/lib/ducklab-maintenance")
+NEWS = 12 * 3600  # how long a finished change is told; the mail helper reports it once
 PLAN_SCHEMA = "ducklab.retention-plan.v1"
 PLAN_ITEMS, PLAN_BYTES = 200, 256 * 1024
 WORKTREE_ITEM = {"kind", "project", "path", "head", "branch"}
@@ -682,6 +686,44 @@ def gocache_conditions(now, size):
     return found
 
 
+def scheduled_document(name):
+    try:
+        return json.loads((SCHEDULED / name).read_text())
+    except FileNotFoundError:
+        return {}
+
+
+def maintenance_conditions(now):
+    """What the last scheduled maintenance did or needs. Damaged state is itself something for the owner."""
+    found = {}
+    try:
+        status, hold, pause = map(scheduled_document, ("status.json", "hold.json", "pause.json"))
+        if hold and now - hold["at"] >= 3600:  # younger, it belongs to a run in progress
+            found["maintenance-hold"] = int((now - hold["at"]) / 3600)
+        if not status:
+            return found
+        tools = Counter(tool["outcome"] for tool in status.get("tools") or [])
+        finished = status.get("finished_at")
+        if finished and now - finished <= NEWS:
+            if int(status.get("packages") or 0) > 0:
+                found["maintenance-updated"] = int(status["packages"])
+            if tools["activated"]:
+                found["maintenance-tools"] = tools["activated"]
+        if now - (status.get("rebooted_at") or 0) <= NEWS:
+            found["maintenance-rebooted"] = 1
+        waiting = status.get("reboot_pending") and now - (status.get("reboot_since") or now) > 3 * 86400
+        needs = sum(map(bool, (status.get("outcome") == "failed", status.get("remaining"),
+                               tools["failed"] + tools["rolled-back"], waiting)))
+        if needs:
+            found["maintenance-owner-action"] = needs
+        last = finished or status.get("started_at") or now
+        if now - last > 3 * 86400 and now >= pause.get("until", 0):
+            found["maintenance-stale"] = int((now - last) / 86400)
+    except (ValueError, KeyError, TypeError, AttributeError, OSError):
+        found = {"maintenance-owner-action": 1}
+    return found
+
+
 def summary(interval):
     """Print one JSON document of condition names and numbers: no process, path, project, run or message text."""
     warned = []
@@ -710,6 +752,7 @@ def summary(interval):
     if samples and now - samples[-1]["at"] > 3 * 3600:  # the hourly timer has stopped recording
         found["health-stale"] = round((now - samples[-1]["at"]) / 3600)
     found.update(gocache_conditions(now, (sizes or {}).get(str(GOCACHE), 0)))
+    found.update(maintenance_conditions(now))
     print(json.dumps(dict(schema=SUMMARY_SCHEMA, captured_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now)),
                           conditions={name: found[name] for name in CONDITIONS if name in found})))
     return 0

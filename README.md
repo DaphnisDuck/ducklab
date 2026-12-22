@@ -10,6 +10,8 @@ Ducklab is an experimental setup for owner-directed software work with Claude an
 
 [`docs/operations.md`](docs/operations.md) covers running VMs, cleaning up workspaces across hosts, and [Guest housekeeping](docs/operations.md#guest-housekeeping): the health report, the parking check, worktree and cache maintenance, and health mail. Read it before you provision, start, back up, restore or retire a guest, and before you clean up at the end of an assignment or a release.
 
+[`docs/scheduled-maintenance.md`](docs/scheduled-maintenance.md) covers the nightly guest updates: what runs when, how the owner installs, pauses and removes them, and how to recover a held guest.
+
 [`docs/visibility-pilot.md`](docs/visibility-pilot.md) describes the opt-in, `ducklab`-only visibility pilot: bound Codex threads in Agent Output, a read-only JSON projection of the project's stores, the established Scotty and G-Dawg communication boundary, and installation.
 
 [The ddnetmirror v1.0.1 methodology evaluation](docs/methodology-evaluations/2026-11-30-ddnetmirror-v1.0.1.md) is the initial baseline for comparing development cycles.
@@ -66,7 +68,7 @@ Claude: launch from a trusted, isolated assignment worktree:
 claude --model claude-opus-5-6 --effort medium --setting-sources user,project
 ```
 
-`claude-opus-5-6` at medium effort is the owner-authorized exact model for every Claude role. Use the full model name, not the `opus` alias, which follows the latest release. Never add `--fallback-model`: when the model is unavailable, stop and report it. The launcher's Claude tab and the detached [Workflow](docs/fresh-guest.md#clean-guest-acceptance) command already pass both flags.
+`claude-opus-5-6` at medium effort is the owner-authorized exact model for every Claude role. Use the full model name, not the `opus` alias, which follows the latest release. Never add `--fallback-model`: when the model is unavailable, stop and report it. Where [scheduled maintenance](docs/scheduled-maintenance.md) is installed, put `ducklab-project --project NAME guard --` in front, so that neither starts under the other. The launcher's Claude tab and the detached [Workflow](docs/fresh-guest.md#clean-guest-acceptance) command already pass both flags.
 
 Set the same values as the user defaults, in `~/.claude/settings.json`, so that a launch without the flags still matches. Merge these keys into the existing file:
 
@@ -93,7 +95,7 @@ Keep `--strict-mcp-config` and the existing proxy and default permission setting
 
 ## Tests
 
-`python3 -m unittest discover -s tests` exercises `bin/ducklab-agent-output` against synthetic transcripts in a throwaway `HOME`; it never reads real transcripts or touches live panes. The same command runs `tests/test_project_log.py`, which covers `ducklab-project log` in throwaway Git checkouts; [`docs/build-and-test.md`](docs/build-and-test.md) describes where logged commands run and their options. `tests/test_visibility_pilot.py` covers the visibility pilot with synthetic bindings, snapshots and stores. `tests/test_health.py` covers `ducklab-health` against a synthetic `/proc`, `tests/test_maintain.py` covers `ducklab-maintain` with fake `go` and `du` and real Git worktrees, `tests/test_health_mail.py` covers `ducklab-health-mail` with a fake `ssh` and a fake mail relay, `tests/test_project_lifecycle.py` the Claude defaults and leftover processes, and `tests/test_agent_output_polling.py` what each live-view poll opens.
+`python3 -m unittest discover -s tests` exercises `bin/ducklab-agent-output` against synthetic transcripts in a throwaway `HOME`; it never reads real transcripts or touches live panes. The same command runs `tests/test_project_log.py`, which covers `ducklab-project log` in throwaway Git checkouts; [`docs/build-and-test.md`](docs/build-and-test.md) describes where logged commands run and their options. `tests/test_visibility_pilot.py` covers the visibility pilot with synthetic bindings, snapshots and stores. `tests/test_health.py` covers `ducklab-health` against a synthetic `/proc`, `tests/test_maintain.py` covers `ducklab-maintain` with fake `go` and `du` and real Git worktrees, `tests/test_health_mail.py` covers `ducklab-health-mail` with a fake `ssh` and a fake mail relay, `tests/test_guest_maintenance.py`, `test_maintenance_host.py`, `test_maintenance_check.py`, `test_backup_lease.py`, `test_launch_interlock.py`, `test_tools.py` and `test_maintenance_install.py` cover scheduled maintenance against a simulated guest, `tests/test_project_lifecycle.py` the Claude defaults and leftover processes, and `tests/test_agent_output_polling.py` what each live-view poll opens.
 
 ## License
 

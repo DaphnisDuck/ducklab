@@ -1,0 +1,816 @@
+#!/usr/bin/python3 -I
+"""Scheduled guest maintenance: Debian updates, approved tools, a verified restart. Root-owned and run by root.
+
+The workstation starts a run while it holds the backup lease: `start`, then `status` until the service has ended,
+then `reboot` when one is due, then `verify`. `run` belongs to ducklab-maintenance.service. Before the first change
+a recovery hold is written; it stops every managed launch, survives a crash or restart, and is removed only by a
+passed verification. A package transaction has no deadline, so it only starts with everything it needs on disk. One
+that fails or is cut off keeps the hold until the owner has repaired it and says so.
+Guide: docs/scheduled-maintenance.md.
+"""
+
+import argparse
+from datetime import datetime, timedelta
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import pwd
+import re
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import time
+from zoneinfo import ZoneInfo
+
+STATE = Path("/var/lib/ducklab-maintenance")      # root's; world-readable, so launches can see the lock and the hold
+ETC = Path("/etc/ducklab-maintenance")            # the owner's approved tools manifest
+LIBEXEC = Path("/usr/local/libexec/ducklab")      # root-owned copies; nothing in the user's home is run as root
+REBOOT_REQUIRED = Path("/run/reboot-required")
+USER, SERVICE = "ducklab", "ducklab-maintenance.service"
+APT = Path("/etc/apt")
+DROPIN = APT / "apt.conf.d/99ducklab-maintenance"
+CODENAME = "trixie"
+RECOVERY_SECONDS = 192 * 3600  # the oldest recovery image that still allows a change
+LINGER = Path("/var/lib/systemd/linger") / USER
+ZONE, OPENS, WINDOW = ZoneInfo("America/Chicago"), 4, 3600
+SUNDAY = 6
+# What must be left of the window before a stage may start.
+PACKAGE_SECONDS, TOOLS_SECONDS, RETENTION_SECONDS, REBOOT_SECONDS = 20 * 60, 10 * 60, 6 * 60, 15 * 60
+FREE_BYTES = 2 * 2 ** 30
+KEYRING = "/usr/share/keyrings/debian-archive-keyring.gpg"
+SOURCES = {("Debian", "Debian", "trixie"), ("Debian", "Debian", "trixie-updates"),
+           ("Debian", "Debian-Security", "trixie-security")}
+# May be configured, is never installed from: the origin patterns leave it out.
+UNUSED = {("Debian Backports", "Debian Backports", "trixie-backports")}
+ORIGINS = {f"origin={origin},codename={codename},label={label}" for origin, label, codename in SOURCES}
+SWITCHED_OFF = ("Automatic-Reboot", "AutoFixInterruptedDpkg", "InstallOnShutdown", "Allow-downgrade",
+                "Remove-Unused-Kernel-Packages", "Remove-New-Unused-Dependencies", "Remove-Unused-Dependencies")
+# Ways to weaken apt, by the end of the option's name, so that a scope such as Binary::apt-get:: changes nothing.
+OPTIONS_OFF = ("::allowunauthenticated", "::allowinsecurerepositories", "::allowweakrepositories",
+               "::allowdowngradetoinsecurerepositories", "::force-yes", "::allow-downgrades", "::allow-remove-essential",
+               "::allow-change-held-packages", "::fix-missing", "::ignore-hold", "::automaticremove")
+OPTIONS_ON = ("::check-valid-until", "::check-date", "::verify-peer", "::verify-host")
+PLACES = {"dir": "/", "dir::etc": "etc/apt", "dir::etc::sourcelist": "sources.list", "dir::etc::sourceparts": "sources.list.d"}
+SOURCE_OVERRIDE = re.compile(r"^[^#\n]*\b(?:trusted|allow-[a-z-]+|check-[a-z-]+)\s*[-+]?[:=]", re.I | re.M)
+# The same choice of packages for the plan, the download and the installation; it never removes one.
+UPGRADE = ("apt-get", "-q", "-y", "--no-remove", "--with-new-pkgs")
+# Running programs keep using the old copy of these until a restart.
+RESTART = re.compile(r"(linux-image-.*|libc6|libssl3.*|systemd|dbus|openssh-server|libpam.*)")
+INST = re.compile(r"^Inst (\S+) \[\S+\] \(\S+ Debian(?:-Security)?:", re.M)
+STEP = re.compile(r"Inst (\S+) (?:\[\S+\] )?\((\S+) (.+?) \[\S+\]\)")
+ARCHIVE = re.compile(r"'[^']+' ([^\s/]+) \d+ SHA256:([0-9a-f]{64})")
+RUN = re.compile(r"[0-9a-f]{12}")
+KEEP = 400
+STOPPING = []  # filled when the guest is being shut down during a transaction
+
+
+def now():
+    return time.time()
+
+
+def account():
+    entry = pwd.getpwnam(USER)
+    return entry.pw_uid, entry.pw_dir
+
+
+def boot_id():
+    return Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+
+
+def kernels():
+    """The running kernel and the newest installed one."""
+    listed = subprocess.run(["linux-version", "list"], capture_output=True, text=True, check=True).stdout
+    ordered = subprocess.run(["linux-version", "sort"], input=listed, capture_output=True, text=True, check=True).stdout
+    return os.uname().release, ordered.split()[-1]
+
+
+def free_bytes():
+    return min(shutil.disk_usage(path).free for path in ("/", "/boot", "/var"))
+
+
+def codename():
+    """The installed Debian release."""
+    rows = [line.partition("=") for line in Path("/etc/os-release").read_text().splitlines()]
+    return next(value.strip('"') for name, _, value in rows if name == "VERSION_CODENAME")
+
+
+def guest_id():
+    """The UUID the hypervisor gave this machine; the same one its backup is identified by."""
+    return Path("/sys/class/dmi/id/product_uuid").read_text().strip().lower()
+
+
+def volatile_roots(mounts=Path("/proc/self/mounts")):
+    """[(folder, kind)] of everything a restart empties: all memory-backed mounts, and /tmp in any case."""
+    folders = {"/tmp"}
+    for line in mounts.read_text().splitlines():
+        _, folder, filesystem = line.split(" ")[:3]
+        if filesystem in ("tmpfs", "ramfs"):
+            folders.add(re.sub(r"\\([0-7]{3})", lambda code: chr(int(code[1], 8)), folder))
+    return [(Path(folder), "session" if re.fullmatch(r"/run/user/\d+", folder) else
+             "system" if folder == "/run" or folder.startswith("/run/") else "any") for folder in sorted(folders)]
+
+
+def volatile_files():
+    """Files a restart would lose, by name only; what cannot be listed raises.
+
+    Sockets, pipes and empty folders hold nothing. The system recreates its own files in /run, each service's private
+    temporary folder and the user manager's units; everything else is somebody's until they say otherwise.
+    """
+    found = []
+    for root, kind in volatile_roots():
+        device, folders = root.stat().st_dev, [root]
+        while folders:
+            folder = folders.pop()
+            try:
+                entries = list(os.scandir(folder))
+            except FileNotFoundError:
+                continue
+            for entry in entries:
+                try:
+                    status = entry.stat(follow_symlinks=False)
+                except FileNotFoundError:
+                    continue
+                if stat.S_ISDIR(status.st_mode):
+                    own = folder == root and (kind == "session" and entry.name == "systemd" or
+                                              entry.name.startswith("systemd-private-") and status.st_uid == 0)
+                    if status.st_dev == device and not own:
+                        folders.append(Path(entry.path))
+                elif (stat.S_ISREG(status.st_mode) or stat.S_ISLNK(status.st_mode)) \
+                        and (kind != "system" or status.st_uid >= 1000):
+                    found.append(Path(entry.path))
+    return found
+
+
+def require_root():
+    if os.geteuid() != 0:
+        raise ValueError("run by root, through the owner-admin account")
+
+
+def call(argv, timeout=None, **options):
+    """Run a program with a fixed environment. A timeout is given only where stopping the program is harmless."""
+    environment = dict(PATH="/usr/sbin:/usr/bin:/sbin:/bin", LC_ALL="C.UTF-8", DEBIAN_FRONTEND="noninteractive",
+                       APT_LISTCHANGES_FRONTEND="none")
+    return subprocess.run([str(part) for part in argv], cwd="/", env=environment, stdin=subprocess.DEVNULL,
+                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT if options.pop("merge", False) else None,
+                          text=True, errors="replace", timeout=timeout, **options)
+
+
+def ask(*command, timeout):
+    """One JSON answer from a root-owned program run as the ordinary user, or None if it could not finish.
+
+    A timeout ends runuser, not certainly the program. Only ducklab-tools changes anything, and its own lock makes
+    recovery fail, and so the hold stay, until such a leftover has ended.
+    """
+    uid, home = account()
+    try:
+        result = call(["runuser", "-u", USER, "--", "env", "-i", f"HOME={home}", f"USER={USER}", "PATH=/usr/bin:/bin",
+                       "LC_ALL=C.UTF-8", f"XDG_RUNTIME_DIR=/run/user/{uid}", "/usr/bin/python3", "-I",
+                       LIBEXEC / command[0], *command[1:]], timeout=timeout)
+        answer = json.loads(result.stdout) if result.returncode == 0 else None
+        return answer if isinstance(answer, dict) else None
+    except (ValueError, OSError, subprocess.SubprocessError):
+        return None
+
+
+def write(path, document, mode=0o644):
+    """Replace PATH as a whole and put it on disk before going on: a crash may follow at once."""
+    temporary = path.with_suffix(".tmp")
+    with open(temporary, "w") as file:
+        os.fchmod(file.fileno(), mode)
+        file.write(json.dumps(document) + "\n")
+        file.flush()
+        os.fsync(file.fileno())
+    temporary.replace(path)
+    sync_directory()
+
+
+def sync_directory():
+    folder = os.open(STATE, os.O_RDONLY)
+    try:
+        os.fsync(folder)
+    finally:
+        os.close(folder)
+
+
+def read(name):
+    """A state document, or None where there is none. A damaged one raises: it must not look like none."""
+    try:
+        document = json.loads((STATE / name).read_text())
+    except FileNotFoundError:
+        return None
+    if not isinstance(document, dict):
+        raise ValueError(f"{name} is damaged")
+    return document
+
+
+def last_status():
+    try:
+        return read("status.json") or {}
+    except ValueError:
+        return {}
+
+
+def update_status(**changes):
+    write(STATE / "status.json", {**last_status(), **changes})
+
+
+def receipt(**row):
+    path = STATE / "receipts.jsonl"
+    lines = path.read_text().splitlines()[1 - KEEP:] if path.exists() else []
+    temporary = path.with_suffix(".tmp")
+    temporary.write_text("\n".join([*lines, json.dumps(dict(at=now(), **row))]) + "\n")
+    temporary.chmod(0o644)
+    temporary.replace(path)
+
+
+class Locked:
+    """The launch lock, held alone. Launches share it; whoever holds it, the other side does not start."""
+
+    def __enter__(self):
+        self.file = open(STATE / "launch.lock")
+        try:
+            fcntl.flock(self.file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            self.file.close()
+            raise Deferred("launch-active") from None
+        return self.file.fileno()
+
+    def __exit__(self, *_):
+        self.file.close()
+
+
+class Deferred(Exception):
+    """Nothing was changed; the reasons are fixed names, some with a project or tool. VERSIONS changed all the same."""
+
+    def __init__(self, *reasons, versions=None):
+        super().__init__(", ".join(reasons))
+        self.reasons, self.versions = list(reasons), versions or {}
+
+
+class Failed(Deferred):
+    """Something needs the owner."""
+
+
+def window_left():
+    """Seconds left of today's window, or None outside it or once the guest is shutting down."""
+    if STOPPING:
+        return None
+    today = datetime.fromtimestamp(now(), ZONE)
+    left = today.replace(hour=OPENS, minute=0, second=0, microsecond=0).timestamp() + WINDOW - now()
+    return left if 0 < left <= WINDOW else None
+
+
+def unit_state(unit):
+    return call(["systemctl", "show", "-p", "ActiveState", "--value", "--", unit], timeout=30).stdout.strip()
+
+
+def working(unit):
+    """Whether a oneshot service is at work; an answer that is not clearly no counts as yes."""
+    return unit_state(unit) not in ("inactive", "failed")
+
+
+def packages():
+    shown = call(["dpkg-query", "-W", "-f", "${binary:Package}\\t${Version}\\t${db:Status-Status}\\n"], timeout=60)
+    if shown.returncode:
+        raise Failed("dpkg-unreadable")
+    rows = [line.split("\t") for line in shown.stdout.splitlines()]
+    return {row[0]: row[1] for row in rows if len(row) == 3 and row[2] == "installed"}
+
+
+def failed_units():
+    shown = call(["systemctl", "--failed", "--plain", "--no-legend", "--no-pager"], timeout=30)
+    return sorted(line.split()[0] for line in shown.stdout.splitlines() if line.strip())
+
+
+def dpkg_interrupted():
+    """Whether a package is half installed or lacks something it depends on."""
+    audit = call(["dpkg", "--audit"], timeout=60)
+    return bool(audit.returncode or audit.stdout.strip()
+                or call(["apt-get", "-q", "-o", "Debug::NoLocking=1", "check"], timeout=120).returncode)
+
+
+def check_apt(preview=False):
+    """The pinned release, the reviewed effective configuration, and every index signed by Debian.
+
+    PREVIEW judges the configuration as it will be once the owner has activated the installed policy file.
+    """
+    if codename() != CODENAME:
+        raise Failed("wrong-release")
+    added = ["-c", LIBEXEC / DROPIN.name] if preview and not DROPIN.exists() else []
+    shown = call(["apt-config", *added, "dump"], timeout=30).stdout.splitlines()
+    values = {}
+    for line in shown:
+        key, _, value = line.partition(" ")
+        values.setdefault(key.lower(), []).append(value.strip('";'))
+    weakened = any(key.endswith(OPTIONS_OFF) and set(map(str.lower, found)) - {"0", "no", "false", "off"}
+                   or key.endswith(OPTIONS_ON) and set(map(str.lower, found)) - {"1", "yes", "true", "on"}
+                   or "dpkg::options::" in key for key, found in values.items())
+    if weakened or any(values.get(key) != [value] for key, value in PLACES.items()) \
+            or values.get("apt::periodic::enable") != ["0"] \
+            or set(values.get("unattended-upgrade::origins-pattern::", ())) != ORIGINS \
+            or values.get("unattended-upgrade::allowed-origins::") \
+            or any(values.get(f"unattended-upgrade::{name.lower()}") != ["false"] for name in SWITCHED_OFF):
+        raise Failed("apt-policy")
+    # apt reports a source marked trusted=yes exactly like a signed one, so the files themselves are read as well.
+    files = [APT / "sources.list", *(APT / "sources.list.d").glob("*")]
+    if any(SOURCE_OVERRIDE.search(path.read_text()) for path in files if path.exists()):
+        raise Failed("apt-sources")
+    listed = call(["apt-get", "indextargets", "--format", "$(ORIGIN)|$(LABEL)|$(CODENAME)|$(SIGNED_BY)|$(TRUSTED)"], timeout=60)
+    found = {tuple(line.split("|")) for line in listed.stdout.splitlines() if line.strip()}
+    if listed.returncode or not {row[:3] for row in found} >= SOURCES \
+            or any(row[:3] not in SOURCES | UNUSED or row[3:] != (KEYRING, "yes") for row in found):
+        raise Failed("apt-sources")
+
+
+def pending():
+    """Installed packages for which one of the three allowed Debian sources has something newer."""
+    shown = call(["apt-get", "-s", "-o", "Debug::NoLocking=1", "dist-upgrade"], timeout=120)
+    if shown.returncode:
+        raise Failed("apt-unresolvable")
+    return sorted(set(INST.findall(shown.stdout)))
+
+
+def plan():
+    """{package: version} of what an upgrade installs now. Only the three allowed Debian sources, and no removal."""
+    shown = call([*UPGRADE, "-o", "Debug::NoLocking=1", "-s", "upgrade"], timeout=120)
+    if shown.returncode:
+        raise Failed("apt-unresolvable")
+    steps = [line for line in shown.stdout.splitlines() if line.startswith(("Inst ", "Remv ", "Purg "))]
+    found = [STEP.match(line) for line in steps]
+    if not all(step and all(re.match(r"Debian(?:-Security)?:", origin) for origin in step[3].split(", ")) for step in found):
+        raise Failed("apt-plan")
+    return {step[1]: step[2] for step in found}
+
+
+def archives_in(name):
+    folder = STATE / name
+    (folder / "partial").mkdir(parents=True, exist_ok=True)
+    return folder, ("-o", f"Dir::Cache::archives={folder}/")
+
+
+def wanted(count):
+    """{file: SHA-256} of the COUNT archives the plan needs, from the signed package lists."""
+    _, nowhere = archives_in("no-archives")  # apt names only what it does not have
+    # Without ForceHash it prints the old MD5 sum, for compatibility.
+    shown = call([*UPGRADE, *nowhere, "-o", "Debug::NoLocking=1", "-o", "Acquire::ForceHash=SHA256", "--print-uris", "upgrade"],
+                 timeout=120)
+    found = {match[1]: match[2] for match in map(ARCHIVE.fullmatch, shown.stdout.splitlines()) if match}
+    if shown.returncode or len(found) != count:
+        raise Deferred("archives-unknown")
+    return found
+
+
+def is_complete(path, expected):
+    """apt itself is content with the right size."""
+    try:
+        with open(path, "rb") as file:
+            return hashlib.file_digest(file, "sha256").hexdigest() == expected
+    except OSError:
+        return False
+
+
+def fetch(files, seconds):
+    """Download FILES, or raise Deferred. Stopping this in the middle is harmless."""
+    folder, there = archives_in("archives")
+    for path in folder.iterdir():
+        if path.is_file() and not (path.name in files and is_complete(path, files[path.name])):
+            path.unlink()
+    try:
+        done = call([*UPGRADE, *there, "--download-only", "upgrade"], timeout=max(1, seconds))
+    except subprocess.TimeoutExpired:
+        raise Deferred("download-late") from None
+    if done.returncode:
+        raise Deferred("download-failed")
+
+
+def changes(before):
+    after = packages()
+    return {name: [before.get(name), version] for name, version in after.items() if before.get(name) != version}
+
+
+def rest(seconds):
+    time.sleep(seconds)
+
+
+def idle():
+    """Raise Deferred unless nothing is in use. The hourly timers' own short commands get a moment to end."""
+    for attempt in range(3):
+        if attempt:
+            rest(20)
+        answer = ask("ducklab-maintenance-check", "quiescent", timeout=300)
+        if answer is None or not isinstance(answer.get("busy"), list):
+            raise Deferred("check-unavailable")
+        if not answer["busy"]:
+            return
+    raise Deferred(*map(str, answer["busy"]))
+
+
+def facts():
+    answer = ask("ducklab-maintenance-check", "facts", timeout=900)
+    if answer is None or not isinstance(answer.get("problems"), list) or not isinstance(answer.get("facts"), dict):
+        raise Deferred("check-unavailable")
+    return answer
+
+
+def check_recovery(request):
+    """The workstation holds a recent image of this very guest. Told by root there, judged here once more."""
+    target, taken = request.get("target"), request.get("taken")
+    if not target or not taken:
+        raise Deferred("no-recovery-image")
+    try:
+        if guest_id() != target:
+            raise Deferred("recovery-wrong-guest")
+    except OSError:
+        raise Deferred("recovery-wrong-guest") from None
+    if not 0 <= now() - taken <= RECOVERY_SECONDS:
+        raise Deferred("recovery-stale")
+
+
+def nothing_volatile():
+    try:
+        found = volatile_files()
+    except (OSError, ValueError):
+        raise Deferred("volatile-unknown") from None
+    if found:
+        raise Deferred("volatile-files")
+
+
+def no_other_updater():
+    if working("apt-daily.service") or working("apt-daily-upgrade.service"):
+        raise Deferred("apt-busy")
+
+
+def reboot_needed(changed=()):
+    running, newest = kernels()
+    return REBOOT_REQUIRED.exists() or running != newest or restarts(changed)
+
+
+def restarts(names):
+    return any(RESTART.fullmatch(name.partition(":")[0]) for name in names)
+
+
+def restart_owed():
+    """Whether an earlier run left a restart to do and nobody has restarted the guest since."""
+    status = last_status()
+    return bool(status.get("reboot_pending")) and status.get("reboot_boot") == boot_id()
+
+
+def open_hold(run, phase, baseline):
+    """Written before the change it covers. BASELINE is what must be the same once this is over."""
+    hold = dict(run=run, at=now(), phase=phase, boot=boot_id(), **baseline)
+    write(STATE / "hold.json", hold)
+    return hold
+
+
+def qualify(hold, accept, repaired):
+    """What still keeps HOLD in place. Empty only when every check finished and passed."""
+    wrong = []
+    if dpkg_interrupted():
+        return ["dpkg-interrupted"]  # nothing else means much until this is repaired
+    if hold.get("phase") == "packages" and not repaired:
+        wrong.append("transaction-failed")  # it never reported success, whatever dpkg says now
+    if hold.get("phase") == "rebooting":
+        running, newest = kernels()
+        wrong += ["not-rebooted"] * (boot_id() == hold.get("boot")) + ["old-kernel"] * (running != newest)
+    if not accept:
+        wrong += [f"package-removed:{name}" for name in sorted(set(hold.get("packages", ())) - set(packages()))]
+    wrong += [f"unit-failed:{unit}" for unit in failed_units() if unit not in hold.get("failed", ())]
+    wrong += [f"inactive:{unit}" for unit in ("ssh.service", f"user@{account()[0]}.service") if unit_state(unit) != "active"]
+    if not LINGER.exists():
+        wrong.append("linger")
+    try:
+        answer = facts()
+    except Deferred as error:
+        return [*wrong, *error.reasons]
+    wrong += map(str, answer["problems"])
+    before, after = hold.get("facts") or {}, answer["facts"]
+    if not accept:
+        old, new = before.get("projects", {}), after.get("projects", {})
+        wrong += [f"project-changed:{name}" for name in sorted(old.keys() | new.keys())
+                  if old.get(name) != new.get(name) and f"git:{name}" not in wrong]
+        if before.get("timers") != after.get("timers"):
+            wrong.append("timers-changed")
+    return wrong
+
+
+def close_hold(hold, accept=False, repaired=False):
+    """Remove HOLD if the guest qualifies; the reasons it stays otherwise.
+
+    A guest that qualifies but still needs its restart keeps the hold: only the reason changes, to restart-owed.
+    """
+    # With or without a manifest: a switch may be half done. This fails while an earlier activation is still at work.
+    recovered = ask("ducklab-tools", "recover", timeout=120)
+    wrong = ["tools-recovery"] * (recovered is None) + qualify(hold, accept, repaired)
+    if not wrong:
+        restarted = hold.get("phase") == "rebooting"
+        before, after = hold.get("packages") or {}, packages()
+        changed = [name for name in after if before.get(name) != after[name]] if boot_id() == hold.get("boot") else []
+        needed = reboot_needed(changed) or restart_owed()
+        if needed:
+            wrong = ["restart-owed"]
+            write(STATE / "hold.json", dict(hold, phase="restart-owed"))
+        update_status(verified_at=now(), problems=wrong, reboot_pending=needed, **({"rebooted_at": now()} if restarted else {}))
+        if needed:
+            return wrong
+        receipt(run=hold.get("run"), event="verified", rebooted=restarted, accepted=accept, repaired=repaired)
+        (STATE / "hold.json").unlink()
+        sync_directory()
+    else:
+        update_status(problems=wrong)
+        receipt(run=hold.get("run"), event="not-verified", problems=wrong)
+    return wrong
+
+
+def take_request():
+    path = STATE / "request.json"
+    request = read("request.json")
+    if request is None:
+        raise ValueError("nothing was requested; use start")
+    path.unlink()
+    if not 0 <= now() - request["at"] <= 120:
+        raise ValueError("the request is too old")
+    return request
+
+
+def paused():
+    pause = read("pause.json")
+    return pause is not None and now() < pause["until"]
+
+
+def install(lock):
+    """The transaction: only from the archives on disk, without a deadline. Its exit status.
+
+    It inherits the launch lock, so launches stay out until it ends even if this process does not live that long.
+    A shutdown of the guest waits for this process, as far as systemd's own limit for a shutdown allows.
+    """
+    _, there = archives_in("archives")
+    before = signal.signal(signal.SIGTERM, lambda *_: STOPPING.append(True))
+    try:
+        result = call([*UPGRADE, *there, "--no-download", "-o", "Dpkg::Options::=--force-confdef",
+                       "-o", "Dpkg::Options::=--force-confold", "upgrade"], pass_fds=[lock], merge=True)
+    finally:
+        signal.signal(signal.SIGTERM, before)
+    print(result.stdout, flush=True)
+    return result.returncode
+
+
+def packages_stage(run, lock, left, baseline):
+    """Install what the allowed Debian sources offer. Returns (versions changed, what still stays behind)."""
+    updated = call(["apt-get", "-q", "-o", "APT::Update::Error-Mode=any", "update"], timeout=600)
+    if updated.returncode:
+        raise Deferred("apt-update")
+    check_apt()  # what was just fetched, not only what was there before
+    offered = plan()
+    if not offered:
+        return {}, pending()
+    # Together with its restart or not at all: an update left waiting for one keeps development parked.
+    needed = PACKAGE_SECONDS + (REBOOT_SECONDS if restarts(offered) else 0)
+    if left() < needed:
+        raise Deferred("insufficient-time")
+    files = wanted(len(offered))
+    fetch(files, left() - needed)
+    idle()  # something unmanaged may have started meanwhile
+    no_other_updater()
+    if restarts(offered):
+        nothing_volatile()
+    if plan() != offered:
+        raise Deferred("plan-changed")
+    if not all(is_complete(STATE / "archives" / name, expected) for name, expected in files.items()):
+        raise Deferred("archives-incomplete")
+    if left() < needed:  # last, so nothing slow follows it
+        raise Deferred("insufficient-time")
+    hold = open_hold(run, "packages", baseline)
+    if install(lock):
+        try:
+            versions = changes(baseline["packages"])
+        except Failed:
+            versions = {}
+        raise Failed("transaction-failed", versions=versions)  # the hold stays as it is
+    write(STATE / "hold.json", dict(hold, phase="installed"))
+    return changes(baseline["packages"]), pending()
+
+
+def tools_stage(run, baseline):
+    """Activate exactly what the owner's manifest approves, as the ordinary user, who owns those tools."""
+    manifest = ETC / "tools.json"
+    if not manifest.exists():
+        return []
+    if read("hold.json") is None:
+        open_hold(run, "tools", baseline)
+    answer = ask("ducklab-tools", "activate", manifest, timeout=TOOLS_SECONDS - 60)
+    if answer is None or not isinstance(answer.get("tools"), list):
+        return [dict(name="tools", outcome="failed", reason="no-answer")]
+    return answer["tools"]
+
+
+def maintain(request, lock):
+    """One run with the launch lock held; its result as status fields."""
+    began, run, preflight = now(), request["run"], request["mode"] == "preflight"
+
+    def left():
+        return window_left() or 0
+
+    if paused():
+        raise Deferred("paused")
+    wrong, hold = [], read("hold.json")
+    if hold is not None:
+        if preflight:
+            raise Failed("recovery-hold")
+        wrong = close_hold(hold)  # changes nothing else, so it needs neither the window nor an image
+        if wrong and wrong != ["restart-owed"]:
+            raise Failed(*wrong)
+    check_recovery(request)
+    if not preflight:  # a run by hand has the same hour as the timer
+        if window_left() is None:
+            raise Deferred("outside-window")
+        if left() < PACKAGE_SECONDS:
+            raise Deferred("insufficient-time")
+    check_apt(preview=preflight)
+    no_other_updater()
+    if dpkg_interrupted():
+        raise Failed("dpkg-interrupted")
+    if free_bytes() < FREE_BYTES:
+        raise Failed("disk-space")
+    idle()
+    answer = facts()
+    if answer["problems"]:
+        raise Deferred(*map(str, answer["problems"]))
+    if preflight or wrong:
+        nothing_volatile()
+    if preflight:
+        write(STATE / "preflight-passed", dict(at=now()))
+        return dict(outcome="ready", reasons=[])
+    if wrong:  # the restart an earlier night could not fit comes before anything new
+        return dict(outcome="unchanged", reasons=[], reboot_pending=True, reboot_due=left() >= REBOOT_SECONDS)
+    baseline = dict(packages=packages(), failed=failed_units(), facts=answer["facts"])
+    changed, remaining = packages_stage(run, lock, left, baseline)
+    needed = reboot_needed(changed) or restart_owed()
+    reserve = REBOOT_SECONDS if needed else 0
+    tools = []
+    if datetime.fromtimestamp(began, ZONE).weekday() == SUNDAY:
+        if left() >= TOOLS_SECONDS + reserve:
+            tools = tools_stage(run, baseline)
+        else:
+            tools = [dict(name="tools", outcome="held", reason="insufficient-time")]
+        if left() >= RETENTION_SECONDS + reserve:  # reads only; removal still takes an approved plan
+            retention()
+    activated = sum(row.get("outcome") == "activated" for row in tools)
+    window = window_left()
+    return dict(outcome="changed" if changed or activated else "unchanged", reasons=[], packages=len(changed),
+                versions=changed, tools=tools, remaining=remaining, reboot_pending=needed,
+                reboot_due=needed and window is not None and window >= REBOOT_SECONDS)
+
+
+def retention():
+    uid, home = account()
+    try:
+        shown = call(["runuser", "-u", USER, "--", "env", "-i", f"HOME={home}", "PATH=/usr/bin:/bin", "/usr/bin/python3", "-I",
+                      LIBEXEC / "ducklab-maintain", "retention", "audit", "--totals", "--max-seconds", "240"],
+                     timeout=RETENTION_SECONDS - 30)
+        print(shown.stdout, flush=True)
+    except subprocess.TimeoutExpired:
+        print("retention audit did not finish in time", flush=True)
+
+
+def run():
+    request, earlier = take_request(), last_status()
+    STOPPING.clear()
+    if request["mode"] == "preflight":
+        (STATE / "preflight-passed").unlink(missing_ok=True)
+    update_status(run=request["run"], mode=request["mode"], state="running", outcome=None, reasons=[], problems=[],
+                  started_at=now(), finished_at=None, packages=0, tools=[], reboot_due=False)
+    try:
+        with Locked() as lock:
+            result = maintain(request, lock)
+    except Deferred as error:
+        result = dict(outcome="failed" if isinstance(error, Failed) else "deferred", reasons=error.reasons,
+                      packages=len(error.versions), versions=error.versions)
+    except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError) as error:
+        result = dict(outcome="failed", reasons=[f"error:{type(error).__name__}"])
+    owed = restart_owed()
+    result.setdefault("reboot_pending", owed)
+    since = (owed and earlier.get("reboot_since") or now()) if result["reboot_pending"] else None
+    versions = result.pop("versions", {})
+    receipt(run=request["run"], event="run", mode=request["mode"], versions=versions, **result)
+    update_status(state="finished", finished_at=now(), reboot_since=since, reboot_boot=boot_id(), **result)
+    print(json.dumps(result), flush=True)
+    return 0
+
+
+def start(mode, run_id, host_time, target, taken):
+    if abs(now() - host_time) > 120:
+        raise Deferred("clock-skew")
+    if working(SERVICE):
+        raise Deferred("already-running")
+    write(STATE / "request.json", dict(run=run_id, mode=mode, at=now(), target=target, taken=taken), 0o600)
+    started = call(["systemctl", "start", "--no-block", SERVICE], timeout=60)
+    if started.returncode:
+        (STATE / "request.json").unlink(missing_ok=True)
+        raise Failed("service-start")
+    return 0
+
+
+def reboot(run_id):
+    """Restart now, if this run said one is due and every condition still holds."""
+    status = last_status()
+    if status.get("run") != run_id or status.get("state") != "finished" or not status.get("reboot_due"):
+        raise Deferred("not-due")
+    if working(SERVICE):
+        raise Deferred("already-running")
+    with Locked():
+        if paused():
+            raise Deferred("paused")
+        no_other_updater()
+        if dpkg_interrupted():
+            raise Failed("dpkg-interrupted")
+        idle()
+        hold = read("hold.json")
+        nothing_volatile()  # with launches locked out, so nothing managed can add to it any more
+        if hold is None:
+            answer = facts()
+            if answer["problems"]:
+                raise Deferred(*map(str, answer["problems"]))
+            hold = dict(packages=packages(), failed=failed_units(), facts=answer["facts"])
+        if (window_left() or 0) < REBOOT_SECONDS:  # last, so nothing slow follows it
+            raise Deferred("insufficient-time")
+        open_hold(run_id, "rebooting", {name: hold.get(name) for name in ("packages", "failed", "facts")})
+        update_status(reboot_due=False)
+        if call(["systemctl", "reboot"], timeout=60).returncode:
+            raise Failed("reboot-refused")
+    return 0
+
+
+def verify(run_id, accept, repaired):
+    if working(SERVICE):
+        raise Deferred("already-running")
+    with Locked():
+        hold = read("hold.json")
+        if hold is None:
+            return 0
+        if run_id and hold.get("run") != run_id:
+            raise Failed("another-run")
+        if wrong := close_hold(hold, accept, repaired):
+            raise Failed(*wrong)
+    return 0
+
+
+def main(arguments):
+    os.umask(0o022)
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    commands = parser.add_subparsers(dest="action", required=True)
+    starting = commands.add_parser("start", help="ask the service for one run (the workstation does, under its lease)")
+    starting.add_argument("mode", choices=("scheduled", "manual", "preflight"))
+    starting.add_argument("--recovery-target")
+    starting.add_argument("--recovery-at", type=float)
+    starting.add_argument("--host-time", type=float, required=True)
+    commands.add_parser("run", help="the service's own command")
+    commands.add_parser("status", help="the last run, the hold and the boot, as JSON")
+    rebooting = commands.add_parser("reboot", help="restart now if the named run said so and it is still safe")
+    verifying = commands.add_parser("verify", help="check the guest and, only if it passes, remove the recovery hold")
+    verifying.add_argument("--accept", action="store_true", help="the owner has reviewed changed projects, timers and "
+                                                                 "removed packages; every other check still applies")
+    verifying.add_argument("--repaired", action="store_true", help="the owner has finished or undone a package "
+                                                                   "transaction that failed; every other check still applies")
+    for command, required in ((starting, True), (rebooting, True), (verifying, False)):
+        command.add_argument("--run", required=required, dest="run_id")
+    pausing = commands.add_parser("pause", help="defer every run for this many hours")
+    pausing.add_argument("hours", type=int, choices=range(1, 24 * 30 + 1), metavar="1-720")
+    commands.add_parser("resume", help="end a pause")
+    commands.add_parser("volatile", help="list the files a restart would lose; changes nothing")
+    args = parser.parse_args(arguments)
+    if getattr(args, "run_id", None) and not RUN.fullmatch(args.run_id):
+        raise ValueError("a run ID is 12 hexadecimal digits")
+    require_root()
+    try:
+        if args.action == "start":
+            return start(args.mode, args.run_id, args.host_time, args.recovery_target, args.recovery_at)
+        if args.action == "run":
+            return run()
+        if args.action == "reboot":
+            return reboot(args.run_id)
+        if args.action == "verify":
+            return verify(args.run_id, args.accept, args.repaired)
+    except Deferred as error:
+        print(json.dumps(dict(failed=isinstance(error, Failed), reasons=error.reasons)))
+        return 1 if isinstance(error, Failed) else 75
+    if args.action == "status":
+        print(json.dumps(dict(last_status(), active=working(SERVICE), hold=(STATE / "hold.json").exists(), boot=boot_id())))
+    elif args.action == "volatile":
+        print("\n".join(map(repr, map(str, volatile_files()))) or "nothing")
+    elif args.action == "pause":
+        write(STATE / "pause.json", dict(until=now() + timedelta(hours=args.hours).total_seconds()))
+    else:
+        (STATE / "pause.json").unlink(missing_ok=True)
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError) as error:
+        print(f"Ducklab: {error}", file=sys.stderr)
+        sys.exit(2)

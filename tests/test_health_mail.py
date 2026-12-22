@@ -28,6 +28,11 @@ class HealthMailTest(unittest.TestCase):
                            f'printf "%s\\n" "$@" > "{self.root}/relay.args"; cat > "{self.outbox}/$(ls "{self.outbox}" | wc -l)"')
         self.settings()
         self.reply({})
+        installed = '"/usr/local/libexec/ducklab/ducklab-backup-lease"'
+        self.assertTrue(installed in MAIL.read_text())
+        self.program = self.root / "ducklab-health-mail"
+        self.program.write_text(MAIL.read_text().replace(installed, f'"{self.stubs}/ducklab-backup-lease"'))
+        self.program.chmod(0o755)
 
     def stub(self, name, script):
         (self.stubs / name).write_text(f"#!/bin/sh\n{script}\n")
@@ -46,9 +51,14 @@ class HealthMailTest(unittest.TestCase):
         (self.root / "reply").write_text(text)
         (self.root / "ssh.exit").write_text(str(status))
 
+    def lease(self, **changes):
+        """Install the workstation's own lease, answering with these values."""
+        document = dict(schema="ducklab.lease.v1", deferred=0, owner_action=False, interrupted=[])
+        self.stub("ducklab-backup-lease", f"[ \"$*\" = status ] && echo '{json.dumps({**document, **changes})}'")
+
     def run_mail(self, *args):
         env = dict(os.environ, HOME=str(self.home), PATH=f"{self.stubs}:{os.environ['PATH']}")
-        return subprocess.run([str(MAIL), *(args or ["check"])], env=env, capture_output=True, text=True, timeout=30)
+        return subprocess.run([str(self.program), *(args or ["check"])], env=env, capture_output=True, text=True, timeout=30)
 
     def sent(self):
         return [path.read_text() for path in sorted(self.outbox.iterdir())]
@@ -121,6 +131,51 @@ class HealthMailTest(unittest.TestCase):
                 self.assertEqual(result.returncode, 1)
                 self.assertNotIn("SECRET", result.stdout + result.stderr + "".join(self.sent()))
 
+    def test_each_nights_update_is_news_but_a_healthy_unchanged_night_is_not(self):
+        for hours, conditions, mails in ((0, {"maintenance-updated": 3, "maintenance-rebooted": 1}, 1),
+                                         (1, {"maintenance-updated": 3, "maintenance-rebooted": 1}, 1),
+                                         (11, {}, 1), (12, {"maintenance-updated": 3}, 2), (24, {}, 2), (24, {}, 2)):
+            if hours:
+                self.forget_time(hours * 3600)
+            self.reply(conditions)
+            self.assertEqual(self.run_mail().returncode, 0)
+            self.assertEqual(len(self.sent()), mails)
+        self.assertIn("maintenance-updated (3)", self.sent()[0])
+
+    def test_a_check_only_once_a_night_still_reports_every_night(self):
+        for mails in (1, 2, 3):  # nobody logged in: only the maintenance unit runs the check
+            self.reply({"maintenance-updated": 1})
+            self.run_mail()
+            self.assertEqual(len(self.sent()), mails)
+            self.forget_time(24 * 3600)
+
+    def test_a_change_first_seen_in_the_morning_is_not_repeated_by_later_checks(self):
+        for _ in range(12):
+            self.reply({"maintenance-updated": 1})
+            self.run_mail()
+            self.forget_time(3500)
+        self.assertEqual(len(self.sent()), 1)
+
+    def test_the_workstations_own_side_is_reported_even_without_the_guest(self):
+        self.lease()
+        self.run_mail()
+        self.lease(deferred=2)
+        self.run_mail()
+        self.assertEqual(self.sent(), [], "a night or two without maintenance is normal")
+        self.raw("", 255)
+        self.lease(deferred=3, interrupted=["maintenance"], owner_action=True)
+        for _ in range(2):
+            self.run_mail()
+        message, = self.sent()
+        for line in ("maintenance-deferred (3)", "maintenance-blocked (1)", "maintenance-attention (1)"):
+            self.assertIn(line, message)
+        self.stub("ducklab-backup-lease", "echo SECRET")
+        self.assertNotIn("SECRET", self.run_mail().stdout)
+
+    def test_the_guest_cannot_speak_for_the_workstation(self):
+        self.reply({"maintenance-blocked": 1})
+        self.assertEqual(self.run_mail().returncode, 1)
+
     def test_the_guest_and_the_workstation_share_one_vocabulary(self):
         self.addCleanup(setattr, sys, "dont_write_bytecode", sys.dont_write_bytecode)
         sys.dont_write_bytecode = True
@@ -130,7 +185,7 @@ class HealthMailTest(unittest.TestCase):
             module = module_from_spec(spec_from_loader(loader.name, loader))
             loader.exec_module(module)
             modules.append(module)
-        self.assertEqual(set(modules[0].MEANING) - {modules[0].UNREACHABLE}, set(modules[1].CONDITIONS))
+        self.assertEqual(set(modules[0].MEANING) - modules[0].LOCAL, set(modules[1].CONDITIONS))
 
     def test_the_ssh_call_is_fixed_and_noninteractive(self):
         self.run_mail()

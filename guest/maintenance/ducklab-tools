@@ -1,0 +1,305 @@
+#!/usr/bin/env python3
+"""Activate owner-approved versions of the tools in ~/.local/bin, as the ducklab account, which owns them.
+
+The manifest names each tool's exact version and the SHA-256 of every file; the files wait in
+~/incoming/ducklab-tools/NAME-VERSION. Nothing is downloaded and no agent session is started: a tool qualifies by
+starting and naming its version. The replaced version is kept. An interrupted switch is undone by the next run, which
+fails unless the files it leaves are exactly the earlier ones.
+
+One lock keeps every use of this program apart, so recovery waits for no one but refuses while an activation that
+outlived its caller is still at work. Maintenance runs it under its own launch lock; run by hand, it takes that lock.
+Go and the engineering skills are never activated here: Go is pinned in repositories, and skills change policy.
+Guide: docs/scheduled-maintenance.md, Tools.
+"""
+
+import argparse
+import fcntl
+import hashlib
+from importlib.machinery import SourceFileLoader
+from importlib.util import module_from_spec, spec_from_loader
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+
+SCHEMA = "ducklab.tools.v1"
+FIELDS = {"name", "version", "approval", "acceptance", "files"}
+# The program that names the version first; codex-resources/ holds any number of files.
+FILES = {"claude": ("claude",), "codex": ("codex", "codex-code-mode-host"), "herdr": ("herdr",), "glow": ("glow",)}
+FOLDERS = {"codex": "codex-resources"}
+HELD = {"go": "repository-pin", "skills": "needs-review"}
+# Starting says nothing about how these behave with their account and model, or in a managed pane; the owner
+# accepts that separately.
+ACCEPTED = {"claude", "codex", "herdr"}
+VERSION = re.compile(r"\d+(?:\.\d+){1,3}")
+FAILURES = (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError)
+
+
+def load_health():
+    sys.dont_write_bytecode = True
+    loader = SourceFileLoader("ducklab_health", str(Path(__file__).resolve().parent / "ducklab-health"))
+    module = module_from_spec(spec_from_loader(loader.name, loader))
+    loader.exec_module(module)
+    return module
+
+
+health = load_health()
+BIN = health.HOME / ".local/bin"
+KEPT = health.STATE / "tools"
+STAGED = health.HOME / "incoming/ducklab-tools"
+PENDING = KEPT / "pending.json"  # a switch in progress: what to put back, and from where
+MAINTENANCE = Path("/var/lib/ducklab-maintenance")
+
+
+class Held(Exception):
+    """Why a tool stays as it is."""
+
+
+def digest(path):
+    if path.is_symlink() or not path.is_file():
+        raise ValueError("not a regular file")
+    with path.open("rb") as file:
+        return hashlib.file_digest(file, "sha256").hexdigest()
+
+
+def reported(program):
+    """The version PROGRAM names for itself, or None if it does not start."""
+    try:
+        result = subprocess.run([str(program), "--version"], cwd=health.HOME, stdin=subprocess.DEVNULL, capture_output=True,
+                                text=True, errors="replace", timeout=60)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    found = VERSION.search(result.stdout)
+    return found[0] if found and result.returncode == 0 else None
+
+
+def numbers(version):
+    return tuple(map(int, version.split(".")))
+
+
+def in_use(name):
+    names = set(FILES[name])
+    return any(process.name in names or process.argv and Path(process.argv[0]).name in names
+               for process in health.processes().values())
+
+
+def write(path, document):
+    temporary = path.with_suffix(".tmp")
+    with temporary.open("w") as file:
+        json.dump(document, file)
+        file.flush()
+        os.fsync(file.fileno())
+    temporary.replace(path)
+
+
+def discard(path):
+    if path.is_dir() and not path.is_symlink():
+        shutil.rmtree(path)
+    else:
+        path.unlink(missing_ok=True)
+
+
+def fingerprint(path):
+    """What PATH is, whole folders included; it tells one version of an entry from another."""
+    if path.is_symlink():
+        return f"link {os.readlink(path)}"
+    if path.is_dir():
+        return {item.name: fingerprint(item) for item in sorted(path.iterdir())}
+    return f"{path.stat().st_mode & 0o777:o} {digest(path)}"
+
+
+def present(folder, entries):
+    return {entry: fingerprint(folder / entry) for entry in entries if os.path.lexists(folder / entry)}
+
+
+def restore(record):
+    """Put back what a switch replaced, and prove it. Safe to repeat from any point of the switch."""
+    kept = KEPT / record["kept"]
+    for entry in record["entries"]:
+        if os.path.lexists(kept / entry):
+            discard(BIN / entry)
+            (kept / entry).rename(BIN / entry)
+        elif entry not in record["had"]:
+            discard(BIN / entry)
+    if present(BIN, record["entries"]) != record["had"]:
+        raise ValueError(f"{record['name']} is not what it was before the switch")
+
+
+def check(entry):
+    """The entry's files by path, after every condition that needs no staged copy; raises Held otherwise."""
+    name, files = entry["name"], entry["files"]
+    if name in HELD:
+        raise Held(HELD[name])
+    if name not in FILES:
+        raise Held("unknown-tool")
+    folder = FOLDERS.get(name)
+    others = set(files) - set(FILES[name])
+    if not set(files) >= set(FILES[name]) or any(
+            folder is None or not path.startswith(f"{folder}/") or {"", ".", ".."} & set(path.split("/")) for path in others):
+        raise Held("unexpected-files")
+    if not VERSION.fullmatch(entry["version"]):
+        raise Held("version")
+    if not entry["approval"]:
+        raise Held("not-approved")
+    if name in ACCEPTED and not entry["acceptance"]:
+        raise Held("needs-acceptance")
+    return files
+
+
+def is_current(files):
+    try:
+        return all(digest(BIN / path) == value for path, value in files.items())
+    except (OSError, ValueError):
+        return False
+
+
+def copy_staged(entry, files):
+    """A private copy of the staged files, checked after copying, so what was checked is what is activated."""
+    source, copy = STAGED / f"{entry['name']}-{entry['version']}", KEPT / "new"
+    if not source.is_dir():
+        raise Held("not-staged")
+    discard(copy)
+    for path in files:
+        (copy / path).parent.mkdir(parents=True, exist_ok=True)
+        try:
+            shutil.copy(source / path, copy / path, follow_symlinks=False)
+            if digest(copy / path) != files[path]:
+                raise Held("digest")
+        except (OSError, ValueError):
+            raise Held("not-staged") from None
+    for program in FILES[entry["name"]]:
+        (copy / program).chmod(0o755)
+    return copy
+
+
+def activate(entry):
+    """(outcome, reason) for one manifest entry."""
+    files = check(entry)
+    name, version, main = entry["name"], entry["version"], FILES[entry["name"]][0]
+    if is_current(files):
+        return "current", ""
+    installed = reported(BIN / main)
+    if installed and numbers(installed) > numbers(version):
+        raise Held("newer-installed")
+    copy = copy_staged(entry, files)
+    if reported(copy / main) != version:
+        return "failed", "does-not-start"
+    if in_use(name):
+        raise Held("in-use")
+    entries = sorted({path.split("/")[0] for path in files})
+    kept, previous, receipt = KEPT / "replaced", KEPT / "previous" / name, KEPT / f"{name}.json"
+    discard(kept)
+    kept.mkdir()
+    record = dict(name=name, entries=entries, had=present(BIN, entries), kept=kept.name)
+    write(PENDING, record)
+    for item in entries:
+        if item in record["had"]:
+            (BIN / item).rename(kept / item)
+        (copy / item).rename(BIN / item)
+    if reported(BIN / main) != version:
+        restore(record)
+        PENDING.unlink()
+        return "rolled-back", "does-not-start"  # and the way back to the version before that one is untouched
+    receipt.unlink(missing_ok=True)  # from here on it would name files that are about to be replaced
+    discard(previous)
+    PENDING.unlink()  # done; stopped after this, the new version stays, without a way back
+    previous.parent.mkdir(exist_ok=True)
+    kept.rename(previous)
+    write(receipt, dict(record, kept=f"previous/{name}"))
+    return "activated", ""
+
+
+def recover():
+    """Undo a switch that never finished."""
+    if not PENDING.exists():
+        return []
+    record = json.loads(PENDING.read_text())
+    restore(record)
+    PENDING.unlink()
+    return [dict(name=record["name"], outcome="rolled-back", reason="interrupted")]
+
+
+def activate_all(manifest):
+    document = json.loads(manifest.read_text())
+    if not isinstance(document, dict) or document.get("schema") != SCHEMA or not isinstance(document.get("tools"), list) \
+            or not all(isinstance(entry, dict) and set(entry) == FIELDS and isinstance(entry["files"], dict)
+                       and all(isinstance(entry[field], str) for field in FIELDS - {"files"}) for entry in document["tools"]):
+        raise ValueError(f"the manifest must be a {SCHEMA} document")
+    rows = recover()
+    for entry in document["tools"]:
+        try:
+            outcome, reason = activate(entry)
+        except Held as error:
+            outcome, reason = "held", str(error)
+        except FAILURES as error:
+            rows += recover()  # whatever was half done
+            outcome, reason = "failed", type(error).__name__
+        rows.append(dict(name=entry["name"], version=entry["version"], outcome=outcome, reason=reason))
+    discard(KEPT / "new")
+    return rows
+
+
+def rollback(name):
+    rows, receipt = recover(), KEPT / f"{name}.json"
+    if in_use(name):
+        raise ValueError(f"{name} is running")
+    if not receipt.exists():
+        raise ValueError(f"no earlier version of {name} is kept")
+    record = json.loads(receipt.read_text())
+    if present(KEPT / record["kept"], record["entries"]) != record["had"]:
+        raise ValueError(f"the kept version of {name} is not complete; nothing was changed")
+    write(PENDING, record)
+    receipt.unlink()  # it can be used once
+    restore(record)
+    PENDING.unlink()
+    return [*rows, dict(name=name, outcome="rolled-back", reason="requested")]
+
+
+def take_locks(action):
+    """Keep launches, maintenance and every other use of this program out for as long as the returned files are open."""
+    own, launch = (KEPT / "lock").open("a"), (MAINTENANCE / "launch.lock").open()
+    try:
+        fcntl.flock(own, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        raise ValueError("another ducklab-tools is still at work") from None
+    try:
+        fcntl.flock(launch, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        if action != "rollback":
+            try:
+                fcntl.flock(launch, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return own, launch  # held alone, by the maintenance run that asks for this
+        raise ValueError("an agent, a logged run or maintenance is running") from None
+    if action != "recover" and (MAINTENANCE / "hold.json").exists():
+        raise ValueError("maintenance left a recovery hold; verify the guest first")
+    return own, launch
+
+
+def main():
+    os.umask(0o022)
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    commands = parser.add_subparsers(dest="action", required=True)
+    commands.add_parser("activate").add_argument("manifest", type=Path)
+    commands.add_parser("recover", help="only undo a switch that never finished")
+    commands.add_parser("rollback").add_argument("name", choices=sorted(FILES))
+    args = parser.parse_args()
+    if os.geteuid() == 0:
+        raise ValueError("run as the ordinary ducklab account")
+    KEPT.mkdir(parents=True, exist_ok=True)
+    locks = take_locks(args.action)  # until this process ends
+    rows = recover() if args.action == "recover" else rollback(args.name) if args.action == "rollback" else \
+        activate_all(args.manifest)
+    print(json.dumps(dict(tools=rows)))
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except FAILURES as error:
+        print(f"Ducklab: {error}", file=sys.stderr)
+        sys.exit(2)

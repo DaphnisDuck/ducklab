@@ -1,0 +1,11 @@
+[Unit]
+Description=Daily Ducklab guest maintenance at 04:00 Central, for the workstation account %i
+
+[Timer]
+OnCalendar=*-*-* 04:00:00 America/Chicago
+AccuracySec=1s
+# A missed night waits for the next one. A late start is refused by the guest as well.
+Persistent=false
+
+[Install]
+WantedBy=timers.target

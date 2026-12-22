@@ -36,14 +36,30 @@ MEANING = {
     "health-stale": "hours since the health timer last recorded",
     "go-cache-limit": "GiB in the Go build cache within the last day, above the 40 GiB limit, even if since cleaned",
     "go-cache-uncleaned": "GiB in the Go build cache, and cleaning it failed or keeps being deferred",
+    "maintenance-updated": "Debian packages updated by the last maintenance",
+    "maintenance-tools": "approved tools updated by the last maintenance",
+    "maintenance-rebooted": "the guest was restarted by maintenance and verified",
+    "maintenance-hold": "hours that a recovery hold has kept agents from starting",
+    "maintenance-owner-action": "maintenance results that need you: failed, incomplete, or a restart overdue",
+    "maintenance-stale": "days since maintenance last ran in the guest",
+    "maintenance-deferred": "maintenance runs in a row that were deferred",
+    "maintenance-blocked": "interrupted backups or maintenance runs that block the other side",
+    "maintenance-attention": "the workstation's last maintenance run or its lease needs you",
     UNREACHABLE: "checks in a row could not get a valid summary from the guest",
 }
+# What only the workstation can know; a guest summary naming one is refused.
+LOCAL = {UNREACHABLE, "maintenance-deferred", "maintenance-blocked", "maintenance-attention"}
+# Something that happened, not a state: the next time is news again, even the following night.
+EVENTS = {"maintenance-updated", "maintenance-tools", "maintenance-rebooted"}
+LEASE = "/usr/local/libexec/ducklab/ducklab-backup-lease"
+FAILED_NIGHTS = 3      # a busy night or two is normal
 ALIAS = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
 ADDRESS = re.compile(r"[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9.-]+")
 UTC = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ")
 SUMMARY_BYTES, SUMMARY_SECONDS, RELAY_SECONDS = 16 * 1024, 300, 60
 FAILED_CHECKS = 3      # a guest that is briefly down or busy is not news
 FORGET = 24 * 3600     # a condition gone for this long is new when it returns
+FORGET_EVENT = 12 * 3600  # since it was first seen; the guest names a change for as long
 
 
 def say(level, text):
@@ -100,9 +116,26 @@ def pull(alias):
             or not UTC.fullmatch(document["captured_at"]) or not isinstance(document["conditions"], dict):
         return None
     for name, value in document["conditions"].items():
-        if name not in MEANING or name == UNREACHABLE or type(value) is not int or not 0 <= value <= 10 ** 6:
+        if name not in MEANING or name in LOCAL or type(value) is not int or not 0 <= value <= 10 ** 6:
             return None
     return document["conditions"]
+
+
+def lease_conditions():
+    """The workstation's side of maintenance, where that is installed. No answer is itself a condition."""
+    if not os.path.exists(LEASE):
+        return {}
+    try:
+        shown = subprocess.run([LEASE, "status"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                               stderr=subprocess.DEVNULL, timeout=30)
+        document = json.loads(shown.stdout)
+        deferred, blocked = int(document["deferred"]), len(document["interrupted"])
+        attention = bool(document["owner_action"])
+    except (OSError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired):
+        return {"maintenance-attention": 1}
+    found = {"maintenance-deferred": deferred if deferred >= FAILED_NIGHTS else 0, "maintenance-blocked": blocked,
+             "maintenance-attention": int(attention)}
+    return {name: value for name, value in found.items() if value}
 
 
 def load_state():
@@ -151,13 +184,18 @@ def check(config):
             say("WARN", f"summary unavailable or invalid, {state['failures']} in a row")
             present = {UNREACHABLE: state["failures"]} if state["failures"] >= FAILED_CHECKS else {}
         else:
-            state["failures"], present = 0, pulled
-            for name in [name for name, row in rows.items() if name not in present and now - row["seen"] > FORGET]:
+            state["failures"], present = 0, dict(pulled)
+        present.update(lease_conditions())
+        if pulled is not None:
+            for name in [name for name, row in rows.items() if now - row["seen"] > (FORGET_EVENT if name in EVENTS else FORGET)
+                         and (name in EVENTS or name not in present)]:
                 del rows[name]
         for name, value in present.items():
-            rows.setdefault(name, dict(mailed=False))["seen"] = now
+            row = rows.setdefault(name, dict(mailed=False, seen=now))
+            if name not in EVENTS:
+                row["seen"] = now
             say("WARN", f"condition={name} value={value} {'known' if rows[name]['mailed'] else 'new'}")
-        if pulled == {}:
+        if pulled is not None and not present:
             say("INFO", "no conditions")
         new, sent = [name for name in present if not rows[name]["mailed"]], True
         if new:
@@ -167,7 +205,7 @@ def check(config):
             sent = send(config, f"Ducklab health: {len(new)} new condition{'s' * (len(new) > 1)}", [
                 "New:", *listed(new), *(["", "Already reported and still present:", *listed(known)] if known else []),
                 "", "Details stay in the guest: ducklab-health report, ducklab-maintain gocache.",
-                "Guide: docs/operations.md, Guest housekeeping. You get one message per condition while it lasts."])
+                "Guide: docs/operations.md, Guest housekeeping; docs/scheduled-maintenance.md. You get one message per condition while it lasts."])
             for name in new:
                 rows[name]["mailed"] = sent  # an unsent condition stays new, so the next check retries it
         save_state(state)

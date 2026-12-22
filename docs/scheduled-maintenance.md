@@ -1,0 +1,278 @@
+# Scheduled maintenance
+
+Nightly Debian updates for the permanent guest, approved tool updates on Sundays, and a restart when one is needed and safe. The repository only provides the parts. Nothing runs until the owner [installs](#install) them.
+
+## What happens
+
+Every night at 04:00 America/Chicago, a system timer on the owner workstation:
+
+1. Takes the **lease** that it shares with the backups. If a backup is running, or one was interrupted, or a named backup unit does not [use the lease](#recovery-image), or no recent recovery image of the guest is recorded, the night is deferred.
+2. Starts one fixed, root-owned service in the guest over the existing owner-admin SSH alias, and waits for it.
+3. Restarts the guest if the guest says that is due and safe, reconnects the approved relay, and has the guest verify itself.
+4. Runs the owner's mail helper once, whether or not anyone is logged in.
+
+In the guest, the service:
+
+| Stage | When | Needs left of the window |
+| --- | --- | --- |
+| Checks: pause, recovery image, window, Debian release, apt configuration and sources, dpkg, disk, all projects parked, guest healthy | every run | 20 min |
+| Debian packages, kernels included | every run | 20 min, or 35 with a kernel or core library, checked again after the download |
+| [Tools](#tools) the owner approved | Sunday | 10 min, plus the restart's 15 if one is due |
+| Retention audit, which [only reads](operations.md#removing-worktrees) | Sunday | 6 min, plus the restart's 15 if one is due |
+| Restart | when a kernel or a core library changed | 15 min |
+
+The window ends at 05:00 for the timer and for a [run by hand](#use) alike: no stage starts without its time, so none starts after it. Maintenance never stops a package transaction that is already running, whatever the time. The hourly health report and Go cache maintenance keep their own schedule.
+
+**Busy means deferred.** Any active or unclosed logged run, agent session, open Agent Output view, orphaned or unreadable process, or check that could not finish defers the night. Nothing is stopped to make room.
+
+**A restart loses nothing.** Files in `/tmp`, `/dev/shm`, `/run/user` and any other memory-backed folder are gone after a restart. If one holds user files, or cannot be read, maintenance neither installs an update that needs a restart nor restarts. It checks once more just before the restart, with launches locked out. It never copies or deletes such a file, since it may be the only copy or a credential. `ducklab-maintenance volatile` lists the names. Whoever owns a file moves it to disk or removes it.
+
+**An owed restart keeps development parked.** If an update needs a restart after all and that no longer fits, the recovery hold stays, with `restart-owed` as its reason, and you are told. The next night restarts first and installs nothing new. You can also restart the guest yourself, then `verify`.
+
+**Packages.** Only Debian `trixie`, `trixie-updates` and `trixie-security`, signed with Debian's archive key, through Debian's own `apt-get`. Any other source, another installed release, or a changed apt policy stops the run until the owner looks. So does any setting or source option that weakens signatures, dates, TLS or dpkg, such as `trusted=yes`. Sources and policy are checked again once the package lists are fresh. Backports may stay configured, but a planned step from them, or a removal, stops the run as `apt-plan`. Old kernels stay. A configuration file you changed is kept, with the new one beside it as `.dpkg-dist`. There is no automatic downgrade: each receipt has the old and new versions, and the VM backup is the way back.
+
+**Nothing slow is left for the transaction**, because it has no deadline. The download comes first and has one. Then every archive must match the SHA-256 in the signed package lists; apt itself only compares the size of one it already has. The plan is made again and must be the same, and the time left is checked last. Only then does `apt-get --no-download --no-remove` install from those files. It cannot fetch: with an archive missing it refuses. `unattended-upgrade` isn't used, because it reports success after a failed download and fetches again inside the transaction.
+
+**A shutdown from outside is another matter.** If the guest is asked to shut down during a transaction, the service waits for it to end and starts nothing after it. systemd forces the shutdown after 30 minutes, and the hypervisor or a power loss can end the guest at once. Debian's `unattended-upgrades.service` coordinates only `unattended-upgrade` itself, so it doesn't help here. In each case the recovery hold stays, as for a [failed transaction](#a-failed-package-transaction).
+
+**No AI.** Maintenance starts no agent session and uses no login. It runs `claude --version` and `codex --version`, and compares the saved model and effort with the approved ones.
+
+## Interlocks
+
+- **Launch lock**, `/var/lib/ducklab-maintenance/launch.lock` in the guest. `ducklab-project log`, the Claude tab and `ducklab-project guard` share it while they run; maintenance takes it alone. Opening the Herdr project checks it once.
+- **Recovery hold**, `hold.json` beside it. It is written before the first change and removed only when the guest [verifies](#recovery). It survives a crash or a restart, and no managed launch starts while it exists.
+- **Lease**, `/var/lib/ducklab-lease` on the workstation. Backups share it, maintenance holds it alone, and whichever comes second does not start. Each holder leaves a marker until it has ended properly, so a killed backup keeps maintenance out, and an unverified guest keeps guest backups out.
+
+An agent started without `guard` is still noticed as a running agent session. But nothing keeps it from starting in the middle of a run, so use `guard`.
+
+## Recovery image
+
+A free lease only says that no backup is running. Before anything changes, there must also be a record that the guest can be restored from an image no older than you allow, at most 192 hours. The record is one file, `/var/lib/ducklab-lease/recovery.json`, that only root writes. It comes from one of two places:
+
+- **The backup itself.** `/etc/ducklab-lease.json` names the one backup that covers the guest, by its exact command and the guest's libvirt UUID. When that command succeeds under the lease, its start time is recorded. As soon as it starts again the old record is dropped, so a failed or interrupted backup leaves none.
+- **You.** `attest` records an image that you verified by hand.
+
+**The units must use the lease.** The record alone doesn't show that the next backup will stay out of the way. So `/etc/ducklab-lease.json` also lists the unit of the guest's backup and that of the workstation's own, and any other that takes the lease. Before every run, by timer, by hand or as a preflight, the lease asks systemd over D-Bus what it has loaded for each. `ExecStart` must be exactly the lease with the listed name, options and command, without an `ExecCondition`, `ExecStartPre` or `ExecStartPost` around it. The unit must not have changed on disk since, and must not be running without the lease. Otherwise nothing starts, and `status` names the unit under `units`. `ExecStop` and `ExecStopPost` are not judged: keep backup work out of them. The check knows only the listed units, so list every one that touches the guest. They must be system units, since only root can take the lease.
+
+The guest compares the UUID with its own and checks the age again. A missing, old, future, damaged or foreign record, or another command or guest, means no maintenance. An unsettled earlier run is still verified, because guest backups wait for that.
+
+**What the command must do.** Its exit status is the only thing maintenance sees. Name it only if status 0 means that every step of the [backup procedure](operations.md#backup-and-recovery) succeeded: `qemu-img check` on the copy, the checksum manifest read back from the destination, and the generation published. If it does less, don't name it. Verify each image yourself instead:
+
+1. In the published generation, `sha256sum -c MANIFEST` passes.
+2. `qemu-img check DISK` on that copy finds no errors, and `qemu-img info --backing-chain DISK` shows no backing file.
+3. The exported definition beside it has the UUID that `virsh -c qemu:///system domuuid VM` prints.
+4. `sudo /usr/local/libexec/ducklab/ducklab-backup-lease attest 2026-12-20T05:30:00+00:00 GEN`, with the time the copy was started.
+
+**Retention.** Your backup rotation stays as it is, with one rule: the generation behind the current record is not removed until a newer one is verified. That needs no extra copies beyond the current and the incoming one. Maintenance itself copies and deletes no image. A checked image is still not a [rehearsed restore](operations.md#backup-and-recovery).
+
+## Install
+
+By the owner, in this order. `COMMIT` is the approved landed commit, `GUEST_ADMIN` the owner-admin SSH alias, `OWNER` the workstation account. Do it at a parked, safe idle point.
+
+1. **Ordinary parts.** In the guest as `ducklab`, from the updated `~/ducklab`; on the workstation, from the same commit. Take the workstation first: an older mail helper refuses a summary with the new conditions.
+
+   ```sh
+   install -m 0755 bin/ducklab-health-mail ~/.local/bin/                                     # workstation
+   install -m 0755 bin/ducklab-project bin/ducklab-health bin/ducklab-maintain ~/.local/bin/ # guest
+   ```
+
+2. **Guest, as root.** The files come from the workstation's own checkout, not from the guest account's:
+
+   ```sh
+   git -C HOST_REPO archive COMMIT bin guest | ssh GUEST_ADMIN 'sudo sh -c "
+     set -e; cd \$(mktemp -d /root/ducklab-maintenance.XXXXXXXX); pwd
+     tar -x --no-same-owner; bin/ducklab-maintenance-install guest install"'
+   ```
+
+   Each time this uses a new private directory and prints its name. Nothing else needs it afterwards. Nothing has changed yet: the service has no timer, and Debian's own updates still run.
+
+3. **Workstation, as root**, from the same commit:
+
+   ```sh
+   git -C HOST_REPO archive COMMIT bin workstation | sudo sh -c '
+     set -e; cd "$(mktemp -d /root/ducklab-maintenance.XXXXXXXX)"; pwd
+     tar -x --no-same-owner; bin/ducklab-maintenance-install workstation install'
+   ```
+
+4. **Private settings**, as `OWNER`. The two relay commands are yours: one that makes sure the approved relay is up, and one that reconnects it after a restart. Each is a list of arguments, or `[]` if the relay does that by itself. They run without a terminal, possibly while you are logged out.
+
+   ```sh
+   install -d -m 0700 ~/.config/ducklab
+   (umask 077; cat > ~/.config/ducklab/maintenance.json) <<'JSON'
+   {"schema": "ducklab.maintenance-host.v1", "admin_alias": "GUEST_ADMIN",
+    "relay_ensure": ["COMMAND", "ARGUMENT"], "relay_restart": ["COMMAND", "ARGUMENT"]}
+   JSON
+   ```
+
+5. **Backups.** Every backup that stops or copies the guest takes the lease, through a drop-in for its own unit. `COMMAND` is that unit's present `ExecStart`, unchanged. Its schedule and timeout stay as they are, so choose a `--wait` that fits inside the timeout. After that wait the backup exits 75 without having started.
+
+   ```ini
+   # systemctl edit UNIT
+   [Service]
+   ExecStart=
+   ExecStart=/usr/local/libexec/ducklab/ducklab-backup-lease backup vm --wait 5400 -- COMMAND
+   ```
+
+   Use another name for each backup. One that neither stops nor copies the guest, such as the workstation's own, adds `--not-guest`: it waits for a live run, but an unresolved one doesn't hold it up. A backup of unrelated data needs nothing.
+
+   Then describe them, as root with mode 0644, in `/etc/ducklab-lease.json`. `backup` is the one that covers the guest, `command` is `COMMAND` as a list of arguments, exactly as in the drop-in, and `target` what `virsh -c qemu:///system domuuid VM` prints. See [Recovery image](#recovery-image) for what the command must guarantee. For the first run, either let that backup run once or `attest` a verified image.
+
+   ```json
+   {"schema": "ducklab.recovery.v1", "backup": "vm", "target": "UUID", "max_age_hours": 180,
+    "command": ["COMMAND", "ARGUMENT"],
+    "units": {"UNIT.service": ["vm", "--wait", "5400", "--", "COMMAND", "ARGUMENT"],
+              "HOST_UNIT.service": ["host", "--not-guest", "--", "HOST_COMMAND"]}}
+   ```
+
+   `units` has every unit that takes the lease, at least the guest's backup and the workstation's own, each with all that follows `ducklab-backup-lease backup` in its drop-in. `ducklab-backup-lease status` then says `ok` for both `recovery` and `units`, or why not.
+
+6. **Prerequisite check.** This takes the same path as the timer and must print one JSON line. If it asks for a password or a passphrase, stop here: maintenance stays inert until that route works unattended.
+
+   ```sh
+   sudo runuser -u OWNER -- ssh -T -o BatchMode=yes GUEST_ADMIN 'sudo -n /usr/local/libexec/ducklab/ducklab-maintenance status'
+   ```
+
+7. **Notification with nobody logged in.** After each run the unit itself runs `ducklab-health-mail check` as `OWNER`, with the same private settings, so it needs no login session. Prove that the relay command works that way. This sends one test message, so check that it arrives:
+
+   ```sh
+   sudo systemd-run --wait --pipe -p User=OWNER /home/OWNER/.local/bin/ducklab-health-mail test
+   ```
+
+   If it only works while you are logged in, for example because it needs your keyring, or if a relay command from step 4 is a user unit, maintenance needs your user manager to be always up: `sudo loginctl enable-linger OWNER`. That is your decision. It also keeps the hourly health check running, which retries a message that the relay refused. Without lingering, a refused message is retried only at your next login or after the next night. Don't go on until one of the two works.
+
+8. **Preflight.** At any hour, with the guest parked. It takes the timer's whole path and makes every check, including the not yet active apt policy, but changes nothing and doesn't touch Debian's own updates. It must exit 0:
+
+   ```sh
+   sudo /usr/local/libexec/ducklab/ducklab-backup-lease maintenance -- runuser -u OWNER -- \
+     /usr/bin/python3 -I /usr/local/libexec/ducklab/ducklab-maintenance-host preflight; echo "exit $?"
+   ```
+
+   `launcher` means that `~/.local/bin/ducklab-project` is not byte for byte the one on a clean canonical `main`, or that it starts commands while maintenance holds the launch lock. Repeat step 1 from the landed commit. Every later run checks this too, so install the launcher whenever it changes on `main`.
+
+9. **Activate**, within a day of that preflight. The timer comes first: until the policy file is active, a night is refused as `apt-policy`, and Debian's own updates still run. The second command hands over, and refuses without a recent preflight. The third ends the separate weekly retention audit, which Sunday now includes.
+
+   ```sh
+   sudo systemctl enable --now ducklab-maintenance@OWNER.timer
+   ssh GUEST_ADMIN 'sudo /usr/local/libexec/ducklab/ducklab-maintenance-install guest activate'
+   ssh GUEST 'systemctl --user disable --now ducklab-retention.timer'
+   systemctl list-timers ducklab-maintenance@OWNER.timer
+   ```
+
+   Read the first night's result in the morning: `journalctl -u ducklab-maintenance@OWNER.service -o cat`.
+
+## Use
+
+```sh
+sudo systemctl start ducklab-maintenance-now@OWNER.service                      # workstation: a run now
+ssh GUEST_ADMIN 'sudo /usr/local/libexec/ducklab/ducklab-maintenance pause 48'  # defer every run for 48 hours (up to 720)
+ssh GUEST_ADMIN 'sudo /usr/local/libexec/ducklab/ducklab-maintenance resume'
+ssh GUEST_ADMIN 'sudo /usr/local/libexec/ducklab/ducklab-maintenance status'
+ssh GUEST_ADMIN 'sudo /usr/local/libexec/ducklab/ducklab-maintenance volatile'  # files a restart would lose
+/usr/local/libexec/ducklab/ducklab-backup-lease status                          # workstation
+```
+
+A run by hand is the timer's run without the timer: the same lease, checks and window. Started at any other hour, it changes nothing. It only verifies a guest that an earlier run left unsettled, and reports `outside-window` in the guest's `status`.
+
+In the guest, `journalctl -u ducklab-maintenance` has the package output, and `/var/lib/ducklab-maintenance/receipts.jsonl` the last 400 results with versions.
+
+**Mail** comes from the existing [health mail](operations.md#health-mail). It reports packages or tools that were updated, a restart, a failure or something left for you, a recovery hold older than an hour, three deferrals in a row, a missing recovery image, a blocked lease, and three days without any run. A night without changes sends nothing. A paused guest keeps being counted as deferred.
+
+## Recovery
+
+The guest verifies when all of this holds:
+
+- dpkg is consistent, no package was removed, and no unit failed that worked before.
+- After a restart, it is a new boot on the newest installed kernel.
+- SSH, the `ducklab` user manager, linger and the same `ducklab-*` timers are active.
+- The relay reaches Debian's host. It is the proxy that apt's own configuration names for that host, and must be a plain HTTP one on the loopback address.
+- The installed `ducklab-project` is the reviewed one and honours the launch lock.
+- No tool switch is half done: `ducklab-tools recover` succeeded.
+- Each project's Git history is complete, and its commits, refs, stashes, worktree list and uncommitted work are what they were.
+- Both policy files match a clean canonical `main`, and the saved model and effort are the approved ones.
+- `claude` and `codex` start.
+
+If a run was interrupted or did not verify, the next one tries this first and changes nothing until it passes. To resolve it sooner:
+
+1. `... ducklab-maintenance status` names what is wrong under `problems`. Repair that. For `transaction-failed` or `dpkg-interrupted`, see [below](#a-failed-package-transaction). For `tools-recovery`, run `ducklab-tools recover` as `ducklab` to see why (path under [Tools](#tools)).
+2. `... ducklab-maintenance verify`. It removes the hold only if everything passes.
+3. If only your own later work differs (`project-changed`, `timers-changed` or a `package-removed` you made), review it and use `verify --accept`. Every other check still applies.
+4. For `restart-owed`, wait for the next night, or restart the guest yourself at a parked point after looking at `volatile`, reconnect the relay, and use `verify`.
+5. `sudo systemctl start ducklab-maintenance-now@OWNER.service` on the workstation, at any hour. It lifts the block on guest backups once the guest itself has confirmed that the run ended and no hold is open. A run that cannot reach the guest, is refused or has unusable settings leaves the block, and so the recorded recovery image, as it was. Afterwards `ducklab-backup-lease status` no longer lists `maintenance` under `interrupted`.
+
+### A failed package transaction
+
+If apt reported an error, or was cut off, the run ends there: no tools, no audit, no restart, and no new package run on later nights. `transaction-failed` stays even when dpkg and every other check pass, because only the owner can judge what the failure left behind. Guest backups stay blocked too, so the recovery image from before the transaction is kept. You are told by mail.
+
+As root in the guest:
+
+1. Read what happened: `journalctl -u ducklab-maintenance`, `/var/log/apt/term.log`, and the versions that did change in the last line of `/var/lib/ducklab-maintenance/receipts.jsonl`.
+2. Finish what was started: `dpkg --configure -a`. If `apt-get check` still complains, look at `apt-get -s -f install` first, and only then run it without `-s`.
+3. `/usr/local/libexec/ducklab/ducklab-maintenance verify --repaired`. This says that you have dealt with the transaction. Every other check still applies, and an owed restart becomes `restart-owed`.
+4. On the workstation, start a run by hand as in step 5 above, so that guest backups can go on.
+
+If it cannot be repaired, restore the recovery image. That is a decision of its own: work since the image is lost.
+
+### A tool that does not verify
+
+If a newly activated tool works badly enough to keep the hold, `rollback` refuses, since the hold is open. Put the earlier version back yourself. These are the `ducklab` account's own files, so no step here needs root, except the one that edits the manifest.
+
+1. As `ducklab`, from a plain shell with no agent, Herdr or logged run open, check that nothing is half done. This must exit 0: `/usr/bin/python3 -I /usr/local/libexec/ducklab/ducklab-tools recover`.
+2. In `~/.local/state/ducklab/tools`, `NAME.json` has the SHA-256 of each file that was replaced, under `had`, and `previous/NAME/` has the files. Compare them with `sha256sum`. If there is no such record, or one differs, don't use them: [stage the vendor's files](fresh-guest.md#vendor-artifacts) of the earlier version again instead.
+3. Set the new version aside and copy the earlier one back. The kept copy stays:
+
+   ```sh
+   set -eu; name=NAME
+   cd ~/.local/state/ducklab/tools; test ! -e pending.json
+   aside=$(mktemp -d ~/tool-set-aside.XXXXXXXX)
+   for entry in $(jq -r '.entries[]' $name.json); do mv ~/.local/bin/$entry "$aside"/; done
+   cp -a previous/$name/. ~/.local/bin/
+   ```
+
+4. Compare the files in `~/.local/bin` with the same digests, and check that `NAME --version` names the earlier version.
+5. As root in the guest, take the tool out of `/etc/ducklab-maintenance/tools.json`, or the next Sunday activates it again. Then run `/usr/local/libexec/ducklab/ducklab-maintenance verify`. Every check applies as usual.
+6. On the workstation, start a run by hand as in step 5 of [Recovery](#recovery).
+
+### An interrupted backup
+
+An interrupted backup is lifted by its own next good run. Or, once you have checked what it left, including that the guest is up: `sudo /usr/local/libexec/ducklab/ducklab-backup-lease clear NAME 'what you found'`.
+
+## Tools
+
+On Sundays, after the packages, `ducklab-tools` activates exactly what `/etc/ducklab-maintenance/tools.json` approves. Tool updates are deliberately owner-staged. There is no vendor discovery: nothing looks for, announces or downloads a new version, so without your work the tools stay as they are. Only files that you verified and listed are activated. The owner still [stages verified vendor files](fresh-guest.md#vendor-artifacts) from the workstation, now into `~/incoming/ducklab-tools/NAME-VERSION/`, and approves them by digest:
+
+```json
+{"schema": "ducklab.tools.v1", "tools": [
+  {"name": "glow", "version": "3.2.0", "approval": "#12", "acceptance": "", "files": {"glow": "SHA256"}}
+]}
+```
+
+Install the manifest as root with mode 0644. Without one, Sunday has no tool stage.
+
+| Tool | What Sunday can do |
+| --- | --- |
+| Glow | Activate the approved version. |
+| Herdr | The same, but only with `acceptance` naming a managed-pane smoke test of that version, and while no Herdr is running. Its version alone says nothing about panes and layout. |
+| Claude Code, Codex | The same, but only with `acceptance` naming the owner-authorized check of that version with its login, model and effort. Starting proves none of that. Codex includes `codex-code-mode-host` and every file of `codex-resources/`. |
+| Go | Always held. The version is pinned in projects and in `ducklab-project`, so it changes through review. |
+| Engineering skills | Always held. They change how agents work, so their diff is reviewed first. |
+
+A tool is activated only if every digest matches, it is not older than the installed one, it is not running, and it starts and names the approved version, both before and after the switch. Otherwise the installed version stays or comes back. After an interruption, the next use puts the earlier files back and compares them with what they were; if they differ, it fails and the recovery hold stays.
+
+One earlier version is kept, with a digest of every file. To go back to it, as `ducklab`: `/usr/bin/python3 -I /usr/local/libexec/ducklab/ducklab-tools rollback NAME`. It refuses while anything is running or a recovery hold is open, keeps launches out until it is done, and changes nothing if the kept version is missing or incomplete. A version that failed to activate does not use it up. Then take the entry out of the manifest, or the next Sunday activates it again.
+
+## Limits
+
+- There is no automatic managed-pane check of Herdr. That is why its version needs your recorded `acceptance`.
+- A Sunday backup that is still running at 04:00 defers that night, tools included, to the next one that fits.
+- Nothing here has run against the real workstation units, a real package transaction or a real restart. The preflight and the first nights are that test.
+
+## Remove
+
+```sh
+sudo systemctl disable --now ducklab-maintenance@OWNER.timer                                                 # workstation
+ssh GUEST_ADMIN 'sudo /usr/local/libexec/ducklab/ducklab-maintenance-install guest deactivate'               # Debian's own updates again
+ssh GUEST_ADMIN 'sudo /usr/local/libexec/ducklab/ducklab-maintenance-install guest remove'
+sudo /usr/local/libexec/ducklab/ducklab-maintenance-install workstation remove                               # after the backup drop-ins
+```
+
+The first two lines are enough to stop it. `remove` refuses while a hold, a marker or a backup drop-in remains, and keeps the guest's receipts in a dated directory.
