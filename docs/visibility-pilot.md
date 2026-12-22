@@ -319,7 +319,7 @@ Keep the approvals file, the standing ledger and the staging file as the pilot's
 
 ## Exact-report access
 
-`ducklab-report-access` serves each approved report as one file at a predictable path, with no limit on how many reports are active. It is opt-in and separate. Until the owner approves a cutover, [Staged reports](#staged-reports) stays as it is: the new tool reads that tool's approvals file, ledger and staging file, and never writes them.
+`ducklab-report-access` serves each approved report as one file at a predictable path, with no limit on how many reports are active. It is opt-in and separate. Until the owner approves a cutover, [Staged reports](#staged-reports) stays as it is. The cutover imports that tool's approvals and ledger once. After that, this tool's private store is the only authority: the old files are never read again, and nothing here ever writes them.
 
 ```text
 ROOT/PROJECT/ID.json
@@ -336,7 +336,8 @@ Check that `project` and `report.id` match the path. Then recompute `report.sha2
 ### Commands
 
 ```sh
-ducklab-report-access activate --reference REPORT_ID --root ROOT --staged ~/Documents/PILOT/reports.json  # owner, once
+ducklab-report-access activate --reference REPORT_ID --root ROOT --staged ~/Documents/PILOT/reports.json \
+  --approvals-sha256 HEX --ledger-sha256 HEX                                 # owner, once
 ducklab-report-access admit --project NAME --report ID --report-sha256 HEX   # routine, after the privacy screen
 ducklab-report-access refresh                                                # timer or by hand
 ducklab-report-access withhold --project NAME --report ID                    # one report, for good
@@ -344,11 +345,15 @@ ducklab-report-access withhold --all                                         # e
 ```
 
 - **Admission.** The coordinator screens the exact published bytes for privacy, then runs `admit`. That designation is the privacy attestation, and it needs no separate owner decision. Any canonical project works, new ones included, because the VM export refuses a name that isn't a primary checkout. Publication alone admits nothing. A refused admission records nothing, and an identical retry changes nothing.
-- **Precedence.** For one project and ID, a `withhold` here beats everything. Next comes an individual approval in the owner's approvals file, then a withdrawal in the old ledger, then an active admission. If approvals name different digests, the individual one is served and the refresh reports the conflict. Two conflicting admissions serve nothing.
-- **Old decisions.** Every `refresh` and `admit` reads the approvals file and the old ledger again, so removing an individual approval or using the old tool's `revoke` still takes effect here, at the next refresh. A withdrawal in the old ledger is permanent here even if that ledger is later replaced. Only an individual approval can serve such a report, as before. A report the old tool retired for capacity isn't served, but a new exact `admit` with the same digest can bring it back. If either old file is missing or invalid, the entries it vouches for stop being served and the run exits non-zero. Reports admitted here stay available. Keep both old files in place after a cutover.
+- **Import.** The first `activate` reads both old files under the old ledger's lock, checks that neither changed, and commits everything in one transaction. For one project and ID:
+  - An individual approval wins, whatever the ledger says.
+  - Otherwise, a withdrawal in the ledger stays a withdrawal, and `admit` can't undo it.
+  - Otherwise, a standing admission is served, including one the old tool retired only for capacity. The exception is a retired report whose old authority was later revoked: it isn't imported, and serving it needs a new `admit`.
+- **Refused imports.** `activate` changes nothing if either old file is missing, malformed, unlocked or in use, or if it doesn't have the digest given with `--approvals-sha256` or `--ledger-sha256`. An empty ledger counts as missing. If this workstation never had a standing admission, the owner confirms that with `--no-ledger`, which is refused if the ledger has records. A ledger whose authority was revoked is a normal import: its withdrawals are kept.
+- **After the import.** Editing the old approvals file or running the old tool's `admit` or `revoke` has no effect here. Use this tool's `admit` and `withhold` for every report, imported ones included. A report's approved digest never changes; publish changed content under a new ID.
 - **Withholding.** `withhold` records the decision and then removes the file, with no network. It never waits for a fetch, and a fetch already running can't restore the report. If it can't record the decision, it still removes the bytes, exits non-zero and asks you to run it again. Do that before the next refresh, which could otherwise restore them. `withhold --all` lasts through every refresh until the owner runs `activate` with a new reference. Reports withheld one by one stay withheld after that. Withholding one report can't be undone, so to share that content again, publish it under a new ID. Bytes someone has already read can't be recalled.
-- **Private store.** Decisions and verified copies are in `~/.local/state/ducklab/report-access/authority.sqlite3`, outside the reader root. Copies are kept after a withdrawal, but only privately. The store records its own location and refuses to run from a copy elsewhere. Never restore an older copy, because that would erase later withdrawals.
-- **Refresh.** An approved report is downloaded once. After that, a refresh repairs or restores its file from the private copy, with no network. It removes unapproved files before it writes anything. It starts no new fetch after `--budget` seconds (600 by default), and the next refresh continues with the rest. Each fetch keeps the staging tool's time and size limits.
+- **Private store.** Decisions and verified copies are in `~/.local/state/ducklab/report-access/authority.sqlite3`, outside the reader root. Copies are kept after a withdrawal, but only privately. The store records its own location and refuses to run from a copy elsewhere. Never restore an older copy, or delete the store and activate again: either would erase later withdrawals.
+- **Refresh.** An approved report is downloaded once. After that, a refresh repairs or restores its file from the private copy, with no network. It first removes every file whose bytes aren't exactly the approved copy, then writes. If a write fails or is interrupted, that path is absent until the next refresh, never stale. It starts no new fetch after `--budget` seconds (600 by default), and the next refresh continues with the rest. Each fetch keeps the staging tool's time and size limits.
 - **Reader root.** It must be a real, private folder of this user, empty at first activation, and must not overlap the private store, the approvals folder or the old staging file's folder. It may sit inside that folder. Links in a report's place are removed, never followed. The tool leaves files it didn't create alone, but reports them and exits non-zero.
 
 ### Before activation: reader proof
@@ -368,17 +373,20 @@ Activate only with the owner's approval of the exact commit and of the all-proje
 
 1. Confirm that `cmp bin/ducklab-report-stage ~/.local/bin/ducklab-report-stage` prints nothing. The new tool loads its verification code from the staging tool beside it. If they differ, stop and report to the owner.
 2. Copy `bin/ducklab-report-access` to `~/.local/bin/` (mode `0755`).
-3. Create the root with `install -d -m 700 ROOT`, then run the `activate` command above. The import is one transaction. If it is interrupted, run the same command again. Reports already in the staging file aren't downloaded again.
-4. Check several exact paths against their approved digests, including an old individual approval and an old ddsonic admission.
-5. Enable a timer like the [existing one](#workstation-install-examples), under the name `ducklab-report-access`, with `ExecStart=%h/.local/bin/ducklab-report-access refresh`.
-
-Both tools can run side by side. An admission here isn't visible in the old staging file, and the old tool's `withhold` doesn't clear this root.
+3. Freeze the old tool: run `systemctl --user disable --now ducklab-report-stage.timer`, and from now on don't edit its approvals file or run its `admit`, `revoke` or `refresh`. In particular, `revoke --authority` before the import would withdraw every standing admission for good. The old staging file stays readable meanwhile.
+4. Record the snapshot with `sha256sum ~/.config/ducklab/report-stage.json ~/.config/ducklab/report-stage.standing.jsonl`.
+5. Create the root with `install -d -m 700 ROOT`, then run the `activate` command above with those two digests. It prints how many approved and withdrawn reports it imported. If it is interrupted, run the same command again. Reports in the staging file whose digest is still approved aren't downloaded again.
+6. Check several exact paths against their approved digests, including an old individual approval and an old ddsonic admission. Check that a withdrawn report has no file.
+7. Stop the old serving: `ducklab-report-stage withhold --staged ~/Documents/PILOT/reports.json`. Keep the old approvals file and ledger unchanged as migration evidence.
+8. Enable a timer like the [old one](#workstation-install-examples), under the name `ducklab-report-access`, with `ExecStart=%h/.local/bin/ducklab-report-access refresh`.
 
 ### Roll back
 
 1. Stop the new timer: `systemctl --user disable --now ducklab-report-access.timer`.
 2. Run `ducklab-report-access withhold --all` and confirm `ROOT` holds no files.
-3. Keep the private store as evidence. The old staging path needs no change, because it was never modified.
+3. Keep the private store and both old files as evidence. Leave the old timer off and don't run the old `refresh`: the old files don't know about later withdrawals, so it could serve a withheld report again. To resume, the owner runs `activate` here with a new reference.
+
+If activation fails before step 7 of the cutover, the old staging file is still in place. Whether to go back to the old tool is then the owner's decision, and any report withheld here must first be withdrawn there too.
 
 If the private store is damaged, every command that uses it refuses and leaves the root as it was. Stop the timer, delete the files in `ROOT` by hand to stop serving, and report to the owner.
 

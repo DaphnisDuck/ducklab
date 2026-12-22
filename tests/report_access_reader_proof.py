@@ -51,8 +51,8 @@ def main():
             (reports / f"{identifier}.md").write_bytes(raw)
             digests[project, identifier] = hashlib.sha256(raw).hexdigest()
         station.approve()
-        run("activate", "--reference", "00000000f001", "--root", root)
-        active = True
+        active = True  # an activation that fails partway may already have written files
+        run("activate", "--reference", "00000000f001", "--root", root, "--no-ledger")
         for (project, identifier), digest in digests.items():
             run("admit", "--project", project, "--report", identifier, "--report-sha256", digest)
         print("\nExpected canonical sha256 for each path:")
@@ -67,7 +67,7 @@ def main():
         pause("Step 3. Every path must be absent.")
     finally:
         if active:
-            run("withhold", "--all")
+            subprocess.run([sys.executable, "-B", str(TOOL), "withhold", "--all"], env=station.env)
         station.cleanup()
         fixture.cleanup()
     print("Done; the folder is empty and the throwaway stores are removed.")

@@ -4,10 +4,12 @@ Synthetic stores only. The VM is the real `report-export` behind the staging tes
 plain file read of ROOT/PROJECT/ID.json, which is all G-Dawg has.
 """
 
+import fcntl
 import hashlib
 import json
 import os
 from pathlib import Path
+import resource
 import signal
 import sqlite3
 import stat
@@ -50,6 +52,7 @@ class AccessTest(unittest.TestCase):
         self.station = Workstation(self.fixture.home)
         self.addCleanup(self.station.cleanup)
         self.station.approve((PROJECT, REPORT, self.digest), (STANDING, INDIVIDUAL, self.handoffs[INDIVIDUAL]))
+        self.legacy("authorize", "--reference", REFERENCE)
         self.root = self.station.home / "Documents/PILOT/exact"
         self.root.mkdir(parents=True, mode=0o700)
         self.store = self.station.home / ".local/state/ducklab/report-access"
@@ -65,8 +68,8 @@ class AccessTest(unittest.TestCase):
             raise AssertionError(result.stdout + result.stderr)
         return result
 
-    def activate(self, reference=SCOPE, root=None, check=True):
-        return self.run_access("activate", "--reference", reference, "--root", root or self.root, check=check)
+    def activate(self, reference=SCOPE, root=None, check=True, *args):
+        return self.run_access("activate", "--reference", reference, "--root", root or self.root, *args, check=check)
 
     def refresh(self, *args, check=True):
         return self.run_access("refresh", *args, check=check)
@@ -89,7 +92,6 @@ class AccessTest(unittest.TestCase):
         self.assertIn(reason, result.stderr)
 
     def test_activation_serves_every_legacy_entry_at_its_exact_path_without_touching_the_old_files(self):
-        self.legacy("authorize", "--reference", REFERENCE)
         withdrawn, active = self.ids[:2]
         for identifier in (withdrawn, active):
             self.legacy("admit", "--project", STANDING, "--report", identifier,
@@ -135,7 +137,7 @@ class AccessTest(unittest.TestCase):
                           ((PROJECT, OTHER_REPORT, self.other_digest), "fetch failed"),
                           ((STANDING, self.ids[0], "1" * 64), "fetch failed"),
                           (("other", OTHER_REPORT, "1" * 64), "another digest"),
-                          ((PROJECT, REPORT, self.digest), "already approved individually"),
+                          ((PROJECT, REPORT, "1" * 64), "another digest"),
                           (("../other", OTHER_REPORT, self.other_digest), "invalid project"),
                           (("other", "../" + OTHER_REPORT, self.other_digest), "invalid project")):
             with self.subTest(args=args):
@@ -165,7 +167,6 @@ class AccessTest(unittest.TestCase):
         return self.run_access("withhold", *args, check=check)
 
     def test_withholding_one_report_removes_its_bytes_for_good_whatever_approved_it(self):
-        self.legacy("authorize", "--reference", REFERENCE)
         old, new, kept = self.ids
         self.legacy("admit", "--project", STANDING, "--report", old, "--report-sha256", self.handoffs[old])
         self.activate()
@@ -247,57 +248,64 @@ class AccessTest(unittest.TestCase):
         self.refresh()
         self.assertIsNone(self.read(PROJECT, REPORT))
 
-    def test_the_old_files_keep_deciding_what_they_approved(self):
-        self.legacy("authorize", "--reference", REFERENCE)
-        first, second, third = self.ids
-        for identifier in (first, second):
-            self.legacy("admit", "--project", STANDING, "--report", identifier,
-                        "--report-sha256", self.handoffs[identifier])
+    def test_the_import_keeps_individual_precedence_and_every_withdrawal(self):
+        individual_too, other_digest, withdrawn = self.ids
+        self.seed_legacy(*self.ids)
+        self.legacy("revoke", "--report", individual_too)
+        self.legacy("revoke", "--report", withdrawn)
+        staged = self.station.state / "reports.json"
+        self.station.approve((STANDING, individual_too, self.handoffs[individual_too]),
+                             (STANDING, other_digest, "1" * 64))  # not the digest that is staged and was admitted
+        self.assertIn(self.handoffs[other_digest], staged.read_text())
         self.assertRefused(self.activate(REFERENCE, check=False), "narrower authority")
-        self.activate()
-        self.admit(STANDING, second, self.handoffs[second])  # independent of the old ledger from now on
-        self.legacy("revoke", "--report", first)  # the old tool still withdraws
-        self.refresh()
-        self.assertIsNone(self.read(STANDING, first))
-        self.assertRefused(self.admit(STANDING, first, self.handoffs[first], check=False), "was withdrawn")
-        # An individual approval wins over an admission; another digest is served from neither and reported.
-        self.station.approve((STANDING, second, "1" * 64), (STANDING, INDIVIDUAL, self.handoffs[INDIVIDUAL]))
-        self.assertRefused(self.refresh(check=False), f"{STANDING}/{second}: approvals name different digests")
-        self.assertEqual(self.files(), [f"{STANDING}/{INDIVIDUAL}.json"])  # and the dropped approval is gone
-        ledger = self.station.config / "report-stage.standing.jsonl"
-        recorded = ledger.read_bytes()
-        self.station.approve(raw="{not json")
-        ledger.write_bytes(b"".join(recorded.splitlines(True)[:3]))  # an older copy, from before the withdrawal
-        self.admit(STANDING, third, self.handoffs[third])
-        broken = self.refresh(check=False)
-        self.assertRefused(broken, "approvals file unusable")
-        self.assertEqual(self.files(), [f"{STANDING}/{third}.json"])
-        self.station.approve((PROJECT, REPORT, self.digest), (STANDING, first, self.handoffs[first]))
-        ledger.write_bytes(recorded)
-        self.refresh()  # only an individual approval may restore a legacy withdrawal, as before
-        self.assertEqual(self.files(), sorted([f"{PROJECT}/{REPORT}.json"] +
-                                              [f"{STANDING}/{identifier}.json" for identifier in self.ids]))
+        result = self.activate(check=False)
+        self.assertRefused(result, f"{STANDING}/{other_digest}: fetch failed")
+        self.assertIn("1 standing admissions gave way", result.stdout)
+        self.assertEqual(self.files(), [f"{STANDING}/{individual_too}.json"])
+        self.assertRefused(self.admit(STANDING, withdrawn, self.handoffs[withdrawn], check=False), "was withdrawn")
+        self.assertRefused(self.admit(STANDING, other_digest, self.handoffs[other_digest], check=False),
+                           "another digest")
 
-    def test_a_report_retired_only_for_capacity_needs_a_new_exact_admission(self):
+    def test_reports_of_a_revoked_old_authority_are_not_revived(self):
         handoffs = seed_standing_project(self.fixture, count=30, start=4)
         self.station.approve((PROJECT, REPORT, self.digest), *[(STANDING, *item) for item in handoffs.items()])
-        self.legacy("authorize", "--reference", REFERENCE)
         retired, active = self.ids[:2]
-        for identifier in (retired, active):
-            self.legacy("admit", "--project", STANDING, "--report", identifier,
-                        "--report-sha256", self.handoffs[identifier])
-        self.activate()
+        self.seed_legacy(retired, active)
+        self.legacy("revoke", "--authority")  # the owner stopped the old standing set before the cutover
+        result = self.activate()
+        self.assertIn("31 approved and 1 withdrawn", result.stdout)
+        self.assertIn("1 retired reports of a revoked authority were not imported", result.stdout)
         self.assertIsNone(self.read(STANDING, retired))
-        self.assertIsNotNone(self.read(STANDING, active))
-        self.assertRefused(self.admit(STANDING, retired, "1" * 64, check=False), "another digest")
-        self.admit(STANDING, retired, self.handoffs[retired])
-        self.refresh()
-        self.assertEqual(self.read(STANDING, retired)["sha256"], self.handoffs[retired])
+        self.assertRefused(self.admit(STANDING, active, self.handoffs[active], check=False), "was withdrawn")
+        self.admit(STANDING, retired, self.handoffs[retired])  # never withdrawn itself, so a new screen may admit it
 
-    def test_an_approval_revoked_during_its_fetch_never_reaches_the_reader(self):
-        self.station.mode("revoke")
-        self.activate(check=False)
-        self.assertEqual(self.files(), [])
+    def test_the_owner_can_pin_the_snapshot_and_confirm_that_there_was_no_ledger(self):
+        self.seed_legacy(self.ids[0])
+        digests = [hashlib.sha256(path.read_bytes()).hexdigest() for path in (self.station.approvals, self.ledger())]
+        pins = ("--approvals-sha256", digests[0], "--ledger-sha256", digests[1])
+        for args, why in (((*pins[:3], "1" * 64), "approved snapshot"), (("--approvals-sha256", "1" * 64),
+                          "approved snapshot"), (("--ledger-sha256", ""), "approved snapshot"),
+                          (("--no-ledger",), "has records")):
+            with self.subTest(args=args):
+                self.assertRefused(self.activate(SCOPE, None, False, *args), why)
+                self.assertRefused(self.refresh(check=False), "not activated")
+        holder = self.ledger().open()
+        self.addCleanup(holder.close)
+        fcntl.flock(holder, fcntl.LOCK_EX)  # the old tool is recording a decision
+        self.assertRefused(self.activate(SCOPE, None, False, *pins), "a standing operation is running")
+        fcntl.flock(holder, fcntl.LOCK_UN)
+        self.assertRefused(self.refresh(check=False), "not activated")
+        self.activate(SCOPE, None, True, *pins)
+        self.activate(SCOPE, None, True, *pins)  # an identical retry
+        self.assertRefused(self.activate(SCOPE, None, False, "--ledger-sha256", "1" * 64), "approved snapshot")
+        self.assertEqual(len(self.files()), 3)
+
+    def test_a_workstation_without_standing_admissions_activates_only_with_the_owners_confirmation(self):
+        self.ledger().unlink()
+        self.assertRefused(self.activate(check=False), "--no-ledger")
+        self.activate(SCOPE, None, True, "--no-ledger")
+        self.assertFalse(self.ledger().exists())
+        self.assertEqual(len(self.files()), 2)
 
     def test_unsafe_or_overlapping_roots_are_refused_before_anything_is_created(self):
         link = self.station.home / "link"
@@ -439,22 +447,90 @@ class AccessTest(unittest.TestCase):
         self.refresh()
         self.assertIsNone(self.read(PROJECT, REPORT))
 
-    def test_a_missing_legacy_ledger_stops_its_entries_and_is_reported(self):
-        self.legacy("authorize", "--reference", REFERENCE)
-        first, second = self.ids[:2]
-        self.legacy("admit", "--project", STANDING, "--report", first, "--report-sha256", self.handoffs[first])
+    def ledger(self):
+        return self.station.config / "report-stage.standing.jsonl"
+
+    def seed_legacy(self, *admitted):
+        for identifier in admitted:
+            self.legacy("admit", "--project", STANDING, "--report", identifier,
+                        "--report-sha256", self.handoffs[identifier])
+
+    def test_after_the_import_nothing_in_the_old_files_changes_what_is_served(self):
+        withdrawn, kept, later = self.ids
+        self.seed_legacy(withdrawn, kept)
+        self.legacy("revoke", "--report", withdrawn)
         self.activate()
-        self.admit(STANDING, second, self.handoffs[second])
-        ledger = self.station.config / "report-stage.standing.jsonl"
-        ledger.rename(ledger.with_suffix(".away"))
-        self.assertRefused(self.refresh(check=False), "legacy ledger no longer lists 1")
-        self.assertIsNone(self.read(STANDING, first))
-        self.assertIsNotNone(self.read(STANDING, second))
-        fetched = self.fetches()
-        ledger.with_suffix(".away").rename(ledger)
+        before, recorded = tree(self.root), self.ledger().read_bytes()
+        damage = {"torn": lambda: self.ledger().write_bytes(recorded[:-1]),
+                  "older copy": lambda: self.ledger().write_bytes(b"".join(recorded.splitlines(True)[:3])),
+                  "missing": self.ledger().unlink,
+                  "approvals emptied": self.station.approve,
+                  "approvals conflict": lambda: self.station.approve((STANDING, kept, "1" * 64),
+                                                                     (STANDING, withdrawn, self.handoffs[withdrawn])),
+                  "approvals torn": lambda: self.station.approve(raw="{not json"),
+                  "approvals missing": self.station.approvals.unlink}
+        for name, change in damage.items():
+            with self.subTest(change=name):
+                change()
+                self.refresh()
+                self.assertRefused(self.admit(STANDING, withdrawn, self.handoffs[withdrawn], check=False),
+                                   "was withdrawn")
+                self.assertEqual(before, tree(self.root))
+        self.admit(STANDING, later, self.handoffs[later])  # routine work needs neither old file
+        self.withhold(STANDING, kept)
+        self.withhold()
+        self.activate(RESUME)  # and neither does the owner's next approval
+        self.assertEqual(self.files(), sorted([f"{PROJECT}/{REPORT}.json", f"{STANDING}/{INDIVIDUAL}.json",
+                                               f"{STANDING}/{later}.json"]))
+        self.withhold()
+        self.assertRefused(self.activate(REFERENCE, check=False), "ended")  # the old authority stays ended
+
+    def test_activation_refuses_a_ledger_it_cannot_replay_in_full(self):
+        withdrawn, kept = self.ids[:2]
+        self.seed_legacy(withdrawn, kept)
+        self.legacy("revoke", "--report", withdrawn)
+        recorded, away = self.ledger().read_bytes(), self.ledger().with_suffix(".away")
+        cases = (("missing", lambda: self.ledger().rename(away), "standing ledger is missing"),
+                 ("emptied", lambda: self.ledger().write_bytes(b""), "standing ledger is missing"),
+                 ("torn", lambda: self.ledger().write_bytes(recorded[:-1]), "standing ledger is incomplete"),
+                 ("shared", lambda: (self.ledger().write_bytes(recorded), self.ledger().chmod(0o644)),
+                  "could not be locked"))
+        for name, change, why in cases:
+            with self.subTest(ledger=name):
+                change()
+                self.assertRefused(self.activate(check=False), why)
+                self.assertEqual(self.files(), [])
+                self.assertRefused(self.refresh(check=False), "not activated")
+                if away.exists():
+                    away.rename(self.ledger())
+        self.ledger().chmod(0o600)
+        self.activate()
+        self.assertIsNotNone(self.read(STANDING, kept))
+        self.assertIsNone(self.read(STANDING, withdrawn))
+
+    def test_reports_the_old_tool_rotated_out_are_served_and_stay_served(self):
+        handoffs = seed_standing_project(self.fixture, count=30, start=4)
+        self.station.approve((PROJECT, REPORT, self.digest), *[(STANDING, *item) for item in handoffs.items()])
+        retired, active, later = self.ids
+        self.seed_legacy(retired, active)  # one spare slot, so the second admission retires the first
+        self.activate()
+        for identifier in (retired, active):
+            self.assertEqual(self.read(STANDING, identifier)["sha256"], self.handoffs[identifier])
+        self.legacy("admit", "--project", STANDING, "--report", later, "--report-sha256", self.handoffs[later])
         self.refresh()
-        self.assertIsNotNone(self.read(STANDING, first))
-        self.assertEqual(self.fetches(), fetched)
+        self.assertIsNotNone(self.read(STANDING, active))  # another rotation there changes nothing here
+
+    def test_a_failed_repair_leaves_no_bytes_the_store_does_not_vouch_for(self):
+        self.activate()
+        path = self.root / PROJECT / f"{REPORT}.json"
+        good = path.read_bytes()
+        path.write_bytes(good.replace(b"cleanly", b"quietly"))
+        full = subprocess.run(self.command("refresh"), env=self.station.env, capture_output=True, text=True, timeout=60,
+                              preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_FSIZE, (64, 64)))  # a full disk
+        self.assertRefused(full, f"{PROJECT}/{REPORT}: report access failed")
+        self.assertEqual(self.files(), [f"{STANDING}/{INDIVIDUAL}.json"])  # no stale bytes, no partial file
+        self.refresh()
+        self.assertEqual(path.read_bytes(), good)
 
     def test_the_reader_proof_walks_through_with_synthetic_reports_only(self):
         proof = Path(__file__).with_name("report_access_reader_proof.py")

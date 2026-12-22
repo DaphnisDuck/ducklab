@@ -2,16 +2,17 @@
 """Serve each owner-approved Ducklab report as one exact, reader-visible file on the owner workstation (#11).
 
 A reader opens ROOT/PROJECT/ID.json and rechecks it with nothing but that file. Opt-in: nothing happens until
-`activate` names the owner's approval reference and a dedicated reader root. It sits beside `ducklab-report-stage`,
-reuses its fetch and verification, and never writes that tool's approvals, ledger, staging file or locks.
+`activate` names the owner's approval reference and a dedicated reader root. It sits beside `ducklab-report-stage`
+and reuses its fetch and verification. The first activation imports that tool's approvals and ledger once, without
+writing them. From then on the private SQLite store here is the only authority, and the old files are never read.
 
-Authority and verified copies stay in one private SQLite store that no reader path reaches. The reader root holds
-only files for reports approved right now, so a withheld report's bytes are gone from its path. Nothing scans or
-infers: a report enters only through an individual approval, an active legacy admission, or an exact `admit`.
+No reader path reaches the store. The reader root holds only files for reports approved right now, so a withheld
+report's bytes are gone from its path. Nothing scans or infers: a report enters only through the import or an exact
+`admit`.
 """
 
 import argparse
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from importlib.machinery import SourceFileLoader
 from importlib.util import module_from_spec, spec_from_loader
 import json
@@ -38,14 +39,14 @@ ENVELOPE_BYTES = stage.EXPORT_BYTES
 DEFAULT_BUDGET = 600
 MANAGED = re.compile(r"\.?[0-9a-f]{12}\.json(?:\.incoming)?")
 REPORT_FIELDS = ("id", "issue", "actor", "published_at", "title", "bytes", "sha256", "body", "header", "body_sha256")
-# grants.source: individual (mirrors the approvals file), legacy (the old standing ledger), standing (`admit` here)
-# and withheld (`withhold` here, final). grants.state: active, retired, withdrawn, or suspended while the legacy
-# file that vouches for the row is unusable.
+# One row per exact report, and its digest never changes. grants.source: individual or standing (imported), admit, or
+# withhold for an ID withheld before it was ever approved. grants.state: active or withdrawn, which is final.
 SCHEMA = """
 CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-CREATE TABLE authority (reference TEXT PRIMARY KEY, started_at TEXT NOT NULL, ended_at TEXT);
-CREATE TABLE grants (project TEXT, report_id TEXT, source TEXT, sha256 TEXT, state TEXT NOT NULL, reference TEXT,
-                     privacy TEXT, at TEXT NOT NULL, PRIMARY KEY (project, report_id, source)) WITHOUT ROWID;
+CREATE TABLE authority (reference TEXT PRIMARY KEY, started_at TEXT, ended_at TEXT);
+CREATE TABLE grants (project TEXT, report_id TEXT, sha256 TEXT, source TEXT NOT NULL, state TEXT NOT NULL,
+                     reference TEXT, privacy TEXT, at TEXT NOT NULL, withdrawn_at TEXT,
+                     PRIMARY KEY (project, report_id)) WITHOUT ROWID;
 CREATE TABLE copies (project TEXT, report_id TEXT, sha256 TEXT, entry TEXT NOT NULL,
                      PRIMARY KEY (project, report_id, sha256));
 """
@@ -102,11 +103,6 @@ def setting(db, key):
     return row and row[0]
 
 
-def put(db, **values):
-    db.executemany("INSERT INTO settings VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
-                   values.items())
-
-
 def local_lock(state):
     """Held only for local work, never across a fetch, so a withdrawal doesn't wait for the network."""
     return stage.Lock(state / STORE, wait=True)
@@ -117,73 +113,104 @@ def active_authority(db):
     return row and row[0]
 
 
-# --- what is approved now ----------------------------------------------------------------------------------------
-
-def sync_legacy(db):
-    """Mirror the owner's approvals file and the old standing ledger, read-only; returns the problems.
-
-    A file that is missing or fails its strict check suspends the entries it vouches for instead of dropping
-    them, so they still block a conflicting digest. A recorded legacy withdrawal never becomes active again.
-    """
-    approvals, problems, moment = Path(setting(db, "approvals")), [], stage.now()
-    with transaction(db):
-        db.execute("UPDATE grants SET state = 'suspended' WHERE source IN ('individual', 'legacy')"
-                   " AND state = 'active'")
-        try:
-            alias, entries, _ = stage.load_approvals(approvals)
-        except Refused as error:
-            problems.append(f"approvals file unusable ({error}); individual approvals not served")
-        else:
-            put(db, alias=alias)
-            db.execute("DELETE FROM grants WHERE source = 'individual'")
-            db.executemany("INSERT INTO grants VALUES (?, ?, 'individual', ?, 'active', NULL, NULL, ?)",
-                           [(*entry, moment) for entry in entries])
-        try:
-            standing = stage.Standing(stage.ledger_path(approvals)).entries
-        except Refused as error:
-            problems.append(f"legacy ledger unusable ({error}); its entries not served")
-        else:
-            db.executemany(
-                "INSERT INTO grants VALUES (?, ?, 'legacy', ?, ?, NULL, NULL, ?) ON CONFLICT DO UPDATE"
-                " SET sha256 = excluded.sha256, state = excluded.state WHERE state != 'withdrawn'",
-                [(*key, digest, status, moment) for key, (digest, status) in standing.items()])
-            lost = db.execute("SELECT count(*) FROM grants WHERE source = 'legacy'"
-                              " AND state = 'suspended'").fetchone()[0]
-            if lost:
-                problems.append(f"the legacy ledger no longer lists {lost} active entries; they are not served")
-    return problems
+def approved(db, key):
+    """The digest approved for KEY now, or None."""
+    row = db.execute("SELECT sha256 FROM grants WHERE project = ? AND report_id = ? AND state = 'active'",
+                     key).fetchone()
+    return row[0] if row and active_authority(db) else None
 
 
-def approved(db, only=None):
-    """{(project, ID): digest} served now, and the keys whose approvals disagree about the digest.
-
-    Withheld beats everything, then the individual approval, then a legacy withdrawal, then active admissions.
-    """
+def all_approved(db):
+    """[((project, ID), digest)] approved now."""
     if active_authority(db) is None:
-        return {}, []
-    where, values = (" WHERE project = ? AND report_id = ?", only) if only else ("", ())
-    rows = {}
-    for project, identifier, source, digest, status in db.execute(
-            "SELECT project, report_id, source, sha256, state FROM grants" + where, values):
-        rows.setdefault((project, identifier), {})[source] = (digest, status)
-    served, conflicts = {}, []
-    for key, sources in rows.items():
-        if "withheld" in sources:
-            continue
-        legacy = sources.get("legacy", (None, None))
-        admitted = set() if legacy[1] == "withdrawn" else \
-            {digest for digest, status in (legacy, sources.get("standing", (None, None))) if status == "active"}
-        individual = sources.get("individual")
-        if individual:
-            if individual[1] == "active":
-                served[key] = individual[0]
-            if admitted - {individual[0]}:
-                conflicts.append(key)
-        elif len(admitted) == 1:
-            served[key] = admitted.pop()
-        elif admitted:
-            conflicts.append(key)
-    return served, conflicts
+        return []
+    return [((project, identifier), digest) for project, identifier, digest in
+            db.execute("SELECT project, report_id, sha256 FROM grants WHERE state = 'active'")]
+
+
+# --- the one-time import -----------------------------------------------------------------------------------------
+
+class Ledger(stage.Standing):
+    """The old standing ledger, replayed by the old tool's strict rules; also keeps each entry's authority."""
+
+    def __init__(self, path):
+        self.under = {}
+        super().__init__(path)
+
+    def replay(self, record):
+        super().replay(record)
+        if record["op"] == "admit":
+            self.under[record["project"], record["report_id"]] = self.authority
+
+
+class Legacy:
+    """One snapshot of the old approvals and ledger, read under the ledger lock HELD and never written.
+
+    `grants` maps (project, ID) to (digest, source, state, reference). An individual approval wins. Next, a
+    withdrawal stays a withdrawal. A capacity retirement was no decision against the report, so it is active,
+    unless the owner later revoked the authority it came from. Such an entry isn't imported (`skipped`).
+    """
+
+    def __init__(self, approvals, held, no_ledger):
+        self.approvals, self.path = approvals, stage.ledger_path(approvals)
+        self.digests = self.read_digests()
+        self.alias, individual, _ = stage.load_approvals(approvals)
+        self.ledger = Ledger(self.path)
+        if self.digests[1] in (None, stage.sha256(b"")):
+            if not no_ledger:
+                raise Refused("the old standing ledger is missing or empty; restore it, or pass --no-ledger only if"
+                              " there never was a standing admission; nothing changed")
+        elif no_ledger:
+            raise Refused("--no-ledger was given, but the old standing ledger has records; nothing changed")
+        elif held.fd is None:
+            raise Refused("the old standing ledger could not be locked; nothing changed")
+        self.grants, self.skipped, self.conflicts = {}, 0, 0
+        for key, (digest, state) in self.ledger.entries.items():
+            under = self.ledger.under[key]
+            if state == "retired" and under in self.ledger.ended:
+                self.skipped += 1
+            else:
+                self.grants[key] = (digest, "standing", "withdrawn" if state == "withdrawn" else "active", under)
+        for *key, digest in individual:
+            known = self.grants.get(tuple(key))
+            self.conflicts += bool(known and known[2] == "active" and known[0] != digest)
+            self.grants[tuple(key)] = (digest, "individual", "active", None)
+
+    def read_digests(self):
+        return [stage.snapshot(self.approvals, stage.APPROVALS_BYTES), stage.snapshot(self.path, stage.LEDGER_BYTES)]
+
+    def store(self, db, state, staged):
+        """Write the snapshot and every matching staged copy, inside the caller's transaction."""
+        moment = stage.now()
+        db.executemany("INSERT INTO settings VALUES (?, ?)", dict(
+            state=str(state), alias=self.alias, imported_at=moment, approvals_sha256=self.digests[0],
+            ledger_sha256=self.digests[1] or "none", approvals=str(self.approvals),
+            staged=json.dumps(self.staged_paths(staged))).items())
+        db.executemany("INSERT INTO authority VALUES (?, NULL, ?)",  # the old references can never be activated
+                       [(reference, moment) for reference in {*self.ledger.ended, self.ledger.authority} - {None}])
+        db.executemany("INSERT INTO grants VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                       [(*key, digest, source, status, reference, stage.PRIVACY if reference else None, moment,
+                         moment if status == "withdrawn" else None)
+                        for key, (digest, source, status, reference) in self.grants.items()])
+        for project, reports in stage.staged_projects(staged).items():  # the strict stage reader verified each one
+            for identifier, entry in reports.items():
+                if self.grants.get((project, identifier), ())[::2] == (entry["sha256"], "active"):
+                    save_copy(db, entry)
+        if self.read_digests() != self.digests:  # the owner can edit the approvals file without any lock
+            raise Refused("the old approvals or ledger changed during the import; nothing changed")
+
+    def staged_paths(self, staged):
+        return [str(staged)] + ([self.ledger.staged] if self.ledger.staged else [])
+
+    def summary(self):
+        withdrawn = sum(status == "withdrawn" for _, _, status, _ in self.grants.values())
+        text = [f"imported {len(self.grants) - withdrawn} approved and {withdrawn} withdrawn reports",
+                f"approvals sha256 {self.digests[0]}", f"ledger sha256 {self.digests[1] or 'none'}"]
+        if self.conflicts:
+            text.append(f"{self.conflicts} standing admissions gave way to an individual approval of another digest")
+        if self.skipped:
+            text.append(f"{self.skipped} retired reports of a revoked authority were not imported")
+        return text
 
 
 # --- verified copies and the reader files ------------------------------------------------------------------------
@@ -235,11 +262,11 @@ def reader_root(root):
         yield fd
 
 
-def sweep(root_fd, keep):
-    """Remove every managed file whose (project, ID) is not in KEEP; returns how many entries it can't vouch for.
+def sweep(root_fd, wanted):
+    """Remove every managed file whose bytes aren't exactly WANTED((project, ID)); None means no file belongs there.
 
-    A link in a managed place is removed, never followed. Anything this tool wouldn't have created, or couldn't
-    remove, is counted and left; it never stops the rest of the sweep.
+    Returns how many entries it can't vouch for. A link in a managed place is removed, never followed. Anything this
+    tool wouldn't have created, or couldn't remove, is counted and left; it never stops the rest of the sweep.
     """
     foreign = 0
     for project in os.listdir(root_fd):
@@ -250,7 +277,7 @@ def sweep(root_fd, keep):
                 foreign += 1
             else:
                 with directory(project, root_fd, removing=True) as fd:
-                    foreign += sweep_project(fd, project, keep)
+                    foreign += sweep_project(fd, project, wanted)
                     empty = not os.listdir(fd)
                 if empty:
                     os.rmdir(project, dir_fd=root_fd)
@@ -260,15 +287,18 @@ def sweep(root_fd, keep):
     return foreign
 
 
-def sweep_project(fd, project, keep):
+def sweep_project(fd, project, wanted):
     foreign = 0
     for name in os.listdir(fd):
         try:
-            mode = os.lstat(name, dir_fd=fd).st_mode
-            if not MANAGED.fullmatch(name) or stat.S_ISDIR(mode):
+            if not MANAGED.fullmatch(name) or stat.S_ISDIR(os.lstat(name, dir_fd=fd).st_mode):
                 foreign += 1
-            elif not (stat.S_ISREG(mode) and name.endswith(".json") and not name.startswith(".")
-                      and (project, name[:12]) in keep):
+                continue
+            try:
+                expected = None if name.startswith(".") or not name.endswith(".json") else wanted((project, name[:12]))
+            except (Refused, sqlite3.Error):
+                expected = None  # nothing vouches for this file now
+            if expected is None or current_bytes(fd, name) != expected:
                 os.unlink(name, dir_fd=fd)
         except OSError:
             foreign += 1
@@ -302,34 +332,42 @@ def write_reader_file(root_fd, key, data):
             return
         incoming = f".{name}.incoming"  # a leftover is managed, so any sweep removes it
         file = os.open(incoming, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=fd)
-        with os.fdopen(file, "wb") as handle:
-            handle.write(data)
-            handle.flush()
-            os.fsync(file)
-        os.replace(incoming, name, src_dir_fd=fd, dst_dir_fd=fd)
+        try:
+            with os.fdopen(file, "wb") as handle:
+                handle.write(data)
+                handle.flush()
+                os.fsync(file)
+            os.replace(incoming, name, src_dir_fd=fd, dst_dir_fd=fd)
+        except OSError:
+            os.unlink(incoming, dir_fd=fd)
+            raise
         os.fsync(fd)
 
 
-def project_files(db):
-    """Make the reader root match the approvals from retained copies: remove first, then write; no network.
+def wanted_bytes(db, key):
+    """Exactly what KEY's reader file must hold now, from its verified copy; None if there must be no file."""
+    digest = approved(db, key)
+    entry = digest and load_copy(db, key, digest)
+    return envelope(entry) if entry else None
 
+
+def project_files(db):
+    """Make the reader root match the approvals from retained copies, with no network.
+
+    Every wrong byte goes before any write, so a failed or interrupted write leaves a path absent, never stale.
     Returns (served keys, missing [(key, digest)], problems).
     """
-    keep, conflicts = approved(db)
-    problems = [f"{project}/{identifier}: approvals name different digests" for project, identifier in conflicts]
-    served, missing = [], []
+    served, missing, problems = [], [], []
     with reader_root(Path(setting(db, "root"))) as root_fd:
-        copies = {}
-        for key, digest in keep.items():
-            if load_copy(db, key, digest) is None:
-                missing.append((key, digest))
-            else:
-                copies[key] = digest
-        if foreign := sweep(root_fd, copies):
+        if foreign := sweep(root_fd, lambda key: wanted_bytes(db, key)):
             problems.append(f"the reader root holds {foreign} entries this tool didn't create or couldn't remove")
-        for key, digest in copies.items():
+        for key, digest in all_approved(db):
             try:
-                write_reader_file(root_fd, key, envelope(load_copy(db, key, digest)))
+                data = wanted_bytes(db, key)
+                if data is None:
+                    missing.append((key, digest))
+                    continue
+                write_reader_file(root_fd, key, data)
                 served.append(key)
             except (OSError, Refused) as error:
                 problems.append(f"{key[0]}/{key[1]}: {reason(error)}")
@@ -358,7 +396,6 @@ def refresh(state, timeout, budget):
     with stage.Lock(state / "refresh", wait=False):
         db = open_store(state)
         with local_lock(state):
-            sync_legacy(db)
             _, missing, _ = project_files(db)
         deadline, failures = time.monotonic() + budget, []
         random.shuffle(missing)  # entries that keep failing can't starve the rest across bounded runs
@@ -372,15 +409,13 @@ def refresh(state, timeout, budget):
                 failures.append(f"{key[0]}/{key[1]}: {error}")
                 continue
             with local_lock(state):
-                sync_legacy(db)
-                if approved(db, key)[0].get(key) == digest:  # still approved after the fetch
+                if approved(db, key) == digest:  # still approved after the fetch
                     save_copy(db, entry)
         with local_lock(state):
-            problems = sync_legacy(db)
-            served, missing, more = project_files(db)
-    complain(failures + problems + more)
+            served, missing, problems = project_files(db)
+    complain(failures + problems)
     print(f"Ducklab: {len(served)} reports served, {len(missing)} not yet available")
-    return 1 if failures or problems or more or missing else 0
+    return 1 if failures or problems or missing else 0
 
 
 def separate(root, state, approvals, staged):
@@ -389,69 +424,89 @@ def separate(root, state, approvals, staged):
     if any(root.is_relative_to(path) or path.is_relative_to(root) for path in private):
         raise Refused("the reader root must not overlap the private store or approvals; nothing changed")
     for path in staged:
-        folder = Path(os.path.realpath(path.parent))
+        folder = Path(os.path.realpath(Path(path).parent))
         if folder.is_relative_to(root) or private[0].is_relative_to(folder):
             raise Refused("the reader root or private store overlaps the existing staging folder; nothing changed")
 
 
-def activate(state, root, approvals, staged, reference, timeout, budget):
-    """Start the owner-approved scope: import the old approvals in one transaction, then refresh."""
+def imported(state):
+    """Whether the one-time import has committed; the old files are never read after that."""
+    if not os.path.lexists(state / STORE):
+        return False
+    db = open_store(state, create=True)
+    try:
+        return db.execute("PRAGMA user_version").fetchone()[0] == VERSION
+    finally:
+        db.close()
+
+
+def activate(state, root, approvals, staged, reference, no_ledger, pins, timeout, budget):
+    """Start the owner-approved scope, then refresh. The first activation imports the old files in its transaction.
+
+    PINS are the approved digests of the old files, checked against the import recorded in the store.
+    A failure before the commit leaves no import at all, so the same command reads the old files afresh. Afterwards
+    a retry or a new reference uses only the store.
+    """
     if not stage.REPORT_ID.fullmatch(reference) or not stage.staged_text(str(root)):
         raise Refused("invalid approval reference or reader root")
     stage.private_dir(root)
-    alias, _, _ = stage.load_approvals(approvals)  # activation needs both old files valid
-    legacy = stage.Standing(stage.ledger_path(approvals))
-    if reference == legacy.authority or reference in legacy.ended:
-        raise Refused("the reference already names the older, narrower authority; use the new approval's Report ID")
-    separate(root, state, approvals, [staged] + ([Path(legacy.staged)] if legacy.staged else []))
-    db = open_store(state, create=True)
-    with local_lock(state), transaction(db):
-        fresh = db.execute("PRAGMA user_version").fetchone()[0] == 0
-        if fresh:
-            for statement in SCHEMA.split(";"):
-                db.execute(statement)
-            db.execute(f"PRAGMA user_version = {VERSION}")
-            put(db, state=str(state), approvals=str(approvals), alias=alias)
-            for reports in stage.staged_projects(staged).values():  # already verified by the strict stage reader
-                for entry in reports.values():
-                    save_copy(db, entry)
-        elif setting(db, "approvals") != str(approvals):
-            raise Refused("access is bound to another approvals file; nothing changed")
-        current, bound = active_authority(db), setting(db, "root")
-        if current not in (None, reference):
-            raise Refused("another authority is active; withhold everything first")
-        if current is None:
-            if db.execute("SELECT 1 FROM authority WHERE reference = ?", (reference,)).fetchone():
-                raise Refused("that authority has ended; it cannot be renewed")
-            if bound != str(root):
-                if os.listdir(root):
-                    raise Refused("the reader root must be empty; nothing changed")
-                if bound and os.path.lexists(bound):
-                    with directory(bound, removing=True) as old:
-                        if sweep(old, ()):
-                            raise Refused("the previous reader root could not be cleared; nothing changed")
-                put(db, root=str(root))
-            db.execute("INSERT INTO authority VALUES (?, ?, NULL)", (reference, stage.now()))
-        elif bound != str(root):
-            raise Refused("access is bound to another reader root; nothing changed")
-    db.close()
+    old, notes = None, []
+    with nullcontext() if imported(state) else stage.LedgerLock(stage.ledger_path(approvals), exclusive=False) as held:
+        if held:  # the old tool can't record a decision until this commits
+            old = Legacy(approvals, held, no_ledger)
+            if reference == old.ledger.authority or reference in old.ledger.ended:
+                raise Refused("the reference already names the older, narrower authority;"
+                              " use the new approval's Report ID")
+            separate(root, state, approvals, old.staged_paths(staged))
+        db = open_store(state, create=True)
+        with local_lock(state), transaction(db):
+            if old and db.execute("PRAGMA user_version").fetchone()[0] == 0:
+                for statement in SCHEMA.split(";"):
+                    db.execute(statement)
+                db.execute(f"PRAGMA user_version = {VERSION}")
+                old.store(db, state, staged)
+                notes = old.summary()
+            if any(pin is not None and pin != setting(db, name) for name, pin in pins.items()):
+                raise Refused("the old approvals or ledger isn't the approved snapshot; nothing changed")
+            start_authority(db, state, root, reference)
+        db.close()
+    for note in notes:
+        print(f"Ducklab: {note}")
     print(f"Ducklab: all-project access active under {reference}")
     return refresh(state, timeout, budget)
 
 
+def start_authority(db, state, root, reference):
+    current, bound = active_authority(db), setting(db, "root")
+    if current not in (None, reference):
+        raise Refused("another authority is active; withhold everything first")
+    if current is None:
+        if db.execute("SELECT 1 FROM authority WHERE reference = ?", (reference,)).fetchone():
+            raise Refused("that authority has ended; it cannot be renewed")
+        if bound != str(root):
+            separate(root, state, Path(setting(db, "approvals")), json.loads(setting(db, "staged")))
+            if os.listdir(root):
+                raise Refused("the reader root must be empty; nothing changed")
+            if bound and os.path.lexists(bound):
+                with directory(bound, removing=True) as previous:
+                    if sweep(previous, lambda key: None):
+                        raise Refused("the previous reader root could not be cleared; nothing changed")
+            db.execute("INSERT OR REPLACE INTO settings VALUES ('root', ?)", (str(root),))
+        db.execute("INSERT INTO authority VALUES (?, ?, NULL)", (reference, stage.now()))
+    elif bound != str(root):
+        raise Refused("access is bound to another reader root; nothing changed")
+
+
 def admissible(db, key, digest):
-    """Refuse KEY unless an operator may admit exactly DIGEST now. A capacity retirement is not a withdrawal."""
+    """Refuse KEY unless an operator may admit exactly DIGEST now."""
     where = f"{key[0]}/{key[1]}"
     if active_authority(db) is None:
         raise Refused("access is withheld; no active authority; nothing changed")
-    rows = {source: (known, status) for source, known, status in db.execute(
-        "SELECT source, sha256, state FROM grants WHERE project = ? AND report_id = ?", key)}
-    if "withheld" in rows or rows.get("legacy", (None, None))[1] == "withdrawn":
+    known = db.execute("SELECT sha256, state FROM grants WHERE project = ? AND report_id = ?", key).fetchone()
+    if known and known[1] == "withdrawn":
         raise Refused(f"{where} was withdrawn; it cannot be admitted again")
-    if "individual" in rows:
-        raise Refused(f"{where} is already approved individually; nothing changed")
-    if any(known != digest for known, _ in rows.values()):
-        raise Refused(f"{where} is admitted under another digest; nothing changed")
+    if known and known[0] != digest:
+        raise Refused(f"{where} is approved under another digest; nothing changed")
 
 
 def admit(state, key, digest, timeout):
@@ -460,20 +515,19 @@ def admit(state, key, digest, timeout):
         raise Refused("invalid digest; nothing changed")
     db = open_store(state)
     with local_lock(state):
-        sync_legacy(db)
         admissible(db, key, digest)
         entry = load_copy(db, key, digest)
     entry = entry or stage.fetch(setting(db, "alias"), *key, digest, timeout)
     envelope(entry)
     with local_lock(state):  # everything is decided again: a withdrawal during the fetch wins
-        problems = sync_legacy(db)
         admissible(db, key, digest)
         with transaction(db):
-            save_copy(db, entry)
-            db.execute("INSERT OR IGNORE INTO grants VALUES (?, ?, 'standing', ?, 'active', ?, ?, ?)",
+            if load_copy(db, key, digest) is None:
+                save_copy(db, entry)
+            db.execute("INSERT OR IGNORE INTO grants VALUES (?, ?, ?, 'admit', 'active', ?, ?, ?, NULL)",
                        (*key, digest, active_authority(db), stage.PRIVACY, stage.now()))
-        served, _, more = project_files(db)
-    complain(problems + more)
+        served, _, problems = project_files(db)
+    complain(problems)
     if key not in served:
         raise Refused(f"{key[0]}/{key[1]} is admitted but not served yet; run refresh")
     print(f"Ducklab: {key[0]}/{key[1]} admitted and served")
@@ -481,27 +535,27 @@ def admit(state, key, digest, timeout):
 
 
 def withhold(state, key):
-    """Stop serving KEY for good, or everything until a new `activate` (None). No network, no legacy file.
+    """Stop serving KEY for good, or everything until a new `activate` (None). No network.
 
     The decision is recorded first, so an interruption ends withheld at the next refresh. The bytes are removed
     even if recording fails; the command then fails, because a refresh could restore them.
     """
     db = open_store(state)
     with local_lock(state):
-        problems, foreign = [], 0
+        problems, foreign, moment = [], 0, stage.now()
         try:
             with transaction(db):
                 if key is None:
-                    db.execute("UPDATE authority SET ended_at = ? WHERE ended_at IS NULL", (stage.now(),))
+                    db.execute("UPDATE authority SET ended_at = ? WHERE ended_at IS NULL", (moment,))
                 else:
-                    db.execute("INSERT OR IGNORE INTO grants VALUES (?, ?, 'withheld', NULL, 'withdrawn', ?, NULL, ?)",
-                               (*key, active_authority(db), stage.now()))
+                    db.execute("INSERT INTO grants VALUES (?, ?, NULL, 'withhold', 'withdrawn', NULL, NULL, ?, ?)"
+                               " ON CONFLICT DO UPDATE SET state = 'withdrawn', withdrawn_at = excluded.withdrawn_at"
+                               " WHERE state = 'active'", (*key, moment, moment))
         except sqlite3.Error:
             problems.append("the withdrawal was not recorded; run it again before any refresh")
-        keep = set() if key is None else set(approved(db)[0]) - {key}
         try:
             with directory(setting(db, "root"), removing=True) as root_fd:
-                foreign = sweep(root_fd, keep)
+                foreign = sweep(root_fd, lambda found: None if key in (None, found) else wanted_bytes(db, found))
         except FileNotFoundError:
             pass  # no reader root, so no reader bytes
         if foreign:
@@ -549,7 +603,11 @@ def main():
     grant = commands.add_parser("activate", help="owner: start all-project access in a dedicated reader root")
     grant.add_argument("--reference", required=True, metavar="ID", help="the owner's approval Report ID")
     grant.add_argument("--root", required=True, type=Path, help="empty, dedicated reader directory (mode 0700)")
-    grant.add_argument("--approvals", type=Path, default=stage.APPROVALS)
+    grant.add_argument("--approvals", type=Path, default=stage.APPROVALS, help="old approvals file, imported once")
+    grant.add_argument("--no-ledger", action="store_true",
+                       help="owner: confirm there never was a standing ledger to import")
+    grant.add_argument("--approvals-sha256", metavar="HEX", help="refuse unless the imported approvals file has this")
+    grant.add_argument("--ledger-sha256", metavar="HEX", help="refuse unless the imported standing ledger has this")
     grant.add_argument("--staged", type=Path, default=stage.STAGED, help="existing staging file to reuse copies from")
     update = commands.add_parser("refresh", help="recover the reader files; fetch only what has no verified copy")
     enter = commands.add_parser("admit", help="serve one exact published report after its privacy screen")
@@ -579,7 +637,9 @@ def main():
     state = args.state.absolute()
     if args.action == "activate":
         return activate(state, args.root.absolute(), args.approvals.absolute(), args.staged.absolute(),
-                        args.reference, args.timeout, args.budget)
+                        args.reference, args.no_ledger, dict(approvals_sha256=args.approvals_sha256,
+                                                            ledger_sha256=args.ledger_sha256),
+                        args.timeout, args.budget)
     if args.action == "admit":
         return admit(state, exact_key(args.project, args.report), args.report_sha256, args.timeout)
     if args.action == "withhold":
