@@ -317,6 +317,93 @@ To revoke an approval or stop serving reports, follow this order. A staging file
 
 Keep the approvals file, the standing ledger and the staging file as the pilot's evidence.
 
+## Exact-report access
+
+`ducklab-report-access` serves each approved report as one file at a predictable path, with no limit on how many reports are active. It is opt-in and separate. Until the owner approves a cutover, [Staged reports](#staged-reports) stays as it is. The cutover imports that tool's approvals and ledger once. After that, this tool's private store is the only authority: the old files are never read again, and nothing here ever writes them.
+
+```text
+ROOT/PROJECT/ID.json
+```
+
+`ROOT` is a dedicated private folder that the reader can already open, for example `~/Documents/PILOT/exact`. No index, service, VM access or command is needed to read a report.
+
+### Read one report
+
+Open the exact path for the project and 12-digit report ID. If there is no file, the report isn't approved now. The file is the [VM export](#vm-export) document (`ducklab.report-export.v1`) without its `generator` field, plus `checked_at`, which is when the workstation verified those bytes against the VM. It is at most 64 KiB.
+
+Check that `project` and `report.id` match the path. Then recompute `report.sha256` over `header` + `"\n\n"` + `body`, and `report.body_sha256` over `body`, both in UTF-8. Where the tool can run, `ducklab-report-access lookup --root ROOT --project NAME --report ID` does the same and reads only that file.
+
+### Commands
+
+```sh
+ducklab-report-access activate --reference REPORT_ID --root ROOT --staged ~/Documents/PILOT/reports.json \
+  --approvals-sha256 HEX --ledger-sha256 HEX                                 # owner, once
+ducklab-report-access admit --project NAME --report ID --report-sha256 HEX   # routine, after the privacy screen
+ducklab-report-access refresh                                                # timer or by hand
+ducklab-report-access withhold --project NAME --report ID                    # one report, for good
+ducklab-report-access withhold --all                                         # everything, until a new activate
+```
+
+- **Admission.** The coordinator screens the exact published bytes for privacy, then runs `admit`. That designation is the privacy attestation, and it needs no separate owner decision. Any canonical project works, new ones included, because the VM export refuses a name that isn't a primary checkout. Publication alone admits nothing. A refused admission records nothing, and an identical retry changes nothing.
+- **Import.** The first `activate` reads both old files under the old ledger's lock, checks that neither changed, and commits everything in one transaction. For one project and ID:
+  - An individual approval wins, whatever the ledger says.
+  - Otherwise, a withdrawal in the ledger stays a withdrawal, and `admit` can't undo it.
+  - Otherwise, a standing admission is served, including one the old tool retired only for capacity. The exception is a retired report whose old authority was later revoked: it isn't imported, and serving it needs a new `admit`.
+  - `activate` prints how many of the approved reports the old tool had retired only for capacity. The old tool couldn't withdraw those, so review them at cutover and withhold any that shouldn't be served.
+- **Refused imports.** The first `activate` needs the approved digest of each old file: `--approvals-sha256` and `--ledger-sha256`. It changes nothing if either file has another digest or is missing, malformed, unlocked or in use. An empty ledger counts as missing. If this workstation never had a standing admission, the owner confirms that with `--no-ledger` in place of `--ledger-sha256`, which is refused if the ledger has records. A ledger whose authority was revoked is a normal import: its withdrawals are kept.
+- **After the import.** Editing the old approvals file or running the old tool's `admit` or `revoke` has no effect here. Use this tool's `admit` and `withhold` for every report, imported ones included. A report's approved digest never changes; publish changed content under a new ID.
+- **Withholding.** `withhold` records the decision and then removes the file, with no network. It never waits for a fetch, and a fetch already running can't restore the report. If it can't record the decision, it still removes the bytes, exits non-zero and asks you to run it again. Do that before the next refresh, which could otherwise restore them. `withhold --all` lasts through every refresh until the owner runs `activate` with a new reference. Reports withheld one by one stay withheld after that. Withholding one report can't be undone, so to share that content again, publish it under a new ID. Bytes someone has already read can't be recalled.
+- **Private store.** Decisions and verified copies are in `~/.local/state/ducklab/report-access/authority.sqlite3`, outside the reader root. Copies are kept after a withdrawal, but only privately. The store records its own location and refuses to run from a copy elsewhere.
+- **Cutover record.** `~/.config/ducklab/report-access.cutover.json` is written after the import commits and before any report is served. It holds one digest that binds the import, the store's location, the reader root, the authorities and every withdrawal. It names none of them, and no option moves it. A lock file beside it lets only one command at a time check and write it, so if two first activations overlap, even with different `--state` folders, only one is ever served and the other is refused. While it exists, the old files are never imported again, with any reference, `--state` or `--approvals`. If the store is lost or damaged, or is an older or different copy, nothing is served or admitted. See [Restore the private store](#restore-the-private-store). Never delete or edit the record: without it, a lost store would look like a workstation that never had a cutover.
+- **Refresh.** An approved report is downloaded once. After that, a refresh repairs or restores its file from the private copy, with no network. It first removes every file whose bytes aren't exactly the approved copy, then writes. If a write fails or is interrupted, that path is absent until the next refresh, never stale. It starts no new fetch after `--budget` seconds (600 by default), and the next refresh continues with the rest. Each fetch keeps the staging tool's time and size limits.
+- **Reader root.** It must be a real, private folder of this user, empty at first activation, and must not overlap the private store, the approvals folder, the cutover record's folder or the old staging file's folder. It may sit inside that folder. Links in a report's place are removed, never followed. The tool leaves files it didn't create alone, but reports them and exits non-zero.
+
+### Before activation: reader proof
+
+Run this on the owner workstation from a checkout of the approved commit. It needs Python 3 and Git, uses only invented reports in a throwaway home, and contacts nothing. Name a new empty folder the reader can open, never the live staging folder:
+
+```sh
+install -d -m 700 ~/Documents/PILOT-proof
+python3 -B tests/report_access_reader_proof.py ~/Documents/PILOT-proof
+```
+
+It prints exact paths and digests, then pauses while the reader confirms three things: every file opens and matches, one withheld file is gone, and all files are gone. It then removes what it wrote, and fails if anything is left in the folder.
+
+### Activate
+
+Activate only with the owner's approval of the exact commit and of the all-project scope. The approval reference must be new; the older ddsonic reference is refused.
+
+1. Confirm that `cmp bin/ducklab-report-stage ~/.local/bin/ducklab-report-stage` prints nothing. The new tool loads its verification code from the staging tool beside it. If they differ, stop and report to the owner.
+2. Copy `bin/ducklab-report-access` to `~/.local/bin/` (mode `0755`).
+3. Freeze the old tool: run `systemctl --user disable --now ducklab-report-stage.timer`, and from now on don't edit its approvals file or run its `admit`, `revoke` or `refresh`. In particular, `revoke --authority` before the import would withdraw every standing admission for good. The old staging file stays readable meanwhile.
+4. Record the snapshot with `sha256sum ~/.config/ducklab/report-stage.json ~/.config/ducklab/report-stage.standing.jsonl`.
+5. Create the root with `install -d -m 700 ROOT`, then run the `activate` command above with those two digests. It prints how many approved and withdrawn reports it imported, and how many of them it is bringing back from capacity retirement. If it is interrupted at any point, run the same command again. Until the cutover record exists, nothing has been served; if the store is lost before then, the same command imports afresh. After that, the command continues from the store. Reports in the staging file whose digest is still approved aren't downloaded again.
+6. Check several exact paths against their approved digests, including an old individual approval and an old ddsonic admission. Check that a withdrawn report has no file.
+7. Stop the old serving: `ducklab-report-stage withhold --staged ~/Documents/PILOT/reports.json`. Keep the old approvals file and ledger unchanged as migration evidence.
+8. Enable a timer like the [old one](#workstation-install-examples), under the name `ducklab-report-access`, with `ExecStart=%h/.local/bin/ducklab-report-access refresh`.
+
+### Roll back
+
+1. Stop the new timer: `systemctl --user disable --now ducklab-report-access.timer`.
+2. Run `ducklab-report-access withhold --all` and confirm `ROOT` holds no files.
+3. Keep the private store and both old files as evidence. Leave the old timer off and don't run the old `refresh`: the old files don't know about later withdrawals, so it could serve a withheld report again. To resume, the owner runs `activate` here with a new reference.
+
+If activation fails before step 7 of the cutover, the old staging file is still in place. Whether to go back to the old tool is then the owner's decision, and any report withheld here must first be withdrawn there too.
+
+### Restore the private store
+
+If the private store is lost or damaged, or doesn't match the cutover record, `refresh`, `admit` and `activate` refuse, and files already in `ROOT` stay as they were. The owner supervises the recovery:
+
+1. Stop the timer. Delete the files in `ROOT` by hand to stop serving.
+2. Set the damaged store aside, with any `authority.sqlite3-journal` beside it, and keep both. Leave the cutover record and the old files alone.
+3. Restore the newest copy of `authority.sqlite3` to its original path with mode `0600`, in a directory with mode `0700`. Keep the backup itself unchanged. A usable copy was made while no command was running.
+4. If the copy has every withdrawal, `refresh` works again. If it refuses because the store doesn't match the record, the copy is older. Repeat, in any order, each `withhold` that came after the copy, and if there was a `withhold --all`, that too. If the owner had since activated a new reference, finish with that `activate` command, with the same reference and `ROOT`. A copy older than two such activations can't be made to match.
+
+   If the last `withhold` before the loss was interrupted or exited non-zero, repeat it too, after everything else in this step, **even if `refresh` works without it**. The record may not include that withdrawal, so nothing would refuse, and `refresh` would serve the report again. If the copy lacks no other withdrawal, repeat it before running `refresh`.
+5. Each `withhold` is recorded, but exits non-zero until nothing is missing. Then the store matches and serving can resume. Make no new withdrawal before that: the store could then never match, and you would have to start again from the backup. Reports admitted after the copy need a new `admit`.
+
+If no copy can be made to match, or the record itself is lost or damaged, stop there: nothing is served. A lost record may be replaced by a backup of it, but only beside the current store, never beside a restored one. Otherwise report to the owner. Never delete the record to start over; that would bring back withdrawn reports.
+
 ## Install
 
 Install only after the owner approves it, and only from the landed canonical `main` in `~/ducklab`. PR #12 changed two runtime files, `bin/ducklab-project` and `bin/ducklab-agent-output`. Install both together, because the launcher runs `ducklab-agent-output` from `PATH`.
@@ -381,4 +468,4 @@ If the block stops with an error or either line reads `FAILED`, the revert is ha
 
 ## Tests
 
-`tests/test_visibility_pilot.py`, `tests/test_agent_output_filters.py` and `tests/test_report_staging.py` use only synthetic bindings, snapshots, preferences, approvals and project stores in a throwaway `HOME`. The staging tests reach the export through a fake `ssh` that runs it locally. They also cover standing admission, rotation, withdrawal, interrupted runs, identical individual approvals, an unusable ledger, a ledger kept beside the approvals file away from a synthetic Documents pilot folder, sibling or alternate staging paths that can't change or expose the bound authority, ledger records without an active authority or of the wrong shape, and staging paths beside or above the ledger.
+`tests/test_visibility_pilot.py`, `tests/test_agent_output_filters.py` and `tests/test_report_staging.py` use only synthetic bindings, snapshots, preferences, approvals and project stores in a throwaway `HOME`. The staging tests reach the export through a fake `ssh` that runs it locally. They also cover standing admission, rotation, withdrawal, interrupted runs, identical individual approvals, an unusable ledger, a ledger kept beside the approvals file away from a synthetic Documents pilot folder, sibling or alternate staging paths that can't change or expose the bound authority, ledger records without an active authority or of the wrong shape, and staging paths beside or above the ledger. `tests/test_report_access.py` covers [exact-report access](#exact-report-access) the same way, reading each report as a plain file. That includes a lost, truncated or older private store, a damaged cutover record and an interrupted import.
