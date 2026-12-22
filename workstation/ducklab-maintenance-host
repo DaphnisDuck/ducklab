@@ -1,0 +1,288 @@
+#!/usr/bin/python3 -I
+"""Drive one guest maintenance run from the owner workstation, as the owner, inside the backup lease.
+
+It starts the guest's fixed service over the owner-admin SSH alias, waits for it, restarts the guest only when the
+guest itself says that is due and safe, reconnects the approved relay, and has the guest verify itself. It holds no
+policy of its own. Exit 0: done. 75: deferred, nothing changed. 3: settled, but the owner has something to do.
+`preflight` only checks; `notify` runs the installed mail helper once, so that a night is reported with nobody logged in.
+Anything else: unsettled, so the lease keeps backups of the guest out until a later run verifies it. While such a block
+is open (DUCKLAB_UNSETTLED, from the lease), 0 says only that this run found the guest settled, whatever else it did.
+Guide: docs/scheduled-maintenance.md.
+"""
+
+import json
+import os
+from pathlib import Path
+import pwd
+import re
+import stat
+import subprocess
+import sys
+import time
+import uuid
+
+HOME = Path(pwd.getpwuid(os.getuid()).pw_dir)  # a system service may have no HOME
+CONFIG = HOME / ".config/ducklab/maintenance.json"
+SCHEMA = "ducklab.maintenance-host.v1"
+HELPER = "sudo -n /usr/local/libexec/ducklab/ducklab-maintenance"
+STAGE = Path(__file__).resolve().parent / "ducklab-tool-stage"
+# The guest's root program checks this again. Here it only keeps an odd answer from costing the night.
+OFFER = re.compile(r"(glow) (\d{1,6}(?:\.\d{1,6}){1,3}) ([0-9a-f]{64})\n")
+CHECKED = re.compile(r"none (\d{4}-\d\d-\d\d)\n")
+RECOVERY = re.compile(r"([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}) (\d{1,12})")
+ALIAS = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
+DONE, UNSETTLED, OWNER, DEFERRED = 0, 1, 3, 75
+POLL = 10
+SILENCE = 15 * 60        # how long the guest may be out of reach during a run
+WATCH = 6 * 3600         # after this only the watching ends; the guest's transaction goes on
+RETURN = 10 * 60         # for a restarted guest to answer, and then again for its services
+
+
+def sleep(seconds):
+    time.sleep(seconds)
+
+
+def clock():
+    return time.time()
+
+
+def say(text):
+    print(text, flush=True)
+
+
+def settings():
+    """The owner's private settings, exactly the expected ones. Errors never quote a value."""
+    with open(os.open(CONFIG, os.O_RDONLY | os.O_NOFOLLOW), "rb") as file:
+        status = os.fstat(file.fileno())
+        if not stat.S_ISREG(status.st_mode) or status.st_uid != os.getuid() or status.st_mode & 0o077:
+            raise ValueError("maintenance.json must be your own regular file with mode 0600")
+        document = json.loads(file.read(16 * 1024))
+    if not isinstance(document, dict) or set(document) - {"ssh_config"} != {"schema", "admin_alias", "guest_alias", "relay_ensure", "relay_restart"} \
+            or document["schema"] != SCHEMA or not all(isinstance(document[name], str) and ALIAS.fullmatch(document[name])
+                                                       for name in ("admin_alias", "guest_alias")) \
+            or document["admin_alias"] == document["guest_alias"]:
+        raise ValueError(f"maintenance.json must be a {SCHEMA} document with admin_alias, guest_alias (another one), "
+                         "relay_ensure and relay_restart; ssh_config is optional")
+    for name in ("relay_ensure", "relay_restart"):
+        if not isinstance(document[name], list) or not all(isinstance(part, str) for part in document[name]):
+            raise ValueError(f"{name} must be a command as a list of strings, or empty")
+    options = own_ssh_config(document["ssh_config"]) if "ssh_config" in document else []
+    return dict(document, **{f"{name}_route": [*options, "--", document[f"{name}_alias"]] for name in ("admin", "guest")})
+
+
+def own_ssh_config(path):
+    """The options that make ssh read this file instead of the account's and the system's own, whose includes may not
+    load everywhere. It decides about keys and host keys, so nobody else may be able to change it."""
+    if not isinstance(path, str) or not os.path.isabs(path):
+        raise ValueError("ssh_config must be an absolute path")
+    file = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    status = os.fstat(file)
+    os.close(file)
+    if not stat.S_ISREG(status.st_mode) or status.st_uid != os.getuid() or status.st_mode & 0o022:
+        raise ValueError("ssh_config must be your own regular file that nobody else can write")
+    return ["-F", path]
+
+
+def ssh_command(route, command):
+    """OpenSSH as the owner configured it, host key check included, and never a question. ROUTE is from settings()."""
+    return ["ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=15",
+            "-o", "ServerAliveCountMax=4", *route, command]
+
+
+def ssh(route, arguments, timeout):
+    """(exit status, last line of output) of one fixed guest command; 255 when there was no answer."""
+    command = ssh_command(route, " ".join([HELPER, *arguments]))
+    try:
+        result = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                text=True, errors="replace", timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return 255, ""
+    return result.returncode, (result.stdout.splitlines() or [""])[-1]
+
+
+def relay(command):
+    """The owner's own way to bring the approved relay up. The guest checks whether it works."""
+    if not command:
+        return
+    environment = dict(os.environ, HOME=str(HOME))
+    runtime = f"/run/user/{os.getuid()}"
+    if os.path.isdir(runtime):
+        environment.setdefault("XDG_RUNTIME_DIR", runtime)
+    try:
+        status = subprocess.run(command, env=environment, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL, timeout=60).returncode
+    except (OSError, subprocess.TimeoutExpired) as error:
+        status = type(error).__name__
+    if status:
+        say(f"relay command did not succeed ({status})")
+
+
+def stager(action, seconds):
+    """What the tool stager answers, or nothing: it can neither fail a run nor hold it up for long."""
+    try:
+        shown = subprocess.run([sys.executable, "-I", str(STAGE), action], env=dict(os.environ, HOME=str(HOME)),
+                               stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+                               errors="replace", timeout=seconds)
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    return shown.stdout if shown.returncode == 0 else ""
+
+
+def offered():
+    """The start's arguments for the tool that needs no owner: the version that the stager has verified and handed to
+    the guest's ordinary account, or that this week's check found no update. Without either, the guest keeps it due.
+
+    Only this says so, over the owner's own route; nothing that the ordinary account can write does.
+    """
+    answer = stager("offer", 90)
+    if found := OFFER.fullmatch(answer):
+        return ["--tool", *found.groups()]
+    checked = CHECKED.fullmatch(answer)
+    return ["--no-tool", checked[1]] if checked else []
+
+
+class Guest:
+    def __init__(self, route):
+        self.route = route
+
+    def ask(self, *arguments, timeout=60):
+        status, line = ssh(self.route, list(arguments), timeout)
+        return status, line
+
+    def status(self):
+        code, line = self.ask("status")
+        try:
+            document = json.loads(line) if code == 0 else None
+        except ValueError:
+            return None
+        return document if isinstance(document, dict) and {"active", "hold", "boot"} <= set(document) else None
+
+
+def wait_for_run(guest, run):
+    """The guest's status once RUN has ended, however it ended; None if that cannot be told."""
+    began = heard = clock()
+    while clock() - began < WATCH:
+        status = guest.status()
+        if status is not None:
+            heard = clock()
+            if not status["active"] and (status.get("run") == run or clock() - began > 60):
+                return status
+        elif clock() - heard > SILENCE:
+            return None
+        sleep(POLL)
+    return None
+
+
+def wait_for_boot(guest, before):
+    deadline = clock() + RETURN
+    while clock() < deadline:
+        sleep(POLL)
+        status = guest.status()
+        if status is not None and status["boot"] != before:
+            return True
+    return False
+
+
+def verify(guest, run, patience):
+    """Have the guest check itself until it passes or PATIENCE runs out: DONE, OWNER if it only waits for its
+    restart, else UNSETTLED."""
+    deadline = clock() + patience
+    while True:
+        code, line = guest.ask("verify", "--run", run, timeout=20 * 60)
+        if code == 0:
+            return DONE
+        say(f"not verified: {line}")
+        try:
+            if json.loads(line)["reasons"] == ["restart-owed"]:
+                return OWNER  # healthy, and held until the next chance to restart
+        except (ValueError, KeyError, TypeError):
+            pass
+        if clock() >= deadline:
+            return UNSETTLED
+        sleep(2 * POLL)
+
+
+def maintain(mode, config):
+    guest, run = Guest(config["admin_route"]), uuid.uuid4().hex[:12]
+    before = guest.status()
+    if before is None:
+        say("the guest or its maintenance service is not available")
+        return DEFERRED
+    relay(config["relay_ensure"])
+    image = RECOVERY.fullmatch(os.environ.get("DUCKLAB_RECOVERY", ""))  # from the lease; without it the guest refuses
+    tool = offered() if mode != "preflight" and "automatic" in (before.get("weekly_due") or []) else []
+    code, line = guest.ask("start", mode, "--run", run, "--host-time", str(int(clock())),
+                           *(["--recovery-target", image[1], "--recovery-at", image[2]] if image else []), *tool)
+    if code not in (0, 255):
+        say(f"not started: {line}")
+        return DEFERRED if code == DEFERRED else OWNER
+    # Without an answer it may have started, so from here on only the guest's own status counts.
+    status = wait_for_run(guest, run)
+    if status is None:
+        say("lost the guest during the run")
+        return UNSETTLED
+    if status.get("run") != run:
+        say("the guest's service did not start")
+        return UNSETTLED if status["hold"] else OWNER
+    say(f"outcome={status.get('outcome')} reasons={','.join(status.get('reasons') or [])} packages={status.get('packages')}")
+    if status.get("state") != "finished":
+        say("the guest's service ended early")
+        return UNSETTLED
+    restarted = False
+    if status.get("reboot_due"):
+        code, line = guest.ask("reboot", "--run", run, timeout=20 * 60)
+        if code in (0, 255):
+            if not wait_for_boot(guest, status["boot"]):
+                say("the guest did not come back from its restart")
+                return UNSETTLED
+            restarted = True
+            relay(config["relay_restart"])
+        else:
+            say(f"not restarted: {line}")
+    after = guest.status()
+    if after is None:
+        return UNSETTLED
+    if after["hold"]:
+        if (settled := verify(guest, run, RETURN if restarted else 2 * POLL)) != DONE:
+            return settled
+        after = guest.status()
+    if after is None or after["active"] or after["hold"] or after.get("run") != run:
+        say("the guest did not confirm that it is settled")
+        return UNSETTLED
+    if os.environ.get("DUCKLAB_UNSETTLED"):
+        return DONE  # what else there is to do, the guest reports by itself
+    if status.get("outcome") == "deferred":
+        return DEFERRED
+    trouble = any(tool.get("outcome") in ("failed", "rolled-back") for tool in status.get("tools") or [])
+    return OWNER if status.get("outcome") == "failed" or trouble else DONE
+
+
+def notify():
+    """The reviewed mail helper with its own private settings, once. The recovery hold and lease are already final."""
+    return subprocess.run([str(HOME / ".local/bin/ducklab-health-mail"), "check"], env=dict(os.environ, HOME=str(HOME)),
+                          stdin=subprocess.DEVNULL, timeout=9 * 60).returncode
+
+
+def main(arguments):
+    if arguments == ["notify"]:
+        return notify()
+    if arguments not in (["scheduled"], ["manual"], ["preflight"]):
+        raise ValueError("usage: ducklab-maintenance-host scheduled|manual|preflight|notify")
+    try:
+        config = settings()
+    except (ValueError, OSError) as error:
+        say(f"not started: {error}")
+        return OWNER
+    result = maintain(arguments[0], config)
+    if arguments[0] != "preflight" and result != UNSETTLED:
+        # Last, so it takes nothing from the window; under the lease, so no backup of the guest is running.
+        stager("deliver", 10 * 60)
+    return result
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except (ValueError, OSError, subprocess.SubprocessError) as error:
+        print(f"Ducklab: {error}", file=sys.stderr)
+        sys.exit(2)

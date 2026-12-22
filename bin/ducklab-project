@@ -28,6 +28,8 @@ from zoneinfo import ZoneInfo
 HOME = Path.home()
 STATE = HOME / ".local/state/ducklab"
 DEFAULT = "ddsonic"
+# Root-owned, written only by the guest's maintenance service; absent where that is not installed.
+MAINTENANCE = Path("/var/lib/ducklab-maintenance")
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
 # Set by select() once the project checkout is verified.
 PROJECT = REPO = REPO_GIT = DATA = ACTIVITY = BUILD = RUNS = REPORTS = CONFIG = None
@@ -235,6 +237,34 @@ def activity_view():
                 time.sleep(0.4)
 
 
+def share_launch_lock():
+    """Keep scheduled maintenance out while the returned descriptor is open; refuse while it runs or must recover.
+
+    Launches share the lock and never wait. Maintenance takes it exclusively, or defers. The hold outlives a
+    reboot or a killed run, and only a passed verification removes it. docs/scheduled-maintenance.md
+    """
+    if not MAINTENANCE.exists():
+        return None
+    lock = os.open(MAINTENANCE / "launch.lock", os.O_RDONLY)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except BlockingIOError:
+        raise ValueError("guest maintenance is running; start this again when it has finished") from None
+    if (MAINTENANCE / "hold.json").exists():
+        raise ValueError("guest maintenance left a recovery hold; nothing starts until the guest is verified "
+                         "(docs/scheduled-maintenance.md, Recovery)")
+    return lock
+
+
+def guard(command, umask):
+    """Become COMMAND, holding the launch lock until it and everything it started have ended."""
+    lock = share_launch_lock()
+    if lock is not None:
+        os.set_inheritable(lock, True)
+    os.umask(umask)  # the caller's, not this launcher's private one
+    os.execvp(command[0], command)
+
+
 def execution_directory(scratch):
     """The real directory a logged command runs in; never changes directory on the caller's behalf.
 
@@ -430,6 +460,7 @@ def share_gocache(lock, interrupts, marker):
 
 def run_build(issue, actor, command, *, scratch=False, isolated_gocache=False):
     cwd = execution_directory(scratch)
+    launch_lock = share_launch_lock()  # held until this process ends; the command does not inherit it
     identifier = uuid.uuid4().hex[:12]
     prefix = f"{issue} {actor} {identifier}"
     run = RUNS / f"{identifier}.log"
@@ -731,6 +762,7 @@ def order_tabs(tabs):
 
 
 def agent_view():
+    launch_lock = share_launch_lock()  # held for as long as Claude runs
     os.environ["TZ"] = ZONE
     os.environ.update(CLAUDE_SUBAGENTS)
     subprocess.run(["claude", "agents", "--cwd", str(REPO), "--model", CLAUDE_MODEL, "--effort", CLAUDE_EFFORT],
@@ -779,6 +811,7 @@ def launch(setup_only=False):
     if setup_only:
         print(f"{PROJECT} workspace ready\n{commands()}")
         return
+    share_launch_lock()  # only a check: an open Herdr with idle panes does not keep maintenance out
     if not (sys.stdin.isatty() and sys.stdout.isatty()):
         raise ValueError("open the launcher in an interactive terminal")
     os.chdir(REPO)
@@ -794,6 +827,7 @@ USAGE = """Usage: ducklab-project [--project NAME] COMMAND  (NAME is a checkout 
        ducklab-project [--setup-only|--layout|agents]
        ducklab-project event ISSUE ACTOR started|progress|waiting|resumed|done MESSAGE
        ducklab-project log ISSUE ACTOR [--scratch] [--isolated-gocache] -- COMMAND [ARGS...]
+       ducklab-project guard -- COMMAND [ARGS...]  (run a detached agent; maintenance waits for it)
        ducklab-project adjudicate ISSUE ACTOR RUN_ID REASON  (close a run that recorded no result)
        ducklab-project publish ISSUE ACTOR FILE.md|-
        ducklab-project reports | report ID [--raw] | build-log ID
@@ -805,7 +839,7 @@ USAGE = """Usage: ducklab-project [--project NAME] COMMAND  (NAME is a checkout 
 
 
 def main(args):
-    os.umask(0o077)
+    umask = os.umask(0o077)
     if args[:1] in (["--help"], ["-h"]):
         print(USAGE)
         return 0
@@ -842,6 +876,8 @@ def main(args):
             if any(argument == "--project" or argument.startswith("--project=") for argument in arguments):
                 raise ValueError("put --project before the command: ducklab-project --project NAME agent-output ...")
             agent_output(*(arguments or ["follow"]))
+        case ["guard", "--", *command] if command:
+            guard(command, umask)
         case ["agent-view"]:
             agent_view()
         case ["activity-view"]:

@@ -1,0 +1,16 @@
+[Unit]
+Description=Find and verify new versions of the Ducklab guest's tools, without changing the guest
+
+[Service]
+Type=oneshot
+# The ordinary workstation account: no root, no login, and nothing it downloads is run.
+User=%i
+NoNewPrivileges=yes
+PrivateTmp=yes
+UMask=0077
+Nice=10
+IOSchedulingClass=idle
+ExecStart=/usr/bin/python3 -I /usr/local/libexec/ducklab/ducklab-tool-stage discover
+# Ends well before the 04:00 window, whatever a vendor's server does. The next night tries again.
+TimeoutStartSec=2h
+SyslogIdentifier=ducklab-tool-stage

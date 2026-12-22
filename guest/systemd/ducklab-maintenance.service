@@ -1,0 +1,15 @@
+[Unit]
+Description=Ducklab guest maintenance, started by the owner workstation under its backup lease
+# Guide: docs/scheduled-maintenance.md in the Ducklab repository.
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/libexec/ducklab/ducklab-maintenance run
+# No deadline of maintenance's own, 05:00 included, cuts a package transaction off. When the guest itself is shut down
+# or this is stopped, the program waits for its transaction and starts nothing after it. That is not a guarantee:
+# systemd forces a shutdown after 30 minutes (JobTimeoutSec of reboot.target and poweroff.target), and the
+# hypervisor can end the guest at any time. The recovery hold covers both.
+TimeoutStartSec=infinity
+TimeoutStopSec=infinity
+KillMode=process
+SyslogIdentifier=ducklab-maintenance

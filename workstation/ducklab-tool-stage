@@ -1,0 +1,780 @@
+#!/usr/bin/python3 -I
+"""Find, download and verify new versions of the guest's tools, on the owner workstation, as its ordinary account.
+
+    discover        what a night does: each vendor's stable version, once a week; what is newer is staged here
+    show            the staged versions, their digests, and what each still needs
+    offer           for ducklab-maintenance-host: hand over the one tool that needs no owner and name its digest,
+                    or say that this week's check found no update
+    deliver         for ducklab-maintenance-host: copy what the owner has to try into the guest's ordinary account
+    push NAME       the same for one tool, now; nothing is activated by any of these
+    status          what the health mail may report, as JSON
+
+It never runs a downloaded file, uses no login and no root. A version is staged only when every byte agrees with what
+the vendor itself published for it: Anthropic's signed manifest, the SHA-256 that GitHub's or Go's release list gives,
+or a Git commit. Anything missing, odd or too large is refused, and the installed version stays.
+Guide: docs/scheduled-maintenance.md, Tools.
+"""
+
+import argparse
+import contextlib
+from datetime import datetime, timedelta
+import fcntl
+import gzip
+import hashlib
+import http.client
+from importlib.machinery import SourceFileLoader
+from importlib.util import module_from_spec, spec_from_loader
+import json
+import os
+from pathlib import Path, PurePosixPath
+import re
+import resource
+import shlex
+import shutil
+import subprocess
+import sys
+import tarfile
+import threading
+import time
+import urllib.error
+from urllib.parse import urljoin, urlsplit
+import urllib.request
+from zoneinfo import ZoneInfo
+import zlib
+
+
+def load_host():
+    """The ducklab-maintenance-host installed beside this file: one reader of the owner's settings for both."""
+    sys.dont_write_bytecode = True
+    loader = SourceFileLoader("ducklab_maintenance_host", str(Path(__file__).resolve().parent / "ducklab-maintenance-host"))
+    module = module_from_spec(spec_from_loader(loader.name, loader))
+    loader.exec_module(module)
+    return module
+
+
+host = load_host()
+CACHE = host.HOME / ".cache/ducklab/tool-stage"         # the files, NAME-VERSION/; one version of each tool
+STATE = host.HOME / ".local/state/ducklab/tool-stage"   # catalog.json and receipts.jsonl
+SCHEMA, INSTALLED = "ducklab.tool-catalog.v1", "ducklab.tools-installed.v1"
+ZONE = ZoneInfo("America/Chicago")
+MIB = 2 ** 20
+FREE_BYTES = 4 * 2 ** 30
+JSON_BYTES, UNPACKED_BYTES, MEMBERS, KEEP = 8 * MIB, 1024 * MIB, 20_000, 400
+FILE_SECONDS = 25 * 60       # for one download
+PAGE_SECONDS = 2 * 60        # for one of a vendor's small documents
+FAILING = 3 * 24 * 3600      # a night or two without a vendor, or without this timer, is not news
+VERSION = re.compile(r"\d{1,6}(?:\.\d{1,6}){1,3}")
+SHA256, COMMIT = re.compile(r"[0-9a-f]{64}"), re.compile(r"[0-9a-f]{40}")
+TARGET = "x86_64-unknown-linux-musl"
+CLAUDE_URL, CLAUDE_HOSTS = "https://downloads.claude.ai", {"downloads.claude.ai"}
+CLAUDE_KEY = "31DDDE24DDFAB679F42D7BD2BAA929FF1A7ECACE"  # as published in the vendor's setup guide
+API, API_HOSTS = "https://api.github.com/repos", {"api.github.com"}
+ASSET_HOSTS = {"github.com", "release-assets.githubusercontent.com", "objects.githubusercontent.com"}
+GO_URL, GO_HOSTS = "https://go.dev/dl/", {"go.dev", "dl.google.com"}
+SKILLS, SKILLS_URL, GIT_PROTOCOL = "mattpocock/skills", "https://github.com/mattpocock/skills.git", "https"
+# What each tool still needs once its files are verified. None: the guest may try it by itself and keep or undo it.
+NEEDS = {
+    "claude": "your check of this version with its login, model and effort",
+    "codex": "your check of this version with its login, model and effort",
+    "glow": None,
+    "go": "a reviewed change of the version that projects and ducklab-project pin",
+    "herdr": "your managed-pane smoke test of this version",
+    "skills": "your review of the changed instructions",
+}
+AUTOMATIC = "glow"
+APPROVABLE = {"claude", "codex", "herdr"}  # by an entry in the guest's tools.json
+DELIVERED = APPROVABLE | {"go"}            # the skills' difference is read on the workstation
+GUEST_FREE_BYTES, DELIVER_SECONDS = 4 * 2 ** 30, 8 * 60
+FILE_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]*(?:/[A-Za-z0-9_][A-Za-z0-9._-]*)*")
+FAILURES = (ValueError, KeyError, TypeError, AttributeError, OSError, subprocess.SubprocessError, EOFError, zlib.error,
+            RecursionError, http.client.HTTPException)
+
+
+class Unusable(Exception):
+    """Why a source is not used now: a fixed name, without anything the source said."""
+
+
+def now():
+    return time.time()
+
+
+def free_bytes():
+    return shutil.disk_usage(CACHE).free
+
+
+def week():
+    """The Sunday that began this week, by the local date."""
+    today = datetime.fromtimestamp(now(), ZONE).date()
+    return (today - timedelta(days=(today.weekday() + 1) % 7)).isoformat()
+
+
+def numbers(version):
+    return tuple(map(int, version.split(".")))
+
+
+def need(pattern, value, reason):
+    if not isinstance(value, str) or not pattern.fullmatch(value):
+        raise Unusable(reason)
+    return value
+
+
+# --- Downloads
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *_):
+        return None  # opened() decides
+
+
+def request(url):
+    """The answer to one GET, whatever its status. The name of the client says nothing about its owner."""
+    try:
+        return urllib.request.build_opener(NoRedirect).open(
+            urllib.request.Request(url, headers={"User-Agent": "tool-stage/1", "Accept-Encoding": "identity"}), timeout=60)
+    except urllib.error.HTTPError as error:
+        return error
+
+
+def opened(url, hosts):
+    """The answer at URL, following only redirects to HTTPS on HOSTS."""
+    for _ in range(4):
+        try:
+            parts = urlsplit(url)
+            good = parts.scheme == "https" and parts.hostname in hosts and parts.port in (None, 443) and parts.username is None
+        except ValueError:
+            good = False
+        if not good:
+            raise Unusable("address")
+        response = request(url)
+        if response.status == 200:
+            return response
+        with response:
+            if response.status not in (301, 302, 303, 307, 308):
+                raise Unusable(f"http-{response.status}")
+            url = urljoin(url, response.headers.get("Location") or "")
+    raise Unusable("redirects")
+
+
+def pieces(url, hosts, limit, seconds=None):
+    """The bytes at URL, at most LIMIT of them and not for longer than SECONDS (else FILE_SECONDS) and one wait for the network."""
+    ends, left = time.monotonic() + (seconds or FILE_SECONDS), limit
+    with opened(url, hosts) as response:
+        while data := response.read1(min(MIB, left + 1)):  # what has arrived, so that a slow server cannot hold this up
+            left -= len(data)
+            if left < 0:
+                raise Unusable("too-large")
+            if time.monotonic() > ends:
+                raise Unusable("too-slow")
+            yield data
+        if getattr(response, "length", None):  # read1 does not mind an early end
+            raise Unusable("size")
+
+
+def small(url, hosts, limit=JSON_BYTES):
+    return b"".join(pieces(url, hosts, limit, PAGE_SECONDS))
+
+
+def document(url, hosts):
+    return json.loads(small(url, hosts))
+
+
+def download(url, hosts, digest, size, limit, target):
+    """Write exactly the published file to TARGET, or raise."""
+    if type(size) is not int or not 0 < size <= limit:
+        raise Unusable("too-large")
+    if free_bytes() < FREE_BYTES:
+        raise Unusable("disk-space")
+    found, length = hashlib.sha256(), 0
+    with target.open("xb") as file:
+        for data in pieces(url, hosts, limit):
+            file.write(data)
+            found.update(data)
+            length += len(data)
+    if length != size:
+        raise Unusable("size")
+    if found.hexdigest() != digest:
+        raise Unusable("digest")
+
+
+class Bounded:
+    """What a compressed file unpacks to, up to UNPACKED_BYTES."""
+
+    def __init__(self, file):
+        self.file, self.left = file, UNPACKED_BYTES
+
+    def read(self, size):
+        data = self.file.read(size)
+        self.left -= len(data)
+        if self.left < 0:
+            raise Unusable("too-large")
+        return data
+
+
+def unpack(archive, folder, target):
+    """Write the members for which TARGET names a path below FOLDER. One odd member anywhere refuses the archive."""
+    seen = set()
+    try:
+        with gzip.open(archive) as inner, tarfile.open(fileobj=Bounded(inner), mode="r|") as tar:
+            for member in tar:
+                name = str(PurePosixPath(member.name))
+                if not (member.isreg() or member.isdir()) or member.issparse() or member.name.startswith("/") \
+                        or ".." in member.name.split("/") or "\\" in name or not name.isprintable() \
+                        or member.isreg() and name in seen or len(seen) > MEMBERS:
+                    raise Unusable("archive-member")
+                seen.add(name)
+                path = target(name) if member.isreg() else None
+                if path:
+                    path = folder / path
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    with path.open("xb") as file:
+                        shutil.copyfileobj(tar.extractfile(member), file, MIB)
+                    path.chmod(0o755 if member.mode & 0o111 else 0o644)
+    except (tarfile.TarError, OSError, EOFError, zlib.error, ValueError):
+        raise Unusable("archive") from None
+
+
+# --- Vendors. Each takes the installed version and returns None, or (version, integrity, fetch): what the vendor
+# published to check the files against, and a function that puts exactly those files into a folder.
+
+def newer(version, installed):
+    return numbers(version) > numbers(installed)
+
+
+def github(repo, tag, installed, names, hosts=ASSET_HOSTS, limit=400 * MIB):
+    """(version, {name: asset}) of a newer stable release in REPO, every asset with the SHA-256 GitHub lists for it."""
+    row = document(f"{API}/{repo}/releases/latest", API_HOSTS)
+    if row["draft"] is not False or row["prerelease"] is not False:
+        raise Unusable("not-stable")
+    found = tag.fullmatch(row["tag_name"])
+    if not found:
+        raise Unusable("version")
+    version = need(VERSION, found[1], "version")
+    if not newer(version, installed):
+        return None
+    assets = {}
+    for name in names(version):
+        listed = [asset for asset in row["assets"] if asset["name"] == name and asset["state"] == "uploaded"]
+        if len(listed) != 1:
+            raise Unusable("no-asset")
+        asset, = listed
+        digest = need(re.compile(r"sha256:[0-9a-f]{64}"), asset["digest"], "no-digest").removeprefix("sha256:")
+        url = f"https://github.com/{repo}/releases/download/{row['tag_name']}/{name}"
+        if asset["browser_download_url"] != url:
+            raise Unusable("address")
+        assets[name] = lambda target, url=url, digest=digest, size=asset["size"]: download(url, hosts, digest, size, limit, target)
+        assets[name].digest = digest
+    return version, assets
+
+
+def digests(assets):
+    return {name: asset.digest for name, asset in assets.items()}
+
+
+def unpacked(asset, folder, target):
+    """Download one archive beside FOLDER, unpack what TARGET wants, and drop the archive."""
+    archive = folder.parent / "archive"
+    archive.unlink(missing_ok=True)
+    asset(archive)
+    unpack(archive, folder, target)
+    archive.unlink()
+
+
+def signed(data, signature, work):
+    """Whether Anthropic's pinned release key made SIGNATURE over DATA, asked of gpg with an empty keyring of its own."""
+    key, home = small(f"{CLAUDE_URL}/keys/claude-code.asc", CLAUDE_HOSTS, 256 * 1024), work / "gnupg"
+    home.mkdir(mode=0o700)
+    for name, content in (("key", key), ("data", data), ("signature", signature)):
+        (work / name).write_bytes(content)
+
+    def gpg(*arguments):
+        return subprocess.run(["gpg", "--homedir", str(home), "--batch", "--no-tty", "--no-autostart", *arguments],
+                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+                              errors="replace", timeout=60)
+    try:
+        shown = gpg("--with-colons", "--import-options", "show-only", "--import", str(work / "key"))
+        rows = [line.split(":") for line in shown.stdout.splitlines()]
+        primaries = [rows[at + 1][9] for at, row in enumerate(rows[:-1]) if row[0] == "pub" and rows[at + 1][0] == "fpr"]
+        if shown.returncode or primaries != [CLAUDE_KEY] or gpg("--import", str(work / "key")).returncode:
+            return False
+        checked = gpg("--status-fd", "1", "--verify", str(work / "signature"), str(work / "data"))
+    except FileNotFoundError:
+        return False
+    lines = [line.split() for line in checked.stdout.splitlines() if line.startswith("[GNUPG:] ")]
+    kinds, valid = [line[1] for line in lines], [line for line in lines if line[1] == "VALIDSIG"]
+    # GOODSIG excludes an expired or revoked key or signature; the last field is the primary key's fingerprint.
+    return checked.returncode == 0 and kinds.count("GOODSIG") == 1 and len(valid) == 1 and valid[0][-1] == CLAUDE_KEY \
+        and not {"BADSIG", "ERRSIG", "EXPSIG", "EXPKEYSIG", "REVKEYSIG"} & set(kinds)
+
+
+def claude(installed, work):
+    base = f"{CLAUDE_URL}/claude-code-releases"
+    version = need(VERSION, small(f"{base}/stable", CLAUDE_HOSTS, 64).decode("ascii", "replace").strip(), "version")
+    if not newer(version, installed):
+        return None
+    manifest = small(f"{base}/{version}/manifest.json", CLAUDE_HOSTS)
+    if not signed(manifest, small(f"{base}/{version}/manifest.json.sig", CLAUDE_HOSTS, 64 * 1024), work):
+        raise Unusable("signature")
+    row = json.loads(manifest)
+    if row["version"] != version:
+        raise Unusable("version")
+    platform = row["platforms"]["linux-x64"]
+    digest = need(SHA256, platform["checksum"], "no-digest")
+
+    def fetch(folder):
+        download(f"{base}/{version}/linux-x64/claude", CLAUDE_HOSTS, digest, platform["size"], 600 * MIB, folder / "claude")
+        (folder / "claude").chmod(0o755)
+    return version, {"claude": digest}, fetch
+
+
+def codex(installed, work):
+    cli, package = f"codex-{TARGET}.tar.gz", f"codex-app-server-package-{TARGET}.tar.gz"
+    if not (found := github("openai/codex", re.compile(r"rust-v(.+)"), installed, lambda _: (cli, package))):
+        return None
+    version, assets = found
+
+    def helper(name):
+        if name == "codex-package.json":
+            return "../about.json"  # beside the folder: it only says what the archive is
+        return {"bin/codex-code-mode-host": "codex-code-mode-host"}.get(name) or (name if name.startswith("codex-resources/") else None)
+
+    def fetch(folder):
+        unpacked(assets[cli], folder, {f"codex-{TARGET}": "codex"}.get)
+        unpacked(assets[package], folder, helper)
+        about = folder.parent / "about.json"
+        if not about.is_file() or not {"codex", "codex-code-mode-host", "codex-resources"} <= {path.name for path in folder.iterdir()}:
+            raise Unusable("archive-files")
+        if json.loads(about.read_bytes()[:64 * 1024])["version"] != version:
+            raise Unusable("version")
+    return version, digests(assets), fetch
+
+
+def herdr(installed, work):
+    asset = "herdr-linux-x86_64"
+    if not (found := github("herdrdev/herdr", re.compile(r"v(.+)"), installed, lambda _: (asset,), limit=150 * MIB)):
+        return None
+    version, assets = found
+
+    def fetch(folder):
+        assets[asset](folder / "herdr")
+        (folder / "herdr").chmod(0o755)
+    return version, digests(assets), fetch
+
+
+def glow(installed, work):
+    if not (found := github("charmbracelet/glow", re.compile(r"v(.+)"), installed,
+                            lambda version: (f"glow_{version}_Linux_x86_64.tar.gz",), limit=60 * MIB)):
+        return None
+    version, assets = found
+    (name, asset), = assets.items()
+
+    def fetch(folder):
+        unpacked(asset, folder, {f"{name.removesuffix('.tar.gz')}/glow": "glow", "glow": "glow"}.get)
+        if not (folder / "glow").is_file():
+            raise Unusable("archive-files")
+        (folder / "glow").chmod(0o755)
+    return version, digests(assets), fetch
+
+
+def go(installed, work):
+    """The archive stays packed: nothing here or in the guest changes the pinned toolchain."""
+    rows = [row for row in document(f"{GO_URL}?mode=json", GO_HOSTS) if row["stable"] is True]
+    versions = {need(VERSION, row["version"].removeprefix("go"), "version"): row for row in rows}
+    if not versions:
+        raise Unusable("not-stable")
+    version = max(versions, key=numbers)
+    if not newer(version, installed):
+        return None
+    name = f"go{version}.linux-amd64.tar.gz"
+    listed = [file for file in versions[version]["files"] if file["filename"] == name]
+    if len(listed) != 1:
+        raise Unusable("no-asset")
+    digest = need(SHA256, listed[0]["sha256"], "no-digest")
+    return version, {name: digest}, \
+        lambda folder: download(GO_URL + name, GO_HOSTS, digest, listed[0]["size"], 200 * MIB, folder / name)
+
+
+def git(repo, *arguments, output=subprocess.PIPE):
+    """Git with nobody's configuration, one protocol, and no file larger than a repository of texts needs."""
+    environment = dict(PATH=os.environ.get("PATH", os.defpath), HOME=str(repo.parent), LC_ALL="C.UTF-8", GIT_TERMINAL_PROMPT="0",
+                       GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL="/dev/null", GIT_ALLOW_PROTOCOL=GIT_PROTOCOL,
+                       **{name: value for name, value in os.environ.items() if name.lower() in ("https_proxy", "no_proxy")})
+    done = subprocess.run(["git", "-c", "transfer.fsckObjects=true", "-c", "http.followRedirects=false", "-C", str(repo), *arguments],
+                          env=environment, stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.PIPE, timeout=300,
+                          preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_FSIZE, (64 * MIB, 64 * MIB)))
+    if done.returncode:
+        raise Unusable("commit-gone" if b"not our ref" in done.stderr else "git")
+    return done.stdout.decode().strip() if output is subprocess.PIPE else None
+
+
+def unlike(version, commit, installed):
+    """Whether a release of the skills is newer than what is INSTALLED, or the same version from another commit."""
+    latest = max(numbers(row["version"]) for row in installed)
+    return numbers(version) > latest or any(numbers(version) == latest == numbers(row["version"]) and commit != row["commit"]
+                                            for row in installed)
+
+
+def skills(installed, work):
+    """Texts that tell agents what to do: staged as the difference to what is installed, for a person to read.
+
+    The release has no files of its own, and its tag can be moved, so Git's own object IDs are the integrity: the tag
+    must still be the object that GitHub's API names, and everything is then taken from that commit.
+    """
+    if not installed:
+        return None
+    row = document(f"{API}/{SKILLS}/releases/latest", API_HOSTS)
+    if row["draft"] is not False or row["prerelease"] is not False:
+        raise Unusable("not-stable")
+    tag = need(re.compile(r"v\d{1,6}(?:\.\d{1,6}){1,3}"), row["tag_name"], "version")
+    version = tag.removeprefix("v")
+    if not unlike(version, None, installed):
+        return None  # older
+    pinned = need(COMMIT, document(f"{API}/{SKILLS}/git/ref/tags/{tag}", API_HOSTS)["object"]["sha"], "no-digest")
+    repo = work / "repo"
+    repo.mkdir()
+    git(repo, "init", "--quiet", "--bare")
+    git(repo, "fetch", "--quiet", "--depth", "1", "--no-tags", SKILLS_URL, f"refs/tags/{tag}:refs/tags/new")
+    if git(repo, "rev-parse", "refs/tags/new") != pinned:
+        raise Unusable("moved")
+    commit, tree = (git(repo, "rev-parse", f"refs/tags/new^{{{kind}}}") for kind in ("commit", "tree"))
+    if not unlike(version, commit, installed):
+        return None
+
+    def fetch(folder):
+        with (folder / "source.tar").open("xb") as file:
+            git(repo, "archive", "--format=tar", commit, output=file)
+        for old in sorted({row["commit"] for row in installed}):
+            try:
+                git(repo, "fetch", "--quiet", "--depth", "1", "--no-tags", SKILLS_URL, old)
+            except Unusable as error:
+                if str(error) != "commit-gone":
+                    raise
+                (folder / f"no-changes-from-{old}.txt").write_text(
+                    f"The source no longer has the installed commit {old}, so there is no difference to read.\n"
+                    "Compare source.tar with the installed files. Until you have, what is installed stays.\n")
+                continue
+            with (folder / f"changes-from-{old}.patch").open("xb") as file:
+                git(repo, "diff", "--no-color", "--no-ext-diff", "--no-textconv", old, commit, output=file)
+    return version, {"commit": commit, "tree": tree}, fetch
+
+
+VENDORS = dict(claude=claude, codex=codex, glow=glow, go=go, herdr=herdr, skills=skills)
+
+
+# --- The guest
+
+def ask_guest(route, command, limit, seconds):
+    """What a fixed COMMAND of the guest's ordinary account prints, or None."""
+    with subprocess.Popen(host.ssh_command(route, command), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                          stderr=subprocess.DEVNULL) as child:
+        timer = threading.Timer(seconds, child.kill)
+        timer.start()
+        try:
+            data = child.stdout.read(limit + 1)
+            if len(data) > limit:
+                child.kill()
+            return data if child.wait() == 0 and len(data) <= limit else None
+        finally:
+            timer.cancel()
+
+
+def installed_versions(route):
+    """{tool: version, or None if the guest lacks it}, exactly in the expected form, or None. Reads only."""
+    data = ask_guest(route, "/usr/bin/python3 -I /usr/local/libexec/ducklab/ducklab-tools installed", 16 * 1024, 300)
+    try:
+        row = json.loads(data)
+        versions, plugins = row["versions"], row["skills"]
+        if set(row) != {"schema", "versions", "skills"} or row["schema"] != INSTALLED or set(versions) != set(VENDORS) - {"skills"} \
+                or not all(value is None or VERSION.fullmatch(value) for value in versions.values()) \
+                or not all(set(plugin) == {"version", "commit"} and VERSION.fullmatch(plugin["version"])
+                           and COMMIT.fullmatch(plugin["commit"]) for plugin in plugins):
+            return None
+    except FAILURES:
+        return None
+    return dict(versions, skills=plugins or None)
+
+
+OUTCOMES = {0: "handed-over", 3: "collision", 4: "present", 6: "no-space"}
+
+
+def staging(action, name, version, files, **more):
+    """The guest's own program does all work in its staging folder, where a name may be the owner's, or a link."""
+    entry = json.dumps(dict(name=name, version=version, files=files, **more))
+    return f"/usr/bin/python3 -I /usr/local/libexec/ducklab/ducklab-tools {action} {shlex.quote(entry)}"
+
+
+def hand_over(route, name, entry, seconds):
+    """Copy a staged version into the guest account's ~/incoming/ducklab-tools, whole and verified there, or not at all.
+
+    A folder of that name is compared, and never changed: it is `present`, or somebody's own and a `collision`.
+    """
+    files, folder = entry["files"], CACHE / f"{name}-{entry['version']}"
+    command = staging("receive", name, entry["version"], files, free=GUEST_FREE_BYTES,
+                      sizes={path: (folder / path).stat().st_size for path in files},
+                      programs=[path for path in files if os.access(folder / path, os.X_OK)])
+    with subprocess.Popen(host.ssh_command(route, command), stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                          stderr=subprocess.DEVNULL) as child:
+        timer = threading.Timer(seconds, child.kill)
+        timer.start()
+        try:
+            with contextlib.suppress(BrokenPipeError):  # the guest needs no more; its status says why
+                for path in files:
+                    with (folder / path).open("rb") as file:
+                        shutil.copyfileobj(file, child.stdin)
+            with contextlib.suppress(BrokenPipeError):
+                child.stdin.close()
+            return OUTCOMES.get(child.wait(), "failed")
+        except OSError:
+            return "failed"  # a file here
+        finally:
+            child.kill()  # without effect once it has ended; the guest drops what was cut short
+            timer.cancel()
+            with contextlib.suppress(OSError):
+                child.stdin.close()
+
+
+def retire(route, name, copy):
+    """Remove an earlier copy from the guest: only files that still are what was put there, and folders left empty."""
+    return ask_guest(route, staging("retire", name, copy["version"], copy["files"]), 1024, 60) is not None
+
+
+# --- The catalog
+
+def load():
+    """The catalog, or an empty one. Starting over costs a download and at worst one repeated message."""
+    try:
+        catalog = json.loads((STATE / "catalog.json").read_text())
+        if catalog["schema"] == SCHEMA and all(isinstance(catalog[name], dict) for name in ("tools", "checked", "installed")):
+            return catalog
+    except FAILURES:
+        pass
+    return dict(schema=SCHEMA, ran_at=0, installed={}, tools={}, checked={})
+
+
+def replace(path, text):
+    temporary = path.with_suffix(".tmp")
+    temporary.write_text(text)
+    temporary.replace(path)
+
+
+def save(catalog):
+    replace(STATE / "catalog.json", json.dumps(catalog, indent=1) + "\n")
+
+
+def receipt(**row):
+    path = STATE / "receipts.jsonl"
+    lines = path.read_text().splitlines()[1 - KEEP:] if path.exists() else []
+    replace(path, "\n".join([*lines, json.dumps(dict(at=now(), **row))]) + "\n")
+
+
+def digest(path):
+    if path.is_symlink() or not path.is_file():
+        return None
+    with path.open("rb") as file:
+        return hashlib.file_digest(file, "sha256").hexdigest()
+
+
+def intact(name, entry):
+    folder = CACHE / f"{name}-{entry['version']}"
+    return bool(entry["files"]) and all(digest(folder / path) == value for path, value in entry["files"].items())
+
+
+def drop(name, keep=None):
+    """Remove the staged versions of a tool, except the folder KEEP."""
+    for path in CACHE.glob(f"{name}-*"):
+        if path.name != keep:
+            shutil.rmtree(path)
+
+
+def stage(name, version, fetch, work):
+    """Put verified files in place, and only then remove the version before them. Their digests by path."""
+    folder, place = work / "files", CACHE / f"{name}-{version}"
+    folder.mkdir()
+    fetch(folder)
+    files = {str(path.relative_to(folder)): digest(path) for path in sorted(folder.rglob("*")) if not path.is_dir()}
+    if not 0 < len(files) <= 200 or not all(map(FILE_NAME.fullmatch, files)):
+        raise Unusable("archive-files")
+    if place.exists():
+        shutil.rmtree(place)
+    folder.rename(place)
+    drop(name, keep=place.name)
+    return files
+
+
+def check(name, catalog):
+    """(outcome, reason) of asking one vendor. The catalog's entry is what is staged now, or gone."""
+    installed, old = catalog["installed"][name], catalog["tools"].get(name)
+    if not installed:
+        found, reason = None, "not-installed"
+    else:
+        work = CACHE / f".work-{name}"
+        shutil.rmtree(work, ignore_errors=True)
+        work.mkdir()
+        try:
+            found, reason = VENDORS[name](installed, work), "not-newer"
+            if found:
+                version, integrity, fetch = found
+                if old and (old["version"], old["integrity"]) == (version, integrity) and intact(name, old):
+                    return "staged", "already"
+                files = stage(name, version, fetch, work)
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
+    if not found:
+        catalog["tools"].pop(name, None)
+        drop(name)
+        return "current", reason
+    # Of what the vendor published, not of the files here, so the same release is always the same candidate.
+    identity = hashlib.sha256(json.dumps([name, version, integrity], sort_keys=True).encode()).hexdigest()
+    catalog["tools"][name] = dict(version=version, integrity=integrity, files=files, id=identity, at=now())
+    return "staged", ""
+
+
+def discover(route):
+    catalog, failed = load(), False
+    catalog["ran_at"] = now()
+    catalog["installed"] = installed_versions(route) or catalog["installed"]
+    for name in VENDORS:
+        row = catalog["checked"].get(name, {})
+        entry = catalog["tools"].get(name)
+        if row.get("week") == week() and (not entry or intact(name, entry)):
+            continue
+        try:
+            if not catalog["installed"]:
+                raise Unusable("guest-unknown")  # nothing to compare with, so nothing worth a download
+            (outcome, reason), done = check(name, catalog), week()
+        except (Unusable, *FAILURES) as error:
+            outcome, reason, done = "failed", str(error) if isinstance(error, Unusable) else f"error-{type(error).__name__}", None
+            failed = True
+        catalog["checked"][name] = dict(week=done, at=now(), outcome=outcome, reason=reason,
+                                        failing_since=None if done else row.get("failing_since") or now())
+        save(catalog)
+        receipt(tool=name, outcome=outcome, reason=reason, version=catalog["tools"].get(name, {}).get("version"))
+        print(f"{name}: {outcome} {reason}".rstrip(), flush=True)
+    save(catalog)
+    return int(failed)
+
+
+def candidates(catalog):
+    """{tool: entry} of what is staged and newer than what the guest last said it has."""
+    found = {}
+    for name, entry in catalog["tools"].items():
+        installed = catalog["installed"].get(name)
+        if installed and (unlike(entry["version"], entry["integrity"]["commit"], installed) if name == "skills"
+                          else newer(entry["version"], installed)):
+            found[name] = entry
+    return found
+
+
+def status(catalog):
+    rows, silent = catalog["checked"].values(), catalog["ran_at"] and now() - catalog["ran_at"] > FAILING
+    found = candidates(catalog)
+    since = [row.get("failing_since") for row in rows] + [entry.get("undelivered_since") for entry in found.values()]
+    failing = len(VENDORS) if silent else sum(bool(start) and now() - start >= FAILING for start in since)
+    # The owner is asked only about what is already where it can be tried.
+    ready = [entry["id"] for name, entry in found.items() if NEEDS[name] and (name not in DELIVERED or entry.get("delivered"))]
+    return dict(schema="ducklab.tool-stage.v1", failing=failing, candidates=sorted(ready))
+
+
+def approval(name, entry):
+    return json.dumps(dict(name=name, version=entry["version"], approval="", acceptance="", files=entry["files"]))
+
+
+def show(catalog):
+    for name, row in sorted(catalog["checked"].items()):
+        print(f"{name}: {row['outcome']} {row['reason']}".rstrip())
+    for name, entry in sorted(candidates(catalog).items()):
+        print(f"\n{name} {entry['version']}  candidate {entry['id'][:12]}  in {CACHE / name}-{entry['version']}")
+        print(f"  needs {NEEDS[name] or 'nobody: the guest tries it on its next weekly run and undoes it if it fails'}")
+        for kind, values in (("published", entry["integrity"]), ("file", entry["files"])):
+            for what, value in values.items():
+                print(f"  {kind} {value} {what}")
+        if name in APPROVABLE:
+            print(f"  {'in the guest' if entry.get('delivered') else 'not in the guest yet'}; "
+                  f"with approval and acceptance filled in, for tools.json: {approval(name, entry)}")
+
+
+def give(route, catalog, name, seconds):
+    """Hand over the staged version of a tool and record how that went. The guest keeps two versions of each."""
+    entry = catalog["tools"][name]
+    copies = catalog.setdefault("copies", {}).setdefault(name, [])  # what this program itself has put there
+    this = dict(version=entry["version"], files=entry["files"])
+    for old in [copy for copy in copies if copy["version"] == this["version"] and copy != this]:
+        if retire(route, name, old):  # the vendor has replaced the files of this release
+            copies.remove(old)
+    outcome = hand_over(route, name, entry, seconds)
+    if outcome == "handed-over" and this not in copies:
+        copies.append(this)
+    entry["delivered"] = outcome in ("handed-over", "present")
+    entry["undelivered_since"] = None if entry["delivered"] else entry.get("undelivered_since") or now()
+    while entry["delivered"] and len(copies) > 2 and retire(route, name, copies[0]):
+        copies.pop(0)
+    save(catalog)
+    receipt(tool=name, outcome=outcome, reason="", version=entry["version"])
+    return outcome
+
+
+def push(route, catalog, name):
+    entry = candidates(catalog).get(name)
+    if not entry or not intact(name, entry):
+        raise ValueError(f"no newer version of {name} is staged and intact")
+    outcome = give(route, catalog, name, 30 * 60)
+    if not entry["delivered"]:
+        raise ValueError(f"the guest did not take the files: {outcome}")
+    print(f"{outcome}: ~/incoming/ducklab-tools/{name}-{entry['version']}; it still needs {NEEDS[name] or 'nobody'}")
+
+
+def deliver(route, catalog):
+    """Put every candidate that the owner has to try into the guest, once, so that it is there before anyone is asked."""
+    ends = time.monotonic() + DELIVER_SECONDS
+    for name, entry in sorted(candidates(catalog).items()):
+        if name in DELIVERED and not entry.get("delivered") and time.monotonic() < ends and intact(name, entry):
+            print(f"{name}: {give(route, catalog, name, ends - time.monotonic())}", flush=True)
+
+
+def offer(route, catalog):
+    """Name the version that may be tried without the owner, or say that this week's check found none. Neither without
+    a check of this week. When the copy fails the version is still named: the guest then finds nothing usable and
+    leaves it due."""
+    if catalog["checked"].get(AUTOMATIC, {}).get("week") != week():
+        return
+    entry = candidates(catalog).get(AUTOMATIC)
+    if not entry:
+        print("none", week())
+    elif set(entry["files"]) == {AUTOMATIC} and intact(AUTOMATIC, entry):
+        give(route, catalog, AUTOMATIC, 60)
+        print(AUTOMATIC, entry["version"], entry["files"][AUTOMATIC])
+
+
+def main(arguments):
+    os.umask(0o077)
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    commands = parser.add_subparsers(dest="action", required=True)
+    for name in ("discover", "show", "status", "offer", "deliver"):
+        commands.add_parser(name)
+    commands.add_parser("push").add_argument("name", choices=sorted(VENDORS))
+    args = parser.parse_args(arguments)
+    if os.geteuid() == 0:
+        raise ValueError("run as the ordinary workstation account")
+    if args.action in ("show", "status"):
+        catalog = load()
+        print(json.dumps(status(catalog))) if args.action == "status" else show(catalog)
+        return 0
+    for folder in (CACHE, STATE):
+        folder.mkdir(parents=True, exist_ok=True)
+    route = host.settings()["guest_route"]
+    with (STATE / "lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise ValueError("another ducklab-tool-stage is at work") from None
+        if args.action == "discover":
+            return discover(route)
+        catalog = load()
+        push(route, catalog, args.name) if args.action == "push" else dict(offer=offer, deliver=deliver)[args.action](route, catalog)
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except FAILURES as error:
+        print(f"Ducklab: {error}", file=sys.stderr)
+        sys.exit(2)

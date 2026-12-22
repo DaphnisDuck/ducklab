@@ -1,0 +1,11 @@
+[Unit]
+Description=Nightly check for tool versions still to be looked up this week, for the workstation account %i
+
+[Timer]
+# An hour that exists exactly once on every day of the year. Each vendor is asked once a week, from Sunday on.
+OnCalendar=*-*-* 00:30:00 America/Chicago
+AccuracySec=1min
+Persistent=false
+
+[Install]
+WantedBy=timers.target

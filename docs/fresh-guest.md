@@ -247,7 +247,7 @@ Expected last output: `true  BASE  SHA` (tab-separated). Then read the published
 
 ## Vendor artifacts
 
-Tool binaries are staged on the host, checksum-verified, and copied in; the guest proxy never needs a download host. Record each version and checksum on the tracking issue.
+Tool binaries are staged on the host, checksum-verified, and copied in; the guest proxy never needs a download host. Record each version and checksum on the tracking issue. Once [scheduled maintenance](scheduled-maintenance.md#tools) is installed, `ducklab-tool-stage` does the finding, checking and staging of new versions; the steps here are for a new guest and for doing it by hand.
 
 - **Claude Code** (official artifact host `downloads.claude.ai`), on the host:
 
@@ -316,6 +316,8 @@ Optional, for the interactive project views:
   systemctl --user start ducklab-retention.service && journalctl --user -u ducklab-retention.service -n 20 -o cat
   ```
 
+Optional, installed by the owner as root: [scheduled maintenance](scheduled-maintenance.md), which updates Debian every night and finds, verifies and, where that is safe, activates new tool versions every week. Until then Debian's own daily updates from the [admin bootstrap](#steps) stay in charge.
+
 ## GitHub path
 
 - **Review and merge** follow [`engineering.md`](../engineering.md). For this repository, the push, draft PR and owner-authorized merge run on the host ([Publishing a result](#publishing-a-result)), with the same SHA checks.
@@ -363,6 +365,8 @@ Both roles run as detached user services with the same Claude command:
 - `--setenv CLAUDE_CODE_DISABLE_AUTO_MEMORY=1` turns off auto memory for that unit only.
 - `--model claude-opus-5-6 --effort medium` is the owner-authorized exact model and effort for every Claude role, and the three `CLAUDE_CODE_SUBAGENT_*` variables hold subagents to the same. Every Writer and Reviewer keeps the exact flags on its own command line. Never add `--fallback-model` or raise the effort for a role. Details are in [Agent settings](../README.md#agent-settings).
 
+`ducklab-project guard` keeps [scheduled maintenance](scheduled-maintenance.md) out while the agent runs, refuses to start it during maintenance or a recovery hold, and then becomes the agent's own process. For another project, name that project.
+
 1. **Writer.** Scotty writes `$HANDOFFS/writer.md`, then:
 
    ```sh
@@ -372,6 +376,7 @@ Both roles run as detached user services with the same Claude command:
      --setenv CLAUDE_CODE_SUBAGENT_MODEL_FORCE=1 \
      --setenv CLAUDE_CODE_SUBAGENT_EFFORT=medium \
      -p StandardInput=file:"$HANDOFFS/writer.md" \
+     ducklab-project --project ducklab guard -- \
      claude -p --output-format json --model claude-opus-5-6 --effort medium --setting-sources user,project \
        --permission-mode auto --strict-mcp-config \
        --settings '{"enabledPlugins":{"mattpocock-skills@mattpocock":true}}'

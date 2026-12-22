@@ -1,0 +1,87 @@
+#!/bin/sh
+# Install or remove the root-owned parts of scheduled maintenance, by the owner. Guide: docs/scheduled-maintenance.md
+#   Run `guest install` and `workstation install` from a fresh root-only copy of the approved commit, the rest from
+#   /usr/local/libexec/ducklab.
+#   guest install|activate|deactivate|remove     workstation install|remove
+# It never starts a run, enables a timer or restarts anything.
+# `guest install` changes nothing by itself. `guest activate` ends Debian's own daily updates in favour of the
+# maintenance window, so it needs a preflight that the workstation started and that passed within a day. Tests set DESTDIR to a throwaway root.
+set -eu
+
+usage() { echo 'Usage: ducklab-maintenance-install guest install|activate|deactivate|remove | workstation install|remove' >&2; exit 2; }
+die() { echo "ducklab-maintenance-install: $*" >&2; exit 1; }
+[ $# -eq 2 ] || usage
+to=${DESTDIR:-}
+[ -n "$to" ] || [ "$(id -u)" -eq 0 ] || die "run as root"
+source=$(cd "$(dirname "$0")/.." && pwd)
+libexec=$to/usr/local/libexec/ducklab units=$to/etc/systemd/system
+state=$to/var/lib/ducklab-maintenance lease=$to/var/lib/ducklab-lease
+dropin=$to/etc/apt/apt.conf.d/99ducklab-maintenance
+umask 022
+reload() { [ -n "$to" ] || systemctl daemon-reload; }
+
+case "$1 $2" in
+"guest install")
+    if [ -z "$to" ]; then
+        for program in apt-get runuser linux-version python3; do
+            command -v "$program" >/dev/null || die "$program is missing"
+        done
+        id ducklab >/dev/null || die "no ducklab account"
+        case $(systemctl show -p ActiveState --value ducklab-maintenance.service) in
+            inactive | failed) ;; *) die "maintenance is running" ;;
+        esac
+    fi
+    install -d -m 0755 "$libexec" "$units" "$state" "$to/etc/ducklab-maintenance"
+    cd "$source"
+    install -m 0755 -t "$libexec" bin/ducklab-health bin/ducklab-maintain \
+        guest/maintenance/ducklab-maintenance guest/maintenance/ducklab-maintenance-check guest/maintenance/ducklab-tools \
+        bin/ducklab-maintenance-install
+    install -m 0644 -t "$libexec" guest/maintenance/99ducklab-maintenance
+    install -m 0644 -t "$units" guest/systemd/ducklab-maintenance.service
+    [ -e "$state/launch.lock" ] || install -m 0644 /dev/null "$state/launch.lock"
+    reload
+    ;;
+"guest activate")
+    [ -x "$libexec/ducklab-maintenance" ] || die "install first"
+    [ -n "$(find "$state/preflight-passed" -mmin -1440 2>/dev/null)" ] || die "no preflight passed in the last day"
+    install -m 0644 "$libexec/99ducklab-maintenance" "$dropin"
+    ;;
+"guest deactivate")
+    rm -f "$dropin"
+    ;;
+"guest remove")
+    [ ! -e "$state/hold.json" ] || die "a recovery hold is open; verify the guest first"
+    rm -f "$dropin" "$units/ducklab-maintenance.service"
+    for name in ducklab-health ducklab-maintain ducklab-maintenance ducklab-maintenance-check ducklab-tools \
+        99ducklab-maintenance ducklab-maintenance-install; do
+        rm -f "$libexec/$name"
+    done
+    [ ! -d "$state" ] || mv "$state" "$state.removed-$(date +%Y%m%d%H%M%S)"
+    reload
+    ;;
+"workstation install")
+    install -d -m 0755 "$libexec" "$units" "$lease"
+    cd "$source"
+    install -m 0755 -t "$libexec" workstation/ducklab-backup-lease workstation/ducklab-maintenance-host \
+        workstation/ducklab-maintenance-setup workstation/ducklab-tool-stage bin/ducklab-maintenance-install
+    install -m 0644 -t "$units" workstation/systemd/ducklab-maintenance@.service \
+        workstation/systemd/ducklab-maintenance@.timer workstation/systemd/ducklab-maintenance-now@.service \
+        workstation/systemd/ducklab-tool-stage@.service workstation/systemd/ducklab-tool-stage@.timer
+    reload
+    ;;
+"workstation remove")
+    for marker in "$lease"/*.marker; do
+        [ ! -e "$marker" ] || die "$(basename "$marker" .marker) is running or was interrupted; resolve it first"
+    done
+    ! grep -rqs --include='*.conf' ducklab-backup-lease "$units" || die "a backup still uses the lease; remove its drop-in first"
+    rm -f "$units/ducklab-maintenance@.service" "$units/ducklab-maintenance@.timer" "$units/ducklab-maintenance-now@.service" \
+        "$units/ducklab-tool-stage@.service" "$units/ducklab-tool-stage@.timer"
+    for name in ducklab-backup-lease ducklab-maintenance-host ducklab-maintenance-setup ducklab-tool-stage \
+        ducklab-maintenance-install; do
+        rm -f "$libexec/$name"
+    done
+    reload
+    ;;
+*) usage ;;
+esac
+echo "$1 $2: done"

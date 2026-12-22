@@ -1,0 +1,14 @@
+[Unit]
+Description=Scheduled Ducklab guest maintenance
+
+[Service]
+Type=oneshot
+# Root holds the lease; everything else runs as the workstation account %i.
+ExecStart=/usr/local/libexec/ducklab/ducklab-backup-lease maintenance -- runuser -u %i -- /usr/bin/python3 -I /usr/local/libexec/ducklab/ducklab-maintenance-host scheduled
+# Deferred, and waiting for the owner: reported through the health mail, not as a failed unit.
+SuccessExitStatus=75 3
+TimeoutStartSec=infinity
+# Reports the result even when nobody is logged in: the account's own reviewed helper and settings, run once as %i.
+ExecStopPost=-runuser -u %i -- /usr/bin/python3 -I /usr/local/libexec/ducklab/ducklab-maintenance-host notify
+TimeoutStopSec=10min
+SyslogIdentifier=ducklab-maintenance

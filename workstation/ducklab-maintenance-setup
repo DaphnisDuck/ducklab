@@ -1,0 +1,159 @@
+#!/usr/bin/python3 -I
+"""Help the owner install scheduled maintenance on the workstation. It only reads and prints; it changes nothing.
+
+    draft --guest-unit UNIT --target UUID [--wait SECONDS] OTHER_UNIT...
+        From what systemd has loaded for these backup units now: the drop-in that puts each under the lease, and the
+        matching /etc/ducklab-lease.json. Read both before you install them. Units already under it give the same.
+    check
+        As the workstation account that runs maintenance: whether everything that a preflight needs is there.
+Guide: docs/scheduled-maintenance.md, Install.
+"""
+
+import argparse
+from importlib.machinery import SourceFileLoader
+from importlib.util import module_from_spec, spec_from_loader
+import json
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+
+
+def load(name):
+    """A program installed beside this one: its reading of units, settings and ssh is the one that will count."""
+    sys.dont_write_bytecode = True
+    loader = SourceFileLoader(name.replace("-", "_"), str(Path(__file__).resolve().parent / name))
+    module = module_from_spec(spec_from_loader(loader.name, loader))
+    loader.exec_module(module)
+    return module
+
+
+lease, host = load("ducklab-backup-lease"), load("ducklab-maintenance-host")
+FAILURES = (ValueError, KeyError, TypeError, IndexError, OSError, subprocess.SubprocessError)
+GUEST_ACCOUNT = "ducklab"
+AGE_HOURS = 180
+
+
+def loaded(unit):
+    """(the unit's own backup command, its start timeout in seconds), if it can run under the lease as it is."""
+    if not lease.UNIT.fullmatch(unit):
+        raise ValueError(f"{unit} is not a service name")
+    service, manager, interface = lease.SYSTEMD
+    [[path]] = lease.bus("call", service, manager, f"{interface}.Manager", "LoadUnit", "s", unit)
+    state, stale = lease.bus("get-property", service, path, f"{interface}.Unit", "LoadState", "NeedDaemonReload")
+    condition, before, commands, after, timeout, user = lease.bus(
+        "get-property", service, path, f"{interface}.Service", "ExecCondition", "ExecStartPre", "ExecStart", "ExecStartPost",
+        "TimeoutStartUSec", "User")
+    if state != "loaded" or stale is not False:
+        raise ValueError(f"{unit} is not loaded as it is on disk; see systemctl status and daemon-reload")
+    if user not in ("", "root"):
+        raise ValueError(f"{unit} runs as another account; only root can take the lease")
+    if condition or before or after or len(commands) != 1:
+        raise ValueError(f"{unit} must have exactly one ExecStart and nothing around it")
+    program, words, ignored = commands[0][:3]
+    if ignored or program != words[0]:
+        raise ValueError(f"{unit} has a prefix such as - or @ before its command")
+    if words[:2] == [lease.PROGRAM, "backup"]:
+        words = words[words.index("--") + 1:]
+    if not words or not words[0].startswith("/") or any("$" in word or word == ";" or not word.isprintable() for word in words):
+        raise ValueError(f"{unit} has a variable or a character in its command that the lease would not see as systemd does")
+    return words, timeout / 10 ** 6
+
+
+def quoted(word):
+    """WORD as systemd reads it back from a unit file."""
+    word = word.replace("%", "%%")
+    return word if re.fullmatch(r"[A-Za-z0-9_@%+=:,./-]+", word) else '"' + word.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def draft(guest_unit, target, wait, others):
+    if not lease.UUID.fullmatch(target):
+        raise ValueError("--target is the UUID that virsh domuuid prints for the guest")
+    if len({guest_unit, *others}) != len(others) + 1:
+        raise ValueError("name each unit once")
+    units, text = {}, []
+    for number, unit in enumerate([guest_unit, *others]):
+        command, timeout = loaded(unit)
+        if number == 0:
+            covering = command
+            if not 0 <= wait < timeout:
+                raise ValueError(f"{unit} would be stopped after {timeout:.0f}s, so it cannot wait {wait}s first")
+        elif command == covering:
+            raise ValueError(f"{unit} runs the same command as {guest_unit}, so it covers the guest too; only one unit can")
+        options = ["vm", "--wait", str(wait)] if number == 0 else [f"host{number if number > 1 else ''}", "--not-guest"]
+        units[unit] = [*options, "--", *command]
+        text += [f"# /etc/systemd/system/{unit}.d/ducklab-lease.conf", "[Service]", "ExecStart=",
+                 "ExecStart=" + " ".join(map(quoted, [lease.PROGRAM, "backup", *units[unit]])), ""]
+    print("\n".join([*text, "# /etc/ducklab-lease.json (this line is not part of it)"]))
+    print(json.dumps(dict(schema=lease.SCHEMA, backup="vm", target=target, max_age_hours=AGE_HOURS, command=covering, units=units), indent=1))
+    return 0
+
+
+def answer(route, command):
+    """(exit status, lines) of a fixed command in the guest, exactly as maintenance will connect."""
+    done = subprocess.run(host.ssh_command(route, command), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                          stderr=subprocess.DEVNULL, text=True, errors="replace", timeout=60)
+    return done.returncode, done.stdout.split("\n")
+
+
+def strict_keys(route):
+    """Whether ssh, as configured for this ROUTE, refuses a guest whose host key it does not know."""
+    shown = subprocess.run(["ssh", *route[:-2], "-G", *route[-2:]], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30, check=True)
+    values = dict(line.split(" ", 1) for line in shown.stdout.lower().splitlines() if " " in line)
+    return values["stricthostkeychecking"] in ("true", "yes", "ask") and "/dev/null" not in values["userknownhostsfile"]
+
+
+def check():
+    config = host.settings()
+    admin, guest = config["admin_route"], config["guest_route"]
+    ready = json.loads(subprocess.run([sys.executable, "-I", str(Path(lease.__file__)), "status"], stdin=subprocess.DEVNULL,
+                                      capture_output=True, text=True, timeout=60, check=True).stdout)
+
+    def plain_account():
+        status, lines = answer(guest, "id -un; if sudo -n true 2>/dev/null; then echo sudo; fi")
+        return status == 0 and [line for line in lines if line] == [GUEST_ACCOUNT]
+
+    def admin_route():
+        status, lines = answer(admin, f"{host.HELPER} status")
+        return status == 0 and "active" in json.loads(lines[0])
+
+    wrong = 0
+    for name, holds, advice in (
+            ("host-keys", lambda: strict_keys(admin) and strict_keys(guest),
+             "ssh must check the guest's host key against a known_hosts file: StrictHostKeyChecking yes or ask"),
+            ("guest-account", plain_account, f"guest_alias must log in unattended as {GUEST_ACCOUNT}, which must not have sudo"),
+            ("guest-admin", admin_route, "admin_alias must reach the installed guest helper unattended, through sudo -n"),
+            ("backup-units", lambda: ready["units"] == "ok", f"{ready.get('units')}; see draft"),
+            ("recovery-image", lambda: ready["recovery"] == "ok", f"{ready.get('recovery')}; verify an image, then attest it"),
+            ("interrupted", lambda: not ready["interrupted"], "a backup or maintenance run was interrupted; see Recovery"),
+            ("programs", lambda: all(map(shutil.which, ("gpg", "git", "tar"))), "tool discovery needs gpg, git and tar")):
+        try:
+            good = holds()
+        except FAILURES:
+            good = False
+        wrong += not good
+        print(f"ok {name}" if good else f"NO {name}: {advice}")
+    return int(bool(wrong))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    commands = parser.add_subparsers(dest="action", required=True)
+    drafting = commands.add_parser("draft")
+    drafting.add_argument("--guest-unit", required=True, metavar="UNIT", help="the backup that stops or copies the guest")
+    drafting.add_argument("--target", required=True, metavar="UUID", help="what virsh domuuid prints for the guest")
+    drafting.add_argument("--wait", type=int, default=5400, metavar="SECONDS", help="how long that backup may wait for maintenance")
+    drafting.add_argument("others", nargs="+", metavar="OTHER_UNIT", help="backups that neither stop nor copy the guest, "
+                                                                         "at least the workstation's own")
+    commands.add_parser("check")
+    args = parser.parse_args()
+    return check() if args.action == "check" else draft(args.guest_unit, args.target, args.wait, args.others)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except FAILURES as error:
+        print(f"ducklab-maintenance-setup: {error}", file=sys.stderr)
+        sys.exit(2)

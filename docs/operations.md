@@ -276,11 +276,15 @@ The hourly timer is [installed separately](fresh-guest.md#agent-tooling). To sto
 
 Leave the module cache (`go clean -modcache`) alone unless the owner agrees, because an offline guest may be unable to download it again. Other directories under `~/.cache` belong to the assignment that made them: check ownership, then remove that one directory. Never clear `~/.cache` as a whole. Prefer `--isolated-gocache` for one-off clean builds, since the launcher removes that cache itself.
 
+### Scheduled maintenance
+
+[`scheduled-maintenance.md`](scheduled-maintenance.md) covers the nightly Debian updates, the weekly tool discovery and activation, the restart, the lease shared with the workstation's backups, and recovery. "Guest maintenance is running" or "recovery hold" in a refused launch comes from there.
+
 ### Health mail
 
 The guest can't send mail, and its egress stays that way. Instead, `ducklab-health-mail` on the owner workstation runs `ducklab-maintain summary` in the guest over the existing SSH alias. The summary is one JSON document of fixed condition names and whole numbers. The helper refuses anything else, and takes the message wording from its own list. No process, path, project, run or repository content is in the summary or the mail.
 
-A condition is journalled at every check and mailed once, when it is new. It counts as new again only after a day's absence. If the relay refuses a message, the next check tries again. A healthy guest sends nothing. Three failed checks in a row are a condition too (`guest-unreachable`).
+A condition is journalled at every check and mailed once, when it is new. It counts as new again only after a day's absence. If the relay refuses a message, the next check tries again. A healthy guest sends nothing, and neither does a maintenance run that succeeded, whatever it updated. A staged tool version that needs a decision is mailed once for each release. Three failed checks in a row are a condition too (`guest-unreachable`).
 
 Install on the workstation, with the owner's approval, after the guest has the matching `ducklab-maintain`. `SENDMAIL` is the absolute path of the relay's sendmail-compatible command, which must accept `-i -t` and set the sender itself. The address goes only in this private file:
 
@@ -291,6 +295,8 @@ install -d -m 0700 ~/.config/ducklab
 {"schema": "ducklab.health-mail.v1", "ssh_alias": "ducklab", "to": "OWNER_ADDRESS", "sendmail": "SENDMAIL"}
 JSON
 ```
+
+An optional `"ssh_config"` names a private ssh configuration to use instead of the account's and the system's, as in [scheduled maintenance](scheduled-maintenance.md#install).
 
 Then verify real delivery once, by hand, before enabling anything. The first command sends one labelled test message through a transient unit, without contacting the guest. Exit 0 means only that the relay accepted it, so confirm that it arrived. The second runs one real check, which mails only if there is a condition:
 

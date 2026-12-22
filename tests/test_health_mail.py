@@ -28,6 +28,11 @@ class HealthMailTest(unittest.TestCase):
                            f'printf "%s\\n" "$@" > "{self.root}/relay.args"; cat > "{self.outbox}/$(ls "{self.outbox}" | wc -l)"')
         self.settings()
         self.reply({})
+        installed = '"/usr/local/libexec/ducklab/ducklab-'
+        self.assertEqual(MAIL.read_text().count(installed), 2)
+        self.program = self.root / "ducklab-health-mail"
+        self.program.write_text(MAIL.read_text().replace(installed, f'"{self.stubs}/ducklab-'))
+        self.program.chmod(0o755)
 
     def stub(self, name, script):
         (self.stubs / name).write_text(f"#!/bin/sh\n{script}\n")
@@ -46,9 +51,19 @@ class HealthMailTest(unittest.TestCase):
         (self.root / "reply").write_text(text)
         (self.root / "ssh.exit").write_text(str(status))
 
+    def lease(self, **changes):
+        """Install the workstation's own lease, answering with these values."""
+        document = dict(schema="ducklab.lease.v1", deferred=0, owner_action=False, interrupted=[])
+        self.stub("ducklab-backup-lease", f"[ \"$*\" = status ] && echo '{json.dumps({**document, **changes})}'")
+
+    def tools(self, **changes):
+        """Install the workstation's tool stager, answering with these values."""
+        document = dict(schema="ducklab.tool-stage.v1", failing=0, candidates=[])
+        self.stub("ducklab-tool-stage", f"[ \"$*\" = status ] && echo '{json.dumps({**document, **changes})}'")
+
     def run_mail(self, *args):
         env = dict(os.environ, HOME=str(self.home), PATH=f"{self.stubs}:{os.environ['PATH']}")
-        return subprocess.run([str(MAIL), *(args or ["check"])], env=env, capture_output=True, text=True, timeout=30)
+        return subprocess.run([str(self.program), *(args or ["check"])], env=env, capture_output=True, text=True, timeout=30)
 
     def sent(self):
         return [path.read_text() for path in sorted(self.outbox.iterdir())]
@@ -121,6 +136,75 @@ class HealthMailTest(unittest.TestCase):
                 self.assertEqual(result.returncode, 1)
                 self.assertNotIn("SECRET", result.stdout + result.stderr + "".join(self.sent()))
 
+    def test_a_successful_night_sends_nothing_whatever_it_changed(self):
+        self.lease()
+        self.tools()
+        for _ in range(3):
+            self.assertEqual(self.run_mail().returncode, 0)
+        self.assertEqual(self.sent(), [])
+        for success in ("maintenance-updated", "maintenance-tools", "maintenance-rebooted"):
+            self.reply({success: 1})
+            self.assertEqual(self.run_mail().returncode, 1, "a success is no longer a condition at all")
+        self.assertNotIn("updated", "".join(self.sent()))
+
+    def test_a_candidate_is_mailed_once_and_only_another_one_again(self):
+        first, second, third = (letter * 64 for letter in "abc")
+        for candidates, mails in (([], 0), ([first], 1), ([first], 1), ([first, second], 2), ([second], 2), ([third], 3), ([], 3)):
+            with self.subTest(candidates=candidates):
+                self.tools(candidates=candidates)
+                self.assertEqual(self.run_mail().returncode, 0)
+                self.assertEqual(len(self.sent()), mails)
+        self.assertIn("tools-candidate (1)", self.sent()[0])
+        self.assertNotIn(first, "".join(self.sent()))
+
+    def test_a_candidate_whose_message_was_refused_is_mailed_later(self):
+        self.tools(candidates=["a" * 64])
+        self.run_mail()
+        self.tools(candidates=["b" * 64])
+        (self.root / "relay.down").touch()
+        self.assertEqual(self.run_mail().returncode, 1)
+        (self.root / "relay.down").unlink()
+        self.run_mail()
+        self.run_mail()
+        self.assertEqual(len(self.sent()), 2)
+
+    def test_a_candidate_outlives_days_of_checks_without_another_message(self):
+        self.tools(candidates=["a" * 64])
+        for _ in range(4):
+            self.run_mail()
+            self.forget_time(25 * 3600)
+        self.assertEqual(len(self.sent()), 1)
+
+    def test_tool_discovery_that_keeps_failing_is_mailed_and_a_strange_answer_counts_as_that(self):
+        self.tools(failing=2)
+        self.run_mail()
+        self.assertIn("tools-discovery (2)", self.sent()[0])
+        for script in ("echo SECRET", "exit 1", """echo '{"failing": 0, "candidates": ["SECRET"]}'"""):
+            self.stub("ducklab-tool-stage", script)
+            result = self.run_mail()
+            self.assertIn("condition=tools-discovery", result.stdout)
+            self.assertNotIn("SECRET", result.stdout + result.stderr + "".join(self.sent()))
+
+    def test_the_workstations_own_side_is_reported_even_without_the_guest(self):
+        self.lease()
+        self.run_mail()
+        self.lease(deferred=2)
+        self.run_mail()
+        self.assertEqual(self.sent(), [], "a night or two without maintenance is normal")
+        self.raw("", 255)
+        self.lease(deferred=3, interrupted=["maintenance"], owner_action=True)
+        for _ in range(2):
+            self.run_mail()
+        message, = self.sent()
+        for line in ("maintenance-deferred (3)", "maintenance-blocked (1)", "maintenance-attention (1)"):
+            self.assertIn(line, message)
+        self.stub("ducklab-backup-lease", "echo SECRET")
+        self.assertNotIn("SECRET", self.run_mail().stdout)
+
+    def test_the_guest_cannot_speak_for_the_workstation(self):
+        self.reply({"maintenance-blocked": 1})
+        self.assertEqual(self.run_mail().returncode, 1)
+
     def test_the_guest_and_the_workstation_share_one_vocabulary(self):
         self.addCleanup(setattr, sys, "dont_write_bytecode", sys.dont_write_bytecode)
         sys.dont_write_bytecode = True
@@ -130,13 +214,27 @@ class HealthMailTest(unittest.TestCase):
             module = module_from_spec(spec_from_loader(loader.name, loader))
             loader.exec_module(module)
             modules.append(module)
-        self.assertEqual(set(modules[0].MEANING) - {modules[0].UNREACHABLE}, set(modules[1].CONDITIONS))
+        self.assertEqual(set(modules[0].MEANING) - modules[0].LOCAL, set(modules[1].CONDITIONS))
 
     def test_the_ssh_call_is_fixed_and_noninteractive(self):
         self.run_mail()
         self.assertEqual((self.root / "ssh.args").read_text().splitlines(),
                          ["-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "--", "guest",
                           'exec "$HOME/.local/bin/ducklab-maintain" summary'])
+
+    def test_the_owners_own_ssh_configuration_is_used_when_named_and_only_if_nobody_else_can_change_it(self):
+        config = self.root / "ssh_config"
+        config.write_text("Host guest\n")
+        config.chmod(0o600)
+        self.settings(ssh_config=str(config))
+        self.assertEqual(self.run_mail().returncode, 0)
+        self.assertEqual((self.root / "ssh.args").read_text().splitlines()[5:9], ["-F", str(config), "--", "guest"])
+        (self.root / "ssh.args").unlink()
+        for path, mode in ((config, 0o666), ("ssh_config", 0o600), (self.root / "missing", 0o600)):
+            config.chmod(mode)
+            self.settings(ssh_config=str(path))
+            self.assertEqual(self.run_mail().returncode, 2)
+        self.assertFalse((self.root / "ssh.args").exists())
 
     def test_settings_must_be_private_and_exact(self):
         for change in (dict(mode=0o644), dict(to="a@example.invalid\nBcc: b@example.invalid"), dict(ssh_alias="-oProxyCommand=x"),
