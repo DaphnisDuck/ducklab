@@ -58,6 +58,19 @@ These variables would point the command's Git at a different repository or a dif
 
 The command inherits the launcher's environment, which is your environment plus the launcher's additions to `PATH` and its proxy defaults. Its standard output and standard error are merged into one stream. The launcher exits with the command's status: 127 if the command is not found, 126 if it can't be executed, and 128 + N if signal N killed it. The final marker line is `PASS · exit 0` or `FAIL · exit STATUS`.
 
+## Processes that outlive the command
+
+When the command ends, the launcher waits up to a second for its descendants to finish. If any are still running, even in their own session, it names them just before the result line:
+
+```text
+[2026-01-01 12:00:00 CST] #12 writer 0123456789ab LEFTOVER 1 process still running: 4242 ffmpeg
+[2026-01-01 12:00:00 CST] #12 writer 0123456789ab PASS · exit 0 · 8.1s
+```
+
+The launcher doesn't stop them, and the exit status is still the command's own. It records them in the project's `leftovers.jsonl`, and the [parking check](operations.md#parking-check) blocks until they are gone. Stop the ones you own, and fix the test that left them behind.
+
+To see these processes, the launcher becomes the parent of any descendant whose own parent exits while the command runs, in place of PID 1 or the user's service manager. Two cases are not caught: a launcher that is itself killed or interrupted with Ctrl+C records nothing, and a leftover that still holds the command's output open keeps the launcher waiting, as before.
+
 ## `--isolated-gocache`
 
 By default, logged commands use whatever Go build cache they would normally use. With `--isolated-gocache`, the launcher creates a fresh, empty directory with mode `0700` for this run only. It creates the directory under the project's runtime state, at `~/.local/state/ducklab/projects/NAME/gocache/`, and sets `GOCACHE` to it in the command's environment. The run log records it:

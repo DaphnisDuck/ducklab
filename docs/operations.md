@@ -96,6 +96,7 @@ Keep what is unique or needed for recovery, and dispose of what can be reproduce
 
 ### Who and when
 
+- **At assignment completion or parking**, run the [parking check](#parking-check).
 - **At assignment completion**, each agent cleans up its own workspace as part of its handoff. Scotty confirms the cleanup at closeout. An interrupted or parked assignment keeps everything it needs to resume.
 - **At release or milestone closure**, Scotty also checks the release worktrees, branches, payloads and test environments that the release left behind.
 - **Periodically**, Scotty checks free space and growth on each host it uses (`df -h`, `du -sh`, `git worktree list`, `virsh list --all`). Good times are release closure, before a large batch or Night Duck queue, and whenever space runs low. Clean up whatever the check finds, under the same rules.
@@ -149,3 +150,61 @@ Always keep the following:
 - original agent session state
 
 Removing a historical recovery generation, migration staging or retained base image is an owner decision. Present the item, what depends on it, and the verified replacement.
+
+## Guest housekeeping
+
+`ducklab-health` looks for the things that quietly use up a guest: leftover processes, open viewers, disk growth, large caches and old worktrees. It never stops a process or deletes anything. It names a process by PID, short name and working directory, never by its arguments or environment, which can hold credentials.
+
+### Parking check
+
+Work is parked only when nothing of it is still running. Run this for each finished or parked assignment, and for the whole project when no work continues in it:
+
+```sh
+ducklab-health park NAME --issue ISSUE --worktree WORKTREE   # one assignment; repeat for each worktree
+ducklab-health park NAME                                     # the whole project
+```
+
+Exit 0 with `result=clear` means parked. Exit 1 means something is still running, and exit 2 means the check could not finish, which is not a pass. What blocks parking:
+
+| Finding | Meaning | What to do |
+| --- | --- | --- |
+| `leftover` | A process that outlived its [logged command](build-and-test.md#processes-that-outlive-the-command) and is still running. | Confirm it belongs to your assignment, then stop that PID. |
+| `process` | A process working inside the project's checkout or worktrees. | Finish or stop it if it is yours; otherwise ask its owner. |
+| `viewer` | An open Agent Output view of the project. It keeps polling every enrolled session. | Close the pane, or press Ctrl+C in it. Transcripts and enrollments stay. |
+
+Idle shells, Herdr itself and the launcher's other panes do not block. An open viewer does not block a single assignment, because other work may be using it.
+
+Stop only processes you can identify as your assignment's own, by PID, with a plain `kill`. Never match by name: other projects run the same tools. The check cannot attribute a process that moved its working directory out of the project and was not started through `ducklab-project log`; the whole-project check lists such orphans as `INFO orphan`, and they need a person's judgment.
+
+### Health report
+
+`ducklab-health report` prints one line per finding. `WARN` marks something to look at:
+
+- `disk`: at least 85% used, or at least 10 GiB of growth since the oldest sample in the last day
+- `cache`: a directory of `~/.cache`, or a project's leftover per-run Go caches, of at least 20 GiB
+- `orphan`: a process whose parent has ended, except known daemons and a service's own main process
+- `busy`: a process at least an hour old that is still using 5% of a core
+
+`viewer`, `cpu` and `worktrees` lines are context. `--json` prints the same findings as one JSON object per line.
+
+The [optional timer](fresh-guest.md#agent-tooling) runs it hourly at idle priority. It writes only one small file, `~/.local/state/ducklab/health/samples.jsonl`, which holds two weeks of disk totals for the growth figure. Findings go to the user journal, with `WARN` lines at warning priority:
+
+```sh
+journalctl --user -u ducklab-health.service -p warning --since -1d
+```
+
+Nothing leaves the guest. The journal can be forwarded later through journald's own tools, but the lines contain project names and worktree paths, so forwarding them needs the owner's authorization.
+
+### Worktree inventory
+
+`ducklab-health worktrees [NAME...]` lists every linked worktree with a verdict. `keep` gives its reasons: `uncommitted`, `unmerged`, `in-use`, `locked` or `missing-directory`. `review` means only that the worktree is clean, unused and merged. It is a candidate for [Before removing anything](#before-removing-anything), which also covers what this command cannot see, such as references from handoffs and ignored files. A squash-merged branch shows as `unmerged`.
+
+### Regenerable caches
+
+Only clear a cache when the report flags it or space is short, and only one that can be rebuilt. The Go build cache has no size limit of its own: it drops entries that have gone unused for several days, so heavy test work can outgrow the disk first. To clear it safely:
+
+1. Confirm that no Go build or test is running, in any project: `pgrep -u "$(id -u)" -x 'go|compile|link'` prints nothing, and Build & Test shows no command in progress.
+2. Record the size: `du -sh "$(go env GOCACHE)"`.
+3. Run `go clean -cache`, then record the size again. The next build of each project is slower.
+
+Leave the module cache (`go clean -modcache`) alone unless the owner agrees, because an offline guest may be unable to download it again. Other directories under `~/.cache` belong to the assignment that made them: check ownership, then remove that one directory. Never clear `~/.cache` as a whole. Prefer `--isolated-gocache` for one-off clean builds, since the launcher removes that cache itself.

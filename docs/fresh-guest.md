@@ -293,7 +293,14 @@ Optional, for the interactive project views:
 
 - **Herdr.** `herdr` in `~/.local/bin`, then `herdr integration install claude` and `herdr integration install codex`.
 - **Glow.** `glow` in `~/.local/bin` renders reports and agent messages; without it, or without the agent-output style `~/.local/share/ducklab/agent-output-glow.json` (not in this repository), output stays plain.
-- **Project viewers.** `install -m 0755 bin/ducklab-project bin/ducklab-agent-output ~/.local/bin/`. They need `python3`, `tzdata` and `git`; the launcher views also need Herdr, and each project must be a primary checkout at `~/NAME`.
+- **Project viewers.** `install -m 0755 bin/ducklab-project bin/ducklab-agent-output bin/ducklab-health ~/.local/bin/`. They need `python3`, `tzdata` and `git`; the launcher views also need Herdr, and each project must be a primary checkout at `~/NAME`.
+- **Health timer.** An hourly read-only report in the user journal ([Guest housekeeping](operations.md#guest-housekeeping)), after the project viewers:
+
+  ```sh
+  install -D -m 0644 -t ~/.config/systemd/user guest/systemd/ducklab-health.service guest/systemd/ducklab-health.timer
+  systemctl --user daemon-reload && systemctl --user enable --now ducklab-health.timer
+  systemctl --user start ducklab-health.service && journalctl --user -u ducklab-health.service -n 20 -o cat
+  ```
 
 ## GitHub path
 
@@ -340,14 +347,16 @@ Both roles run as detached user services with the same Claude command:
 - `--strict-mcp-config` with no `--mcp-config` loads no MCP servers.
 - `--settings '{"enabledPlugins":{"mattpocock-skills@mattpocock":true}}'` enables the approved project skills explicitly, since `local` settings are not loaded.
 - `--setenv CLAUDE_CODE_DISABLE_AUTO_MEMORY=1` turns off auto memory for that unit only.
+- `--model claude-opus-5-6 --effort medium` is the owner-authorized exact model and effort for every Claude role, and `--setenv CLAUDE_CODE_SUBAGENT_MODEL=claude-opus-5-6` gives subagents the same default. Never add `--fallback-model`. The limits are in [Agent settings](../README.md#agent-settings).
 
 1. **Writer.** Scotty writes `$HANDOFFS/writer.md`, then:
 
    ```sh
    systemd-run --user --unit ducklab-writer-ISSUE --working-directory "$WRITER_WT" \
      --setenv CLAUDE_CODE_DISABLE_AUTO_MEMORY=1 \
+     --setenv CLAUDE_CODE_SUBAGENT_MODEL=claude-opus-5-6 \
      -p StandardInput=file:"$HANDOFFS/writer.md" \
-     claude -p --output-format json --effort medium --setting-sources user,project \
+     claude -p --output-format json --model claude-opus-5-6 --effort medium --setting-sources user,project \
        --permission-mode auto --strict-mcp-config \
        --settings '{"enabledPlugins":{"mattpocock-skills@mattpocock":true}}'
    ```
@@ -402,6 +411,7 @@ The observable checks behind [Mandatory development environment compliance](../e
 - Every owner-facing deliverable is in Reports (`ducklab-project publish`); `ducklab-project reports` lists it.
 - Every external publication, merge and release passed the [attribution preflight](../engineering.md#owner-attribution), with emitted identities read back; each existing disclosure found is recorded at a sanitized location awaiting the owner's remediation decision.
 - Each exception is recorded as closed or expired in the assignment evidence.
+- The [parking check](operations.md#parking-check) reports `result=clear` for the assignment, and for the whole project when it is parked. Checking completion and retained refs alone is not enough.
 - Workspaces meet the [Workspace retention](operations.md#workspace-retention) obligation; interrupted or parked work keeps everything it needs to resume.
 - Transcripts, Build & Test records and Reports are preserved for the owner.
 
