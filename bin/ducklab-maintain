@@ -70,11 +70,12 @@ CITABLE = re.compile(r"[._-]*[A-Za-z0-9][A-Za-z0-9._-]*")
 # Every run is taken whole and never retried, so the time is linear in the text. LETTERS adds \\n and the like,
 # which could also be a real backslash before a name; both readings are searched.
 CODES = (rb"\x1b\[[0-9;?]*+[A-Za-z]?"
-         rb"|\\++(?:[uU]([0-9a-fA-F]{8}|[0-9a-fA-F]{4})|u\{([0-9a-fA-F]{1,8})\}|x([0-9a-fA-F]{2})|([0-3][0-7]{2})|(%s))?"
+         # Exactly four digits after u and eight after U: a name that follows may itself start with hex digits.
+         rb"|\\++(?:u([0-9a-fA-F]{4})|U([0-9a-fA-F]{8})|u\{([0-9a-fA-F]{1,8})\}|x([0-9a-fA-F]{2})|([0-3][0-7]{2})|(%s))?"
          rb"|%%(?:25)*+([0-9a-fA-F]{2})?"
          rb"|&(?:amp;)*+(?:#[xX]([0-9a-fA-F]{1,8});|#([0-9]{1,8});|[A-Za-z]{1,32};)?")
 ESCAPES = (re.compile(CODES % b"(?!)"), re.compile(CODES % b"[abefnrtv]"))
-BASES = (16, 16, 16, 8, None, 16, 16, 10)  # of what CODES captures, in order; None is the letter
+BASES = (16, 16, 16, 16, 8, None, 16, 16, 10)  # of what CODES captures, in order; None is the letter
 ROUNDS = 8  # layers decoded before the text counts as unreadable
 UNREADABLE = re.compile(rb"(?<!\\)\\{1024}|%(?:25){512}|&(?:amp;){256}")
 # Read in pieces, so memory does not follow a record's size. The overlap holds a whole name, escaped several times over.

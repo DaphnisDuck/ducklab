@@ -233,7 +233,7 @@ If a record can't be read, is over 256 MiB, is escaped too deeply to decode, or 
 Some things need a person before approval, because the tool can't see them:
 
 - **Provenance**: whether the assignment is closed, and whether someone means to resume a session there.
-- **References elsewhere**: handoffs, issues, PRs and records outside this guest, copies of recovery trees, whose contents it doesn't read, and content that isn't readable text: archives, Git bundles, base64, or a name broken up by other words, such as an HTML tag inside it.
+- **References elsewhere**: handoffs, issues, PRs and records outside this guest, copies of recovery trees, whose contents it doesn't read, and content that isn't readable text: archives, Git bundles, base64, a name broken up by other words, such as an HTML tag inside it, or a name that starts with two hex digits right after an encoded percent sign (`50%25cafe-work`), which reads as a doubly encoded character.
 - **Last-moment writes**: a process that isn't in the worktree at the last check can still write there while Git removes it. Git refuses if it sees a changed or untracked file, but it deletes ignored files without asking. Make sure nothing outside Ducklab, such as a script or editor task, still writes to a worktree before you approve it.
 - **The approval itself**: `--approval` records a Report ID or issue, but the tool can't confirm who approved it. Approve the digest, not just the list. If a Report lists the plan's items, it must also quote the plan's SHA-256, and its ID must be the `--approval` reference. Otherwise its mention keeps them.
 

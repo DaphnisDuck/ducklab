@@ -330,6 +330,27 @@ class RetentionTest(MaintainTest):
         self.assertEqual(self.outcomes(self.remove("--apply")), {"sample-work": "removed", "snake_case": "refused"})
         self.assertTrue((self.fixture.home / "worktrees/snake_case").is_dir())
 
+    def test_a_name_starting_with_hex_digits_is_not_read_as_part_of_the_escape_before_it(self):
+        data = self.state / "projects" / PROJECT
+        run = "2026cafe0123"
+        cache = data / "gocache" / f"{run}-abcdefgh"
+        cache.mkdir(parents=True)
+        (data / "runs").mkdir()
+        (data / "runs" / f"{run}.log").write_text(f"[t] #1 writer {run} PASS · exit 0 · 1.0s\n")
+        paths = [cache, *map(self.worktree, ("2026-review", "20261222-writer", "cafe-work", "a13f2f8-fix"))]
+        self.assertEqual({item["path"] for item in self.planned()}, {str(path) for path in [*paths, self.fixture.worktree]})
+        for before in ("\u201c", "\u2014", "\u00a0", "\U0001f600", "\\U0001f600", "\\u{201c}"):
+            with self.subTest(before=before):
+                message = " ".join(f"keep {before}{path.name}" for path in paths)
+                (data / "activity.jsonl").write_text(json.dumps(dict(message=message)) + "\n")
+                rows = self.audit()
+                self.assertEqual({path.name: rows[path.name]["reasons"] for path in paths},
+                                 {path.name: "cited:activity" for path in paths})
+        result = self.remove("--apply")  # the plan approved before the citation
+        self.assertEqual(self.outcomes(result),
+                         {"sample-work": "removed", **{path.name: "refused" for path in paths}})
+        self.assertTrue(all(path.is_dir() for path in paths))
+
     def test_a_long_dotted_record_is_searched_in_bounded_memory(self):
         self.worktree("snake_case")
         self.planned()
@@ -602,8 +623,17 @@ class SummaryTest(MaintainTest):
         records.mkdir()
         self.assertEqual(self.summary()[1]["go-cache-limit"], 41)
         records.rmdir()
-        (self.state / "health").mkdir()
-        (self.state / "health/samples.jsonl").write_bytes(b"\xff\xfe\n")
+        samples = self.state / "health/samples.jsonl"
+        samples.parent.mkdir()
+        now = time.time()
+        for damage in (b"\xff\xfe\n", b"[" * 100_000, b'{"at": %d, "disk_used": 1e999}' % now,
+                       b'{"at": %d, "disk_used": 1%s}' % (now, b"0" * 400), b'{"at": -1e999, "disk_used": 1}',
+                       b'{"at": 1e999, "disk_used": 1}', b'{"at": NaN, "disk_used": 1}'):
+            with self.subTest(samples=damage[:60]):
+                samples.write_bytes(damage)
+                self.assertEqual(self.summary()[1], {"go-cache-limit": 41})
+        samples.unlink()
+        samples.mkdir()
         self.assertEqual(self.summary()[1]["go-cache-limit"], 41)
 
     def test_a_due_clean_that_keeps_not_happening_is_a_condition(self):

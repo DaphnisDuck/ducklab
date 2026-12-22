@@ -225,14 +225,16 @@ def cache_sizes():
 def load_samples():
     try:
         text = SAMPLES.read_text(errors="replace")
-    except FileNotFoundError:
-        return []
-    samples = []
+    except OSError:
+        return []  # optional history: without it, only the growth figure is missing
+    samples, now = [], time.time()
     for line in text.splitlines():
         try:
             sample = json.loads(line)
-            samples.append(dict(at=float(sample["at"]), disk_used=int(sample["disk_used"])))
-        except (ValueError, KeyError, TypeError):
+            row = dict(at=float(sample["at"]), disk_used=int(sample["disk_used"]))
+            if 0 <= row["at"] <= now + 3600 and abs(row["disk_used"]) < 2 ** 60:
+                samples.append(row)
+        except (ValueError, KeyError, TypeError, OverflowError, RecursionError):
             continue  # a damaged sample only costs one comparison
     return samples
 
