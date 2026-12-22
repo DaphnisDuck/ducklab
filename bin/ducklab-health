@@ -224,7 +224,7 @@ def cache_sizes():
 
 def load_samples():
     try:
-        text = SAMPLES.read_text()
+        text = SAMPLES.read_text(errors="replace")
     except FileNotFoundError:
         return []
     samples = []

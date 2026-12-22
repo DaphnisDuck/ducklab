@@ -66,11 +66,20 @@ OPERATIONS = ("MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_LOG", "re
 ORDINARY = {"HEAD", "ORIG_HEAD", "FETCH_HEAD", "COMMIT_EDITMSG", "index", "gitdir", "commondir", "logs", "refs"}
 OBJECT = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?(?![0-9a-f])")
 CITABLE = re.compile(r"[._-]*[A-Za-z0-9][A-Za-z0-9._-]*")
-WORD = re.compile(rb"[A-Za-z0-9._-]+")
-# Terminal colors, JSON and C escapes and (repeated) URL escapes, which would otherwise join the name after them.
-ESCAPE = re.compile(rb"(?:\x1b|\\+(?:u001[bB]|x1[bB]|033|e))\[[0-9;?]*[A-Za-z]"
-                    rb"|(?:\\+u00|\\+x|%(?:25)*)([0-9a-fA-F]{2})|\\+u[0-9a-fA-F]{4}|\\+[abfnrtv]")
-BREAK = re.compile(rb"\.\.+|--+|__+")
+# One layer of escaping: terminal colors, JSON, C and Markdown backslashes, (repeated) URL escapes, HTML entities.
+# Every run is taken whole and never retried, so the time is linear in the text. LETTERS adds \\n and the like,
+# which could also be a real backslash before a name; both readings are searched.
+CODES = (rb"\x1b\[[0-9;?]*+[A-Za-z]?"
+         rb"|\\++(?:[uU]([0-9a-fA-F]{8}|[0-9a-fA-F]{4})|u\{([0-9a-fA-F]{1,8})\}|x([0-9a-fA-F]{2})|([0-3][0-7]{2})|(%s))?"
+         rb"|%%(?:25)*+([0-9a-fA-F]{2})?"
+         rb"|&(?:amp;)*+(?:#[xX]([0-9a-fA-F]{1,8});|#([0-9]{1,8});|[A-Za-z]{1,32};)?")
+ESCAPES = (re.compile(CODES % b"(?!)"), re.compile(CODES % b"[abefnrtv]"))
+BASES = (16, 16, 16, 8, None, 16, 16, 10)  # of what CODES captures, in order; None is the letter
+ROUNDS = 8  # layers decoded before the text counts as unreadable
+UNREADABLE = re.compile(rb"(?<!\\)\\{1024}|%(?:25){512}|&(?:amp;){256}")
+# Read in pieces, so memory does not follow a record's size. The overlap holds a whole name, escaped several times over.
+PIECE, OVERLAP = 2 ** 20, 2 ** 14
+SPACED = bytes(byte if chr(byte).isalnum() and byte < 128 else 32 for byte in range(256))
 RECORD_BYTES = 256 * 2 ** 20
 GO_TOOLS = {"go", "compile", "link", "asm", "cgo", "vet", "cover"}
 
@@ -87,7 +96,7 @@ def append_record(name, record, keep=KEEP_RECORDS):
     """Add RECORD to a private JSON-lines file that keeps only its newest KEEP lines."""
     RECORDS.mkdir(parents=True, exist_ok=True)
     path = RECORDS / name
-    lines = path.read_text().splitlines()[1 - keep:] if path.exists() else []
+    lines = path.read_text(errors="replace").splitlines()[1 - keep:] if path.exists() else []
     temporary = path.with_suffix(".tmp")
     try:
         temporary.write_text("\n".join([*lines, json.dumps(record)]) + "\n")
@@ -230,20 +239,37 @@ def gocache(output, apply, parking):
 
 
 def unescaped(match):
-    """The plain character an escape stands for if a name can contain it, else a space."""
-    character = bytes.fromhex(match[1].decode()) if match[1] else b" "
-    return character if WORD.fullmatch(character) else b" "
+    """The ASCII character an escape stands for, else a space."""
+    for code, base in zip(match.groups(), BASES):
+        if code and base:
+            value = int(code, base)
+            return bytes([value]) if value < 128 else b" "
+        if code:
+            return b"\x1b" if code == b"e" else b" "
+    return b" "
 
 
-def possible_names(text):
-    """Every way TEXT may spell a name, without the punctuation around it. Too many is fine, too few is not."""
-    found = set()
-    for word in {*WORD.findall(text), *WORD.findall(ESCAPE.sub(unescaped, text))}:
-        for part in {word, *BREAK.split(word)}:
-            found.add(part.strip(b"._-"))
-            for dot in re.finditer(rb"\.", part):  # `name.log`, or a full stop without a space after it
-                found |= {part[:dot.start()].strip(b"._-"), part[dot.end():].strip(b"._-")}
-    return found
+def readings(text):
+    """Every reading of TEXT to search: as written, then with each further layer of escapes removed.
+
+    Raises ValueError when it is escaped too deeply to tell what it says.
+    """
+    if b"\0" in text:  # UTF-16 or UTF-32, or binary data
+        yield text
+        text = text.replace(b"\0", b"")
+    if UNREADABLE.search(text):
+        raise ValueError("escaped too deeply")
+    yield text
+    for escapes in ESCAPES:
+        layer = text
+        for _ in range(ROUNDS):
+            decoded = escapes.sub(unescaped, layer)
+            if decoded == layer:
+                break
+            layer = decoded
+            yield layer
+        else:
+            raise ValueError("escaped too deeply")
 
 
 def tree_files(root, unsearched):
@@ -259,9 +285,8 @@ class Citations:
     """Which names durable records mention. A mention always keeps the item: only a person can tell its role."""
 
     def __init__(self, names, approval=None):
-        self.names = {}  # without outer punctuation, as possible_names returns them
-        for name in names:
-            self.names.setdefault(name.encode().strip(b"._-"), set()).add(name)
+        # As words: whatever stands between or around them, a separator, markup or a space, is the same mention.
+        self.names = [(name, name.encode().translate(SPACED).split()) for name in names]
         self.approval = approval  # the one Report that may list the items, since it approves removing them
         self.seen = {}
         self.unsearched = set()  # records that could not be read, as of the last kinds()
@@ -281,7 +306,17 @@ class Citations:
             yield "unit", path
 
     def matching(self, text):
-        return {name for key in self.names.keys() & possible_names(text) for name in self.names[key]}
+        """Names in TEXT. Memory follows its length, whatever it holds: only the names looked for are compared."""
+        found = set()
+        for reading in readings(text):
+            words = reading.translate(SPACED).split()
+            present, line = set(words), None
+            for name, parts in self.names:
+                if name not in found and present.issuperset(parts):
+                    line = line or b" " + b" ".join(words) + b" "
+                    if b" " + b" ".join(parts) + b" " in line:
+                        found.add(name)
+        return found
 
     def mentioned(self, path, status):
         """Names in one record, read again only when the file has changed."""
@@ -289,9 +324,9 @@ class Citations:
         if self.seen.get(path, (None,))[0] != key:
             found, tail = set(), b""
             with path.open("rb") as file:
-                while chunk := file.read(8 * 2 ** 20):
+                while chunk := file.read(PIECE):
                     found |= self.matching(tail + chunk)
-                    tail = chunk[-4096:]  # a name split between two chunks is whole here, even fully escaped
+                    tail = chunk[-OVERLAP:]
             self.seen[path] = key, found
         return self.seen[path][1]
 
@@ -317,7 +352,7 @@ class Citations:
                     self.unsearched.add(path)
             except FileNotFoundError:
                 continue  # never there, or gone since it was listed
-            except OSError:
+            except (OSError, ValueError):
                 self.unsearched.add(path)
             for name in found:
                 cited.setdefault(name, set()).add(kind)
@@ -489,7 +524,7 @@ def audit(output, names, plan, seconds, totals):
     if citations.unsearched:
         output("WARN", "retention-unsearched", records=len(citations.unsearched), **(
             {} if totals else {"paths": ",".join(map(health.tilde, sorted(citations.unsearched)[:5]))}),
-               note="unreadable or oversized records keep every item")
+               note="unreadable, oversized or too deeply escaped records keep every item")
     kept = {}  # reasons per project, without their details
     for (item, *_), reason in zip(work, verdicts):
         kept.setdefault(item["project"], Counter())[reason.partition(":")[0]] += 1
@@ -621,13 +656,21 @@ def unclosed_count():
 
 def gocache_conditions(now, size):
     """From the cache's SIZE now, which needs no record, and the last day's recorded sizes, for one since cleaned."""
-    path, records = RECORDS / "gocache.jsonl", []
-    for line in path.read_text().splitlines() if path.exists() else ():
+    records, lines = [], []
+    try:
+        with open(RECORDS / "gocache.jsonl", "rb") as file:
+            file.seek(max(0, os.fstat(file.fileno()).st_size - 2 ** 20))
+            lines = file.read(2 ** 20).splitlines()
+    except OSError:
+        pass  # like a damaged line below, a missing or unreadable history must not hide the current size
+    for line in lines:
         try:
             record = json.loads(line)
-            records.append(dict(at=float(record["at"]), action=record["action"], before=int(record["before"] or 0)))
-        except (ValueError, KeyError, TypeError):
-            continue  # a damaged record must not hide the current size
+            row = dict(at=float(record["at"]), action=record["action"], before=int(record["before"] or 0))
+            if 0 <= row["before"] < 2 ** 50 and row["at"] <= now + 3600:
+                records.append(row)
+        except (ValueError, KeyError, TypeError, OverflowError, RecursionError):
+            continue
     day = [size, *(record["before"] for record in records if now - record["at"] <= 86400)]
     found = {}
     if max(day) > LIMIT:

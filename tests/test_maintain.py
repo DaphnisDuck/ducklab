@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import time
 import unittest
 
 from test_health import HealthTest
@@ -51,7 +52,8 @@ esac''', self.fixture.home / ".local/bin")
         (self.stubs / "size").write_text(f"{kib}\tcache\n")
 
     def maintain(self, *args):
-        return subprocess.run([str(MAINTAIN), *map(str, args)], env=self.fixture.env, cwd=self.fixture.root,
+        # The address-space limit turns runaway memory use into a failed test instead of an exhausted guest.
+        return subprocess.run(["prlimit", f"--as={2 ** 30}", str(MAINTAIN), *map(str, args)], env=self.fixture.env, cwd=self.fixture.root,
                               capture_output=True, text=True, timeout=60)
 
     def cleans(self):
@@ -308,6 +310,60 @@ class RetentionTest(MaintainTest):
         report.write_text("sample-workshop, resample-work2 and sample are other names\n")
         self.assertEqual(self.audit()["sample-work"]["verdict"], "candidate")
 
+    def test_an_escaped_separator_does_not_hide_a_name_from_the_audit_or_an_approved_plan(self):
+        self.worktree("snake_case")
+        self.planned()
+        store = self.state / "projects" / PROJECT / "release-evidence"
+        store.mkdir()
+        record = store / "notes.md"
+        texts = ["snake\\_case", "snake\\\\_case", "snake\\u005fcase", "snake\\\\u005Fcase", "snake\\x5fcase", "snake\\137case",
+                 "snake\\u{5f}case", "snake%5Fcase", "snake%255Fcase", "snake%5C_case", "snake&#95;case", "snake&#x5f;case",
+                 "snake&amp;lowbar;case", "\\nsnake\\\\_case", "%5Cu201csnake\\_case", "\\u005cu201csnake_case",
+                 "\\u0025255Fsnake_case", "\\u0073nake_case", "\\snake_case", "**snake\\_case**", "50%snake\\_case",
+                 "\\e[1msnake_case\\e[0m", json.dumps(json.dumps(dict(text="\u201csnake\\_case\u201d")))]
+        for data in [*(text.encode() for text in texts), "\ufeffsnake\\_case".encode("utf-16-le"), "snake_case".encode("utf-16-be")]:
+            with self.subTest(data=data):
+                record.write_bytes(b"keep " + data + b" for acceptance\n" if b"\0" not in data else data)
+                rows = self.audit()
+                self.assertEqual((rows["snake_case"]["reasons"], rows["sample-work"]["reasons"]), ("cited:evidence", ""))
+        record.write_text("keep snake\\_case\n")
+        self.assertEqual(self.outcomes(self.remove("--apply")), {"sample-work": "removed", "snake_case": "refused"})
+        self.assertTrue((self.fixture.home / "worktrees/snake_case").is_dir())
+
+    def test_a_long_dotted_record_is_searched_in_bounded_memory(self):
+        self.worktree("snake_case")
+        self.planned()
+        store = self.state / "projects" / PROJECT / "release-evidence"
+        store.mkdir()
+        record = store / "dotted.txt"
+        for text in ("a." * 200_000 + " keep snake\\_case\n", "a." * 200_000 + "snake\\_case" + ".b" * 200_000,
+                     "a__" * 130_000 + "snake_case", "%2" * 200_000 + " snake_case", "&amp" * 100_000 + " snake_case"):
+            with self.subTest(text=text[:6]):
+                record.write_text(text)
+                rows = self.audit()
+                self.assertEqual((rows["snake_case"]["reasons"], rows["sample-work"]["reasons"]), ("cited:evidence", ""))
+        self.assertEqual(self.outcomes(self.remove("--apply")), {"sample-work": "removed", "snake_case": "refused"})
+
+    def test_an_escaped_name_is_found_wherever_a_read_boundary_cuts_it(self):
+        spelled = "\\\\u201c{}\\\\_cut\\\\u201d"
+        text, names = b"", []
+        for number in range(1, 9):  # one mention across every MiB, cut a little later each time
+            name = f"b{number}"
+            self.worktree(f"{name}_cut")
+            names.append(f"{name}_cut")
+            text = text.ljust(number * 2 ** 20 - number * 2, b".") + spelled.format(name).encode()
+        (self.reports / "0123456789ab.md").write_bytes(text)
+        rows = self.audit()
+        self.assertEqual({name: rows[name]["reasons"] for name in names}, dict.fromkeys(names, "cited:report"))
+
+    def test_nesting_too_deep_to_decode_keeps_everything(self):
+        report = self.reports / "0123456789ab.md"
+        for text in ("\\" * 5000 + "u201cx", "%" + "25" * 5000 + "2Fx", "&" + "amp;" * 5000 + "#95;x",
+                     "%5Cu0025" * 1 + "".join("5Cu0025" for _ in range(20)) + "41"):
+            with self.subTest(text=text[:12]):
+                report.write_text(text)
+                self.assertEqual(self.audit()["sample-work"]["reasons"], "unsearched-record")
+
     def test_the_release_evidence_store_keeps_what_it_names_at_audit_and_at_the_recheck(self):
         self.planned()
         store = self.state / "projects" / PROJECT / "release-evidence/v1/acceptance"
@@ -533,7 +589,21 @@ class SummaryTest(MaintainTest):
             self.assertEqual(self.summary()[1].get("go-cache-limit"), expected)
         records = self.state / "maintenance/gocache.jsonl"
         records.parent.mkdir()
-        records.write_text("{torn\n")
+        for damage in (b"{torn\n", b"\xff\xfe\x00 not text\n", b"[" * 100_000, b"[]\nnull\n7\n",
+                       b'{"at": 1e999, "action": "cleaned", "before": 1e999}\n',
+                       json.dumps(dict(at=time.time(), action="cleaned", before=10 ** 400)).encode()):
+            with self.subTest(damage=damage[:60]):
+                records.write_bytes(damage)
+                self.assertEqual(self.summary()[1]["go-cache-limit"], 41)
+                self.maintain("gocache", "--apply")  # and the next record can still be added
+                self.assertEqual(json.loads(records.read_bytes().splitlines()[-1])["action"], "cleaned")
+                self.size(40 * GIB_KIB + 1)
+        records.unlink()
+        records.mkdir()
+        self.assertEqual(self.summary()[1]["go-cache-limit"], 41)
+        records.rmdir()
+        (self.state / "health").mkdir()
+        (self.state / "health/samples.jsonl").write_bytes(b"\xff\xfe\n")
         self.assertEqual(self.summary()[1]["go-cache-limit"], 41)
 
     def test_a_due_clean_that_keeps_not_happening_is_a_condition(self):
