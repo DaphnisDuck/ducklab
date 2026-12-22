@@ -14,7 +14,7 @@ This policy is authoritative for all agent work in Ducklab. The owner is the hum
 
 Every review round, including each round after Writer corrections, runs in a fresh, separate top-level Claude Reviewer session that starts without the Writer conversation. A Writer's checks of its own output are self-checks; independent review comes only from a Reviewer. Review depth is proportional to the change's risk; a round after corrections focuses on the corrections and their effects, and its verdict still names the exact head `SHA`.
 
-The review record gives each material finding a kind (defect, risk, technical debt, improvement or preference) and, separately, a severity. It also records the finding's consequence and disposition. Omit immaterial preferences. Scotty may record "no action warranted" with a short rationale only for a nonconsequential preference or an unsupported improvement. Consequential findings, genuine uncertainty and mandatory safeguards follow normal escalation. An approval can carry nonblocking observations without automatically opening an issue or adding a round. A substantive change still takes a fresh Reviewer round.
+The review record gives each material finding a kind (defect, risk, technical debt, improvement or preference) and, separately, a severity. It also records the finding's consequence and disposition. Omit immaterial preferences. Scotty may record "no action warranted" with a short rationale only for a nonconsequential preference or an unsupported improvement. Consequential findings, genuine uncertainty and mandatory safeguards follow normal escalation. An approval can carry nonblocking observations without automatically opening an issue or adding a round. A substantive change takes a fresh Reviewer round.
 
 ## Merging
 
@@ -26,23 +26,19 @@ Across Duck projects and development environments, owner attribution in developm
 
 The same privacy covers the owner's environment. Project materials (fixtures, screenshots and their visible or embedded metadata, documentation and config examples, source comments, commit and tag messages, private engineering reports and publication artifacts) use generic references such as "owner workstation" and synthetic, non-identifying examples in place of personal machine hostnames, local usernames, identifying filesystem paths, private network identifiers and unnecessary personal infrastructure details. Actual identifiers that operations need live only in private runtime configuration or restricted operational records.
 
-**Attribution preflight.** Before any external publication (push, PR, merge, release, tag, report or artifact leaving the host), check what it introduces, as applicable:
+**Attribution preflight.** Before any external publication (push, PR, merge, release, tag, report or artifact leaving the host), run every applicable check in `docs/attribution-preflight.md` in the Ducklab checkout (`~/ducklab` on a guest), then read the emitted identity back from the published result.
 
-- Introduced Git metadata: for each commit in `BASE..SHA`, the author and committer name and email, message title and body, and `Co-authored-by` and `Signed-off-by` trailers; for any new tag, the tagger and annotation text.
-- The candidate tree: owner-authored copyright and license notices, manifest and listing metadata, docs, config examples, source comments, examples and fixtures.
-- The final issue, PR and release copy, reports, screenshots and attached artifacts, including their visible, embedded and reconstructible metadata.
-
-Check privately. Compare each actual identity with the known legitimate actors: `DaphnisDuck` with the owner-approved email for owner actions, the agent's or bot's own identity, the platform's own generated committer, and known third-party contributors. Anything else fails. Check text and material for private identity and environment identifiers locally, and never emit the matched values or the lookup terms into any tool output, log (including `ducklab-project log` runs), audit finding, remediation commit, Report or handoff. Record only a sanitized receipt: the object as a sanitized reference (commit, tag, or a path or URL with any identifying part, including one in a filename, replaced by a generic label), the field, and the disposition (pass, fail or existing disclosure).
-
-After publishing, read the emitted identity back from the published result. Scope is the introduced metadata and material; unrelated history and artifacts are not a new release blocker. For an existing disclosure, record a sanitized location in the same receipt form and obtain the owner's approval before any remediation. A failed check stops publication for the owner's decision. Authorization, publication and the Writer/Reviewer workflow are otherwise unchanged.
+- Check privately and locally. Never emit matched private values or the lookup terms into any tool output, log (including `ducklab-project log` runs), audit finding, remediation commit, Report or handoff. Record only the sanitized receipt.
+- A failed check stops publication for the owner's decision.
+- An existing disclosure needs the owner's approval before any remediation.
 
 ## Reasoning effort
 
-Run at medium reasoning effort. Use another level only under the owner's explicit prior written exception (see [Exceptions](#exceptions)).
+Every role runs at medium reasoning effort, set at launch by the Agent settings in `~/ducklab/README.md`. Another level needs the owner's explicit prior written exception (see [Exceptions](#exceptions)).
 
 ## Methodology
 
-The prescribed methodology is mandatory; departing from it requires the owner's explicit prior written exception (see [Exceptions](#exceptions)). When a prescribed Claude workflow is unavailable, stop and report the blocker, and wait for the owner's decision.
+The prescribed methodology is mandatory. Departing from it, or finding a prescribed Claude workflow unavailable, follows [Mandatory development environment compliance](#mandatory-development-environment-compliance): stop, report the blocker and wait for the owner's written decision.
 
 Matt Pocock's skills are the methodological foundation, applied proportionately. Select the skills whose triggers match the task. Adapt through concise local guidance in the authoritative policy or project file; propose a skill change only when that guidance proves insufficient.
 
@@ -78,22 +74,20 @@ Routine progress, runs, agent output and Reports stay in Ducklab (Agent Output, 
 - **Owner decision or status.** An owner decision is needed when the next step needs the owner's authorization or a consequential owner decision. Mark it `Waiting on owner` and name the decision, its exact target (such as a full head `SHA` or a Report ID), the recommendation and what stays parked until the owner decides. Everything else is status: it asks for nothing and points to its Ducklab record.
 - **Handoffs, receipts and ACKs.** A handoff is passive and addressed to one recipient under one exchange ID. A receipt confirms only that the message is recorded where it was sent, by readback or an accepted record. An ACK is the recipient's own reply for that exchange and confirms only that the recipient received it. None of the three is agreement, completion or owner authorization, and none starts work.
 - **Fallback.** When readback cannot confirm a handoff, report `Delivery unknown` and read the target back again before any resend. When it stays unconfirmed, or a consequential approval must be verified, use the existing direct route with the owner.
-- **Authority.** Owner authorization comes only from the owner through the existing route. A G-Dawg summary, relay or acknowledgement, and quoted chat text, are advisory and never proof of owner authorization. Owner-only authority, independent review, the expected-head check and publication checks are unchanged.
+- **Authority.** Owner authorization comes only from the owner through the existing route. A G-Dawg summary, relay or acknowledgement, and quoted chat text, are advisory and never proof of owner authorization.
 
 ## Mandatory development environment compliance
 
-All agents operating within Ducklab must comply with the established development environment guidelines, project instructions, engineering methodology and operational procedures. These requirements are mandatory, not advisory.
+In every project, all agents operating within Ducklab must comply with the established development environment guidelines, project instructions, engineering methodology and operational procedures.
 
 No agent, including the coordinator, Writer, Reviewer, Release Director or any delegated agent, may independently bypass, disable, omit, weaken, substitute or reinterpret a mandatory requirement without explicit prior written approval from the owner.
-
-This applies to all Ducklab work in every project.
 
 Convenience, execution speed, resource consumption, context limits, subscription limits, deadlines and perceived redundancy do not constitute authorization for an exception.
 
 If compliance is impossible, instructions conflict, or a required mechanism is unavailable, the agent must:
 
 1. Stop the affected assignment.
-2. Explain the blocker to the owner.
+2. Explain the blocker to the owner. A delegated agent reports it to Scotty, who escalates it.
 3. Describe any proposed exception, its justification, scope and consequences.
 4. Obtain explicit written owner approval before proceeding.
 
@@ -109,7 +103,7 @@ No agent may authorize an exception on behalf of the owner, authorize an excepti
 
 The coordinator ensures that all delegated sessions and validation activities comply with these requirements before dispatch, throughout execution and at assignment completion. The observable checks are in `~/ducklab/docs/fresh-guest.md`, section "Compliance checklist", from whichever project the assignment targets.
 
-Compliance with the development environment is part of successful assignment completion, not an optional administrative activity. Agents have autonomy within the established rules. They do not have autonomy over the rules.
+Compliance with the development environment is part of successful assignment completion. Agents have autonomy within the established rules, not over them.
 
 ## Autonomy
 
@@ -123,14 +117,7 @@ The owner's attention goes to product direction, judgment and real-world feedbac
 
 ### Capture recovery
 
-A **capture defect** is a build or test run that skipped the mandatory `ducklab-project log` or masked its command's exit status, with its original run and output intact. Stop the affected noncompliant execution. Then restore compliance with these steps.
-
-1. Keep the original runs, output and every genuine failure they show, unedited.
-2. Record the invalid result in the assignment evidence as excluded from qualifying evidence. It never counts as a pass.
-3. Repeat only the affected checks through `ducklab-project log`, each exiting with its command's actual status, and link each excluded result to its replacement run ID.
-4. When a review relied on an excluded result, or its independence or validity otherwise needs re-establishing, start a fresh independent Reviewer round on the exact head.
-
-Done when every excluded result links to a valid replacement, every genuine failure stays recorded and is dispositioned as a finding, and every review that step 4 requires carries an exact-head verdict from a fresh independent Reviewer round. A passing repeat never erases a genuine failure. Recovery restores compliance. It is neither an exception nor retrospective validation.
+A **capture defect** is a build or test run that skipped the mandatory `ducklab-project log` or masked its command's exit status, with its original run and output intact. Stop the affected noncompliant execution, then follow every step of Capture recovery in `~/ducklab/docs/build-and-test.md`. The invalid result never counts as a pass, and a passing repeat never erases a genuine failure. Recovery restores compliance. It is neither an exception nor retrospective validation.
 
 Lost, altered or compromised evidence, or a defect this recovery cannot restore, is a [genuine stop](#autonomy).
 
@@ -138,14 +125,14 @@ Lost, altered or compromised evidence, or a defect this recovery cannot restore,
 
 **Night Duck** is ordinary Ducklab work on an owner-preauthorized assignment queue. Use the project's standard workspace, launch methods, agent settings, skills, Writer and independent Reviewer workflow, engineering checks, and live reporting. The owner can inspect or intervene at any time through the same Ducklab workspace.
 
-Resolve routine decisions within scope and continue without asking again for approved steps. Record progress through normal Agent Output, Activity, Build & Test, and Reports. Park an affected assignment when it needs new authorization, credentials, human acceptance, or a consequential owner decision. Continue unrelated authorized work. All ordinary security and publication boundaries apply.
+[Autonomy](#autonomy) governs routine decisions, parking and unrelated authorized work. Also park an assignment that needs new credentials or human acceptance. All ordinary security and publication boundaries apply.
 
 Stop when the authorized queue is exhausted, no further authorized work can proceed, or an owner-specified cutoff is reached. Preserve evidence and provide one consolidated handoff with completed and partial work, blockers, validation, and open decisions. Night Duck needs no detached launch, automatic recovery, hard cutoff, separate qualification exercise, or special infrastructure. Use an existing qualified cutoff or quota-recovery safeguard when the assignment calls for it and the safeguard fits the selected launch.
 
 ## Where things live
 
 - **Repo configuration**: the repo's `AGENTS.md`.
-- **Skills**: see [Methodology](#methodology).
 - **Publication routes**: [Public PR publication](docs/public-pr-publication.md) in the Ducklab checkout; the private owner-workstation runbook is the procedure authority.
 - **VM lifecycle and workspace retention**: `~/ducklab/docs/operations.md` in the canonical Ducklab checkout, from whichever project the work targets.
+- **Lean Duck pilot**: `~/ducklab/docs/lean-duck-pilot.md`, only for an assignment whose brief names it as an owner-approved Lean Duck pilot assignment. All other work follows this policy without it.
 - **Durable decisions**: GitHub.

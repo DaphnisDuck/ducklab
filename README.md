@@ -6,6 +6,10 @@ Ducklab is an experimental setup for owner-directed software work with Claude an
 
 [`docs/public-pr-publication.md`](docs/public-pr-publication.md) describes how public-project PRs are authorized for publication.
 
+[`docs/attribution-preflight.md`](docs/attribution-preflight.md) lists the identity and privacy checks to run before anything leaves the host.
+
+[`docs/lean-duck-pilot.md`](docs/lean-duck-pilot.md) holds the brief templates, verification plan and measurement record for owner-approved Lean Duck pilot assignments only.
+
 [`docs/fresh-guest.md`](docs/fresh-guest.md) brings up a fresh, isolated Debian 13 guest from a verified clean image. Its [Compliance checklist](docs/fresh-guest.md#compliance-checklist) lists the preflight, during-execution and closeout checks for every assignment, including [Night Duck](docs/fresh-guest.md#night-duck).
 
 [`docs/operations.md`](docs/operations.md) covers running VMs, cleaning up workspaces across hosts, and [Guest housekeeping](docs/operations.md#guest-housekeeping): the health report, the parking check, worktree and cache maintenance, and health mail. Read it before you provision, start, back up, restore or retire a guest, and before you clean up at the end of an assignment or a release.

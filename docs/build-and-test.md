@@ -95,7 +95,18 @@ To clear an unclosed run, first find out what it left:
    ducklab-project --project example adjudicate '#12' writer 0123456789ab 'launcher killed by the runtime limit; no processes left'
    ```
 
-This refuses while the launcher or its command is still running. It appends an `ADJUDICATED` line to the original log, moves the run's file to `adjudicated-runs/`, and changes nothing else. An adjudicated run has no result and never counts as a pass: repeat the check, and link the replacement as [Capture recovery](../engineering.md#capture-recovery) requires. Don't delete files from `open-runs/` by hand.
+This refuses while the launcher or its command is still running. It appends an `ADJUDICATED` line to the original log, moves the run's file to `adjudicated-runs/`, and changes nothing else. An adjudicated run has no result and never counts as a pass: repeat the check, and link the replacement as [Capture recovery](#capture-recovery) requires. Don't delete files from `open-runs/` by hand.
+
+## Capture recovery
+
+The procedure for a [capture defect](../engineering.md#capture-recovery): a run that skipped `ducklab-project log` or masked its command's exit status. The policy defines the defect and when it is a genuine stop instead.
+
+1. Keep the original runs, output and every genuine failure they show, unedited.
+2. Record the invalid result in the assignment evidence as excluded from qualifying evidence.
+3. Repeat only the affected checks through `ducklab-project log`, each exiting with its command's actual status, and link each excluded result to its replacement run ID.
+4. When a review relied on an excluded result, or its independence or validity otherwise needs re-establishing, start a fresh independent Reviewer round on the exact head.
+
+Done when every excluded result links to a valid replacement, every genuine failure stays recorded and is dispositioned as a finding, and every review that step 4 requires carries an exact-head verdict from a fresh independent Reviewer round.
 
 ## `--isolated-gocache`
 
