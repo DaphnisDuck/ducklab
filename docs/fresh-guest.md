@@ -308,6 +308,13 @@ Optional, for the interactive project views:
   install -D -m 0644 -t ~/.config/systemd/user guest/systemd/ducklab-maintain.service guest/systemd/ducklab-maintain.timer
   systemctl --user daemon-reload && systemctl --user enable --now ducklab-maintain.timer
   ```
+- **Retention timer.** A weekly, read-only [retention audit](operations.md#removing-worktrees) in the user journal. It never removes anything:
+
+  ```sh
+  install -D -m 0644 -t ~/.config/systemd/user guest/systemd/ducklab-retention.service guest/systemd/ducklab-retention.timer
+  systemctl --user daemon-reload && systemctl --user enable --now ducklab-retention.timer
+  systemctl --user start ducklab-retention.service && journalctl --user -u ducklab-retention.service -n 20 -o cat
+  ```
 
 ## GitHub path
 

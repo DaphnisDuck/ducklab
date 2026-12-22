@@ -7,7 +7,7 @@ Guide: docs/operations.md, Guest housekeeping.
 """
 
 import argparse
-from collections import namedtuple
+from collections import Counter, namedtuple
 from concurrent.futures import ThreadPoolExecutor
 import fcntl
 import hashlib
@@ -384,7 +384,7 @@ def worktree_item(project, entry):
                 branch=entry.get("branch", "detached").removeprefix("refs/heads/"))
 
 
-def audit(output, names, plan, seconds):
+def audit(output, names, plan, seconds, totals):
     deadline = time.monotonic() + seconds
     work = []
     for project in names or health.projects():
@@ -408,8 +408,15 @@ def audit(output, names, plan, seconds):
     with ThreadPoolExecutor(min(4, os.cpu_count() or 1)) as pool:
         verdicts = list(pool.map(judge, work))
     candidates = [item for (item, *_), reason in zip(work, verdicts) if not reason]
+    kept = {}  # reasons per project, without their details
     for (item, *_), reason in zip(work, verdicts):
-        output("INFO", "retention", verdict="keep" if reason else "candidate", **describe(item), reasons=reason)
+        kept.setdefault(item["project"], Counter())[reason.partition(":")[0]] += 1
+        if not totals:
+            output("INFO", "retention", verdict="keep" if reason else "candidate", **describe(item), reasons=reason)
+    for project, reasons in kept.items() if totals else ():
+        found = reasons.pop("", 0)
+        output("INFO", "retention-project", project=project, candidates=found, keep=reasons.total(),
+               reasons=",".join(f"{reason}:{count}" for reason, count in reasons.most_common()))
     planned = candidates[:PLAN_ITEMS]
     if plan:
         rows = ",\n  ".join(json.dumps(item) for item in planned)
@@ -587,6 +594,7 @@ def main():
     auditing = steps.add_parser("audit", help="candidates, and why everything else is kept; removes nothing")
     auditing.add_argument("project", nargs="*")
     auditing.add_argument("--plan", metavar="FILE", help=f"write up to {PLAN_ITEMS} candidates to a new plan file")
+    auditing.add_argument("--totals", action="store_true", help="counts per project instead of every item (the timer)")
     removing = steps.add_parser("remove", help="check an approved plan again; with --apply, remove what still passes")
     removing.add_argument("--plan", required=True, metavar="FILE")
     removing.add_argument("--sha256", required=True, metavar="HEX", help="the approved plan's digest")
@@ -607,7 +615,7 @@ def main():
     if args.action == "gocache":
         return gocache(output, args.apply, args.at_parking)
     if args.step == "audit":
-        return audit(output, args.project, args.plan, args.max_seconds)
+        return audit(output, args.project, args.plan, args.max_seconds, args.totals)
     return remove(output, args.plan, args.sha256, args.approval, args.apply, args.max_seconds)
 
 

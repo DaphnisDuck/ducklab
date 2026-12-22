@@ -235,6 +235,13 @@ Some things need a person before approval, because the tool can't see them:
 
 To protect a worktree whatever happens, use Git's own `git worktree lock --reason WHY PATH`. Both commands start no further item after `--max-seconds` (default 600). An item `audit` didn't reach is kept.
 
+The optional weekly timer, [installed separately](fresh-guest.md#agent-tooling), runs only `retention audit --totals`. It writes no plan, removes nothing, and leaves one line per project and a total in the user journal. It assesses items for at most four minutes and is stopped after ten. A growing candidate count is a prompt to run the steps above by hand; nothing else follows from it. To read it, or to stop it:
+
+```sh
+journalctl --user -u ducklab-retention.service -n 20 -o cat
+systemctl --user disable --now ducklab-retention.timer
+```
+
 ### Go build cache
 
 Go's shared build cache has no size limit of its own. `ducklab-maintain gocache` measures it and says what is due:

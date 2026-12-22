@@ -370,6 +370,23 @@ class RetentionTest(MaintainTest):
         self.assertEqual(self.remove("--apply").returncode, 0)
         self.assertEqual(sorted(path.name for path in (data / "gocache").iterdir()), sorted(names)[1:])
 
+    def test_the_scheduled_audit_reports_totals_only_and_changes_nothing(self):
+        (self.worktree("dirty") / "notes").write_text("x")
+        (self.worktree("dirtier") / "notes").write_text("x")
+        unit = (MAINTAIN.parent.parent / "guest/systemd/ducklab-retention.service").read_text()
+        command, = [line.partition("=")[2].split() for line in unit.splitlines() if line.startswith("ExecStart=")]
+        self.assertEqual(command[0], "%h/.local/bin/ducklab-maintain")
+
+        def everything():
+            return sorted((str(path), path.lstat().st_mtime_ns) for path in self.fixture.home.rglob("*"))
+        before = everything()
+        result = self.maintain(*command[1:])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(everything(), before)
+        self.assertEqual(result.stdout.splitlines(), [
+            f"INFO retention-project project={PROJECT} candidates=1 keep=2 reasons=not-clean:2",
+            "INFO retention-total candidates=1 keep=2 planned=0 unassessed=0"])
+
     def test_audit_is_bounded_and_unassessed_means_keep(self):
         self.assertIn("not-assessed", self.audit("--max-seconds", "0")["sample-work"]["reasons"])
 
