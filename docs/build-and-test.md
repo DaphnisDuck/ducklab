@@ -94,6 +94,8 @@ A run that misses a condition keeps its record and result. Cite it as excluded, 
 Judge these against the check in question:
 
 - **Git's view of a file, not its bytes on disk.** `clean` and `files` see content after line-ending normalization and clean filters, such as Git LFS, and miss mode changes where `core.fileMode` is off. Files can differ on disk under the same ID. When a check depends on exact bytes, line endings or modes, don't rely on these lines alone: record those facts in a logged check as well.
+- **Sparse checkouts.** Paths that sparse mode leaves off the disk can still count as present, so a run can read `clean` without them. When `git config core.sparseCheckout` prints `true`, or `git ls-files -t` marks any path `S`, these lines alone don't qualify a run: use a full checkout, or show in a logged check that the test needs none of the omitted paths.
+- **Partial clones.** The source is read from local objects only. If one is missing, the line is `NOT RECORDED` and nothing is fetched. The logged command's own Git can still fetch.
 - **Ignored files**, including generated code, build output and local configuration that Git ignores, aren't in `files`, and neither are empty directories.
 - **Submodules and nested repositories** count by their commit, not by uncommitted work inside them.
 - **External inputs**: module and build caches, system libraries, services, environment variables and data outside the worktree.

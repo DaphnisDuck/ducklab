@@ -294,12 +294,14 @@ def source_identity(cwd):
 
     `files` is the tree that committing everything Git does not ignore would give, so work tested before a
     commit can be matched to it. Every file is hashed again from the index's paths alone: neither cached file
-    times nor assume-unchanged flags can hide an edit. The scratch index and objects are thrown away.
+    times nor assume-unchanged flags can hide an edit. The scratch index and objects are thrown away. An object
+    missing from a partial clone is an error here, never a fetch; the logged command's Git is not affected.
     """
     top = rev_parse(cwd, "--show-toplevel")
     if top is None:
         raise ValueError("no Git worktree here")
     env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    env["GIT_NO_LAZY_FETCH"] = "1"
 
     with tempfile.TemporaryDirectory(prefix="source-", dir=DATA) as scratch:
         own = dict(env, GIT_INDEX_FILE=f"{scratch}/index", GIT_OBJECT_DIRECTORY=scratch,
@@ -314,11 +316,10 @@ def source_identity(cwd):
             return result.stdout
 
         head, base = git("rev-parse", "HEAD", "HEAD^{tree}", env=env).decode().split()
-        git("update-index", "-z", "--index-info", stdin=git("ls-files", "-s", "-z", env=env))
-        try:
-            index = git("write-tree").decode().strip()
-        except ValueError:
-            index = "unmerged"
+        staged = git("ls-files", "-s", "-z", env=env)
+        git("update-index", "-z", "--index-info", stdin=staged)
+        unmerged = re.search(rb"(?:^|\0)\d+ \w+ [123]\t", staged)
+        index = "unmerged" if unmerged else git("write-tree").decode().strip()
         git("add", "-A")
         files = git("write-tree").decode().strip()
     state = f"clean · files {files}" if files == index == base else f"modified · files {files} · index {index}"

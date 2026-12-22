@@ -374,6 +374,16 @@ class SourceEvidenceTest(unittest.TestCase):
         (self.work / "ignored").write_text("two\n")
         self.assertNotEqual(self.source("start"), first)
 
+    def test_a_conflicted_index_is_named_and_the_files_are_still_identified(self):
+        git("checkout", "-q", "-b", "side", cwd=self.work)
+        (self.work / "staged").write_text("side\n")
+        self.commit("side")
+        git("checkout", "-q", "work", cwd=self.work)
+        (self.work / "staged").write_text("work\n")
+        self.commit("work")
+        subprocess.run(["git", "merge", "-q", "side"], cwd=self.work, capture_output=True)
+        self.assertRegex(self.source("start"), r"^HEAD \w+ modified · files \w{40} · index unmerged · ")
+
     def test_the_end_says_whether_the_source_changed_without_touching_the_result(self):
         self.assertEqual(self.source("end"), "unchanged")
         head = output("rev-parse", "HEAD", cwd=self.work)
@@ -399,6 +409,53 @@ class SourceEvidenceTest(unittest.TestCase):
         self.assertIn(" SOURCE end NOT RECORDED: ", result.stdout)
         scratch = self.fixture.log(self.fixture.scratch, "--scratch")
         self.assertIn(" SOURCE start NOT RECORDED: --scratch", scratch.stdout)
+
+
+class PartialCloneTest(unittest.TestCase):
+    """Reading the source of a checkout with a promisor remote never asks that remote for anything."""
+
+    def setUp(self):
+        self.fixture = Fixture()
+        self.addCleanup(self.fixture.cleanup)
+        origin = self.fixture.checkout("origin")
+        for name in ("one", "two"):
+            (origin / name).write_text(f"{name}\n")
+        git("add", "-A", cwd=origin)
+        git("commit", "-q", "-m", "files", cwd=origin)
+        git("config", "uploadpack.allowFilter", "true", cwd=origin)
+        self.fetches = self.fixture.root / "fetches"
+        self.serve = self.fixture.root / "upload-pack"
+        self.serve.write_text(f"""#!/bin/sh
+echo fetch >> {shlex.quote(str(self.fetches))}
+exec git upload-pack "$@"
+""")
+        self.serve.chmod(0o755)
+
+    def clone(self, *options):
+        """~/partial, cloned without file contents from the local origin, noting each later fetch."""
+        git("clone", "-q", "--filter=blob:none", *options, f"file://{self.fixture.home / 'origin'}", "partial",
+            cwd=self.fixture.home)
+        git("config", "remote.origin.uploadpack", str(self.serve), cwd=self.fixture.home / "partial")
+        return self.fixture.home / "partial"
+
+    def test_absent_objects_are_not_recorded_or_fetched_and_the_command_can_still_fetch(self):
+        partial = self.clone("--no-checkout")
+        git("read-tree", "HEAD", cwd=partial)
+        script = f"test ! -e {shlex.quote(str(self.fetches))} && git cat-file blob HEAD:one"
+        result = self.fixture.log(partial, command=("sh", "-c", script), project="partial")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn("\none\n", result.stdout)
+        self.assertIn(" SOURCE start NOT RECORDED: ", result.stdout)
+        self.assertIn(" SOURCE end NOT RECORDED: ", result.stdout)
+        self.assertEqual(self.fetches.read_text(), "fetch\n", "only the command's own")
+
+    def test_a_complete_checkout_is_recorded_from_local_objects(self):
+        partial = self.clone()
+        (partial / "one").write_text("edited\n")
+        result = self.fixture.log(partial, command=("true",), project="partial")
+        self.assertRegex(result.stdout, r" SOURCE start HEAD \w+ modified · files \w+ · index \w{40} ")
+        self.assertIn(" SOURCE end unchanged\n", result.stdout)
+        self.assertFalse(self.fetches.exists())
 
 
 class ToolchainEvidenceTest(unittest.TestCase):
