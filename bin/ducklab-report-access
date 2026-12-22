@@ -162,18 +162,20 @@ def settle(db):
     """Make the cutover record durably match the store, or refuse. Nothing is served or admitted before this.
 
     The store commits first, so an interruption leaves the record behind it, and any command can catch it up. A
-    record the store never matched means the store was replaced by an older or different copy.
+    record the store never matched means the store was replaced by an older or different copy, or that another store
+    was bound first.
     """
-    current, recorded = binding(db), recorded_binding()
-    if not follows(db, recorded):
-        raise Refused(UNMATCHED)
-    if recorded != current:
-        os.makedirs(CUTOVER.parent, mode=0o700, exist_ok=True)
-        if recorded is None:  # after a power loss, the record must not exist without the store it speaks for
-            for folder in (Path(setting(db, "state")), CUTOVER.parent):
-                sync_directory(folder)
-                sync_directory(folder.parent)
-        stage.publish(CUTOVER, dict(schema=CUTOVER_SCHEMA, binding=current))
+    os.makedirs(CUTOVER.parent, mode=0o700, exist_ok=True)
+    with cutover_lock():
+        current, recorded = binding(db), recorded_binding()
+        if not follows(db, recorded):
+            raise Refused(UNMATCHED)
+        if recorded != current:
+            if recorded is None:  # after a power loss, the record must not exist without the store it speaks for
+                for folder in (Path(setting(db, "state")), CUTOVER.parent):
+                    sync_directory(folder)
+                    sync_directory(folder.parent)
+            stage.publish(CUTOVER, dict(schema=CUTOVER_SCHEMA, binding=current))
     if setting(db, "recorded_at") is None:
         db.execute("INSERT INTO settings VALUES ('recorded_at', ?)", (stage.now(),))
 
@@ -189,6 +191,13 @@ def sync_directory(path):
 def local_lock(state):
     """Held only for local work, never across a fetch, so a withdrawal doesn't wait for the network."""
     return stage.Lock(state / STORE, wait=True)
+
+
+def cutover_lock():
+    """Held only while `settle` checks and writes the cutover record, so that two stores can't both bind it. The
+    local lock is per store; this one sits beside the record, whatever --state says. Always taken last, inside the
+    local lock; no other file lock is taken and nothing is fetched while it is held."""
+    return stage.Lock(CUTOVER, wait=True)
 
 
 def active_authority(db):

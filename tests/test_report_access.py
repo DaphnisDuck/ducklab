@@ -16,6 +16,7 @@ import sqlite3
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 import unittest
 
@@ -26,6 +27,22 @@ from test_visibility_pilot import PROJECT, REPORT, Fixture, seed_project_stores,
 ACCESS = Path(__file__).resolve().parent.parent / "bin" / "ducklab-report-access"
 SCOPE = "aaaaaaaaaaaa"  # a synthetic owner approval of the all-project scope
 RESUME = "bbbbbbbbbbbb"
+# Runs the tool unchanged, but stops it at the point of putting the cutover record in place until GATE/PID.go exists.
+STOP_AT_BIND = """
+import os, runpy, sys, time
+from pathlib import Path
+gate, replace = Path(sys.argv[1]), os.replace
+def stop(source, target, **options):
+    if Path(target).name == "report-access.cutover.json":
+        (gate / str(os.getpid())).touch()
+        deadline = time.monotonic() + 60
+        while not (gate / f"{os.getpid()}.go").exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+    return replace(source, target, **options)
+os.replace = stop
+sys.argv = sys.argv[2:]
+runpy.run_path(sys.argv[0], run_name="__main__")
+"""
 
 
 def read_exact(root, project, identifier):
@@ -501,6 +518,83 @@ class AccessTest(unittest.TestCase):
         text = self.record().read_text()
         for private in (str(self.station.home), SCOPE, REPORT, "PILOT"):
             self.assertNotIn(private, text)
+
+    def overlap_first_activations(self, kill_first=False):
+        """Two first activations with their own stores and roots, both stopped as close to binding as they get. Then
+        the first finishes, or is killed, before the second goes on."""
+        gate = Path(tempfile.mkdtemp(dir=self.station.home))
+        scopes = [(self.station.home / f"{gate.name}-store-{name}", self.station.home / f"{gate.name}-root-{name}")
+                  for name in ("one", "two")]
+        jobs, untouched = [], []
+
+        def waits_for_a_lock(pid):
+            return any(line.split()[1] == "->" and str(pid) in line.split()
+                       for line in Path("/proc/locks").read_text().splitlines())
+        for state, root in scopes:
+            root.mkdir(mode=0o700)
+            untouched.append(root.stat().st_mtime_ns)
+            job = subprocess.Popen(
+                [sys.executable, "-B", "-c", STOP_AT_BIND, str(gate), str(ACCESS), "activate", "--reference", SCOPE,
+                 "--root", str(root), "--state", str(state), *self.pins()],
+                env=self.station.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            self.addCleanup(lambda job=job: (job.poll() is None and job.kill(), job.communicate()))
+            jobs.append(job)
+            deadline = time.monotonic() + 30
+            while not (gate / str(job.pid)).exists() and not (len(jobs) == 2 and waits_for_a_lock(job.pid)):
+                self.assertIsNone(job.poll(), "an activation ended before the bind")
+                self.assertLess(time.monotonic(), deadline, "an activation never reached the bind")
+                time.sleep(0.01)
+        self.assertEqual([self.record().exists(), *[os.listdir(root) for _, root in scopes]], [False, [], []])
+        if kill_first:
+            jobs[0].kill()
+            jobs[0].wait()
+        errors = []
+        for job in jobs:
+            (gate / f"{job.pid}.go").touch()
+            errors.append(job.communicate(timeout=60)[1])
+        return scopes, untouched, [job.returncode for job in jobs], errors
+
+    def test_overlapping_first_activations_with_different_stores_bind_exactly_one_reader_root(self):
+        scopes, untouched, codes, errors = self.overlap_first_activations()
+        active = [index for index, (_, root) in enumerate(scopes) if os.listdir(root)]
+        self.assertEqual(len(active), 1, "exactly one reader root may become active")
+        won, lost = active[0], 1 - active[0]
+        (state, root), (other_state, other_root) = scopes[won], scopes[lost]
+        self.assertEqual(codes[won], 0, errors[won])
+        self.assertNotEqual(codes[lost], 0)
+        self.assertIn("does not match the cutover record", errors[lost])
+        self.assertEqual(other_root.stat().st_mtime_ns, untouched[lost])  # nothing was ever put there, even briefly
+        self.assertEqual(self.fetches(), 2)  # the winner's two reports only
+        self.assertEqual(read_exact(root, PROJECT, REPORT)["sha256"], self.digest)
+        for command in (("refresh",), ("activate", "--reference", SCOPE, "--root", other_root, *self.pins()),
+                        ("activate", "--reference", RESUME, "--root", other_root),
+                        ("admit", "--project", "other", "--report", OTHER_REPORT, "--report-sha256",
+                         self.other_digest)):
+            self.assertNotEqual(self.run_access(*command, "--state", other_state, check=False).returncode, 0, command)
+        self.run_access("withhold", "--project", PROJECT, "--report", REPORT, "--state", state)
+        self.refresh("--state", state)
+        self.assertIsNone(read_exact(root, PROJECT, REPORT))
+        self.assertIsNotNone(read_exact(root, STANDING, INDIVIDUAL))
+        self.assertEqual(other_root.stat().st_mtime_ns, untouched[lost])
+
+    def test_an_activation_killed_at_the_bind_never_blocks_another(self):
+        scopes, _, codes, errors = self.overlap_first_activations(kill_first=True)
+        self.assertEqual((codes[0], codes[1]), (-signal.SIGKILL, 0), errors)
+        self.assertEqual([len(os.listdir(root)) for _, root in scopes], [0, 2])
+
+    def test_an_interrupted_withdrawal_is_repeated_after_a_restore_even_if_refresh_works(self):
+        self.activate()
+        store = self.store / "authority.sqlite3"
+        older = store.read_bytes()
+        self.station.config.chmod(0o500)  # the store records the withdrawal, but the cutover record can't
+        try:
+            self.assertRefused(self.withhold(PROJECT, REPORT, check=False), "nothing is served until")
+        finally:
+            self.station.config.chmod(0o700)
+        store.write_bytes(older)
+        self.withhold(PROJECT, REPORT)  # accepted at once: the copy lacks nothing the record knows of
+        self.refresh()
+        self.assertEqual(self.files(), [f"{STANDING}/{INDIVIDUAL}.json"])
 
     def test_an_older_copy_of_the_store_serves_nothing_until_every_later_withdrawal_is_in_it(self):
         self.activate(SCOPE, None, True, *self.pins())
