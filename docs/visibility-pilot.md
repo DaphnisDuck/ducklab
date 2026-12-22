@@ -317,6 +317,71 @@ To revoke an approval or stop serving reports, follow this order. A staging file
 
 Keep the approvals file, the standing ledger and the staging file as the pilot's evidence.
 
+## Exact-report access
+
+`ducklab-report-access` serves each approved report as one file at a predictable path, with no limit on how many reports are active. It is opt-in and separate. Until the owner approves a cutover, [Staged reports](#staged-reports) stays as it is: the new tool reads that tool's approvals file, ledger and staging file, and never writes them.
+
+```text
+ROOT/PROJECT/ID.json
+```
+
+`ROOT` is a dedicated private folder that the reader can already open, for example `~/Documents/PILOT/exact`. No index, service, VM access or command is needed to read a report.
+
+### Read one report
+
+Open the exact path for the project and 12-digit report ID. If there is no file, the report isn't approved now. The file is the [VM export](#vm-export) document (`ducklab.report-export.v1`) without its `generator` field, plus `checked_at`, which is when the workstation verified those bytes against the VM. It is at most 64 KiB.
+
+Check that `project` and `report.id` match the path. Then recompute `report.sha256` over `header` + `"\n\n"` + `body`, and `report.body_sha256` over `body`, both in UTF-8. Where the tool can run, `ducklab-report-access lookup --root ROOT --project NAME --report ID` does the same and reads only that file.
+
+### Commands
+
+```sh
+ducklab-report-access activate --reference REPORT_ID --root ROOT --staged ~/Documents/PILOT/reports.json  # owner, once
+ducklab-report-access admit --project NAME --report ID --report-sha256 HEX   # routine, after the privacy screen
+ducklab-report-access refresh                                                # timer or by hand
+ducklab-report-access withhold --project NAME --report ID                    # one report, for good
+ducklab-report-access withhold --all                                         # everything, until a new activate
+```
+
+- **Admission.** The coordinator screens the exact published bytes for privacy, then runs `admit`. That designation is the privacy attestation, and it needs no separate owner decision. Any canonical project works, new ones included, because the VM export refuses a name that isn't a primary checkout. Publication alone admits nothing. A refused admission records nothing, and an identical retry changes nothing.
+- **Precedence.** For one project and ID, a `withhold` here beats everything. Next comes an individual approval in the owner's approvals file, then a withdrawal in the old ledger, then an active admission. If approvals name different digests, the individual one is served and the refresh reports the conflict. Two conflicting admissions serve nothing.
+- **Old decisions.** Every `refresh` and `admit` reads the approvals file and the old ledger again, so removing an individual approval or using the old tool's `revoke` still takes effect here, at the next refresh. A withdrawal in the old ledger is permanent here even if that ledger is later replaced. Only an individual approval can serve such a report, as before. A report the old tool retired for capacity isn't served, but a new exact `admit` with the same digest can bring it back. If either old file is missing or invalid, the entries it vouches for stop being served and the run exits non-zero. Reports admitted here stay available. Keep both old files in place after a cutover.
+- **Withholding.** `withhold` records the decision and then removes the file, with no network. It never waits for a fetch, and a fetch already running can't restore the report. If it can't record the decision, it still removes the bytes, exits non-zero and asks you to run it again. Do that before the next refresh, which could otherwise restore them. `withhold --all` lasts through every refresh until the owner runs `activate` with a new reference. Reports withheld one by one stay withheld after that. Withholding one report can't be undone, so to share that content again, publish it under a new ID. Bytes someone has already read can't be recalled.
+- **Private store.** Decisions and verified copies are in `~/.local/state/ducklab/report-access/authority.sqlite3`, outside the reader root. Copies are kept after a withdrawal, but only privately. The store records its own location and refuses to run from a copy elsewhere. Never restore an older copy, because that would erase later withdrawals.
+- **Refresh.** An approved report is downloaded once. After that, a refresh repairs or restores its file from the private copy, with no network. It removes unapproved files before it writes anything. It starts no new fetch after `--budget` seconds (600 by default), and the next refresh continues with the rest. Each fetch keeps the staging tool's time and size limits.
+- **Reader root.** It must be a real, private folder of this user, empty at first activation, and must not overlap the private store, the approvals folder or the old staging file's folder. It may sit inside that folder. Links in a report's place are removed, never followed. The tool leaves files it didn't create alone, but reports them and exits non-zero.
+
+### Before activation: reader proof
+
+Run this on the owner workstation from a checkout of the approved commit. It needs Python 3 and Git, uses only invented reports in a throwaway home, and contacts nothing. Name a new empty folder the reader can open, never the live staging folder:
+
+```sh
+install -d -m 700 ~/Documents/PILOT-proof
+python3 -B tests/report_access_reader_proof.py ~/Documents/PILOT-proof
+```
+
+It prints exact paths and digests, then pauses while the reader confirms three things: every file opens and matches, one withheld file is gone, and all files are gone. It then removes what it wrote.
+
+### Activate
+
+Activate only with the owner's approval of the exact commit and of the all-project scope. The approval reference must be new; the older ddsonic reference is refused.
+
+1. Confirm that `cmp bin/ducklab-report-stage ~/.local/bin/ducklab-report-stage` prints nothing. The new tool loads its verification code from the staging tool beside it. If they differ, stop and report to the owner.
+2. Copy `bin/ducklab-report-access` to `~/.local/bin/` (mode `0755`).
+3. Create the root with `install -d -m 700 ROOT`, then run the `activate` command above. The import is one transaction. If it is interrupted, run the same command again. Reports already in the staging file aren't downloaded again.
+4. Check several exact paths against their approved digests, including an old individual approval and an old ddsonic admission.
+5. Enable a timer like the [existing one](#workstation-install-examples), under the name `ducklab-report-access`, with `ExecStart=%h/.local/bin/ducklab-report-access refresh`.
+
+Both tools can run side by side. An admission here isn't visible in the old staging file, and the old tool's `withhold` doesn't clear this root.
+
+### Roll back
+
+1. Stop the new timer: `systemctl --user disable --now ducklab-report-access.timer`.
+2. Run `ducklab-report-access withhold --all` and confirm `ROOT` holds no files.
+3. Keep the private store as evidence. The old staging path needs no change, because it was never modified.
+
+If the private store is damaged, every command that uses it refuses and leaves the root as it was. Stop the timer, delete the files in `ROOT` by hand to stop serving, and report to the owner.
+
 ## Install
 
 Install only after the owner approves it, and only from the landed canonical `main` in `~/ducklab`. PR #12 changed two runtime files, `bin/ducklab-project` and `bin/ducklab-agent-output`. Install both together, because the launcher runs `ducklab-agent-output` from `PATH`.
@@ -381,4 +446,4 @@ If the block stops with an error or either line reads `FAILED`, the revert is ha
 
 ## Tests
 
-`tests/test_visibility_pilot.py`, `tests/test_agent_output_filters.py` and `tests/test_report_staging.py` use only synthetic bindings, snapshots, preferences, approvals and project stores in a throwaway `HOME`. The staging tests reach the export through a fake `ssh` that runs it locally. They also cover standing admission, rotation, withdrawal, interrupted runs, identical individual approvals, an unusable ledger, a ledger kept beside the approvals file away from a synthetic Documents pilot folder, sibling or alternate staging paths that can't change or expose the bound authority, ledger records without an active authority or of the wrong shape, and staging paths beside or above the ledger.
+`tests/test_visibility_pilot.py`, `tests/test_agent_output_filters.py` and `tests/test_report_staging.py` use only synthetic bindings, snapshots, preferences, approvals and project stores in a throwaway `HOME`. The staging tests reach the export through a fake `ssh` that runs it locally. They also cover standing admission, rotation, withdrawal, interrupted runs, identical individual approvals, an unusable ledger, a ledger kept beside the approvals file away from a synthetic Documents pilot folder, sibling or alternate staging paths that can't change or expose the bound authority, ledger records without an active authority or of the wrong shape, and staging paths beside or above the ledger. `tests/test_report_access.py` covers [exact-report access](#exact-report-access) the same way, reading each report as a plain file.
