@@ -12,7 +12,7 @@ This policy is authoritative for all agent work in Ducklab. The owner is the hum
 
 ## Independent review
 
-Every review round, including each round after Writer corrections, runs in a fresh, separate top-level Claude Reviewer session that starts without the Writer conversation. A Writer's checks of its own output are self-checks; independent review comes only from a Reviewer. Review depth is proportional to the change's risk; a round after corrections focuses on the corrections and their effects, and its verdict still names the exact head `SHA`.
+Every review round, including each round after Writer corrections, runs in a fresh, separate top-level Claude Reviewer session that starts without the Writer conversation. A Writer's checks of its own output are self-checks; independent review comes only from a Reviewer. Review depth is proportional to the change's risk; a round after corrections focuses on the corrections and their effects, and its verdict still names the exact head `SHA`. Each round gets its own [review packet](docs/lean-duck.md#review-packet) holding only what that Reviewer may see.
 
 The review record gives each material finding a kind (defect, risk, technical debt, improvement or preference) and, separately, a severity. It also records the finding's consequence and disposition. Omit immaterial preferences. Scotty may record "no action warranted" with a short rationale only for a nonconsequential preference or an unsupported improvement. Consequential findings, genuine uncertainty and mandatory safeguards follow normal escalation. An approval can carry nonblocking observations without automatically opening an issue or adding a round. A substantive change takes a fresh Reviewer round.
 
@@ -44,7 +44,7 @@ Matt Pocock's skills are the methodological foundation, applied proportionately.
 
 ### Working guidance
 
-- **Dispatch.** A handoff states objective, scope, references, assignment-specific constraints and expected outcome. Cite standing guidance by pointer.
+- **Dispatch.** Every assignment follows [Lean Duck](docs/lean-duck.md). A handoff states objective, scope, references, assignment-specific constraints and expected outcome. Cite standing guidance by pointer.
 - **Design.** For a consequential design change, establish the concrete problem and its evidence, the smallest viable remedy and its alternatives, the consequences of keeping the current approach, and the benefit relative to delivery, regression and maintenance cost. Challenge consequential assumptions from any participant.
 - **Verification.** Use behavioral TDD, Writer self-review, fresh independent review, exact-candidate approval and required CI. Focus grilling on consequential owner decisions and the highest-risk behavior, and lead with that behavior in the first TDD slices. Choose representative tests that check observable behavior. Work is done when the evidence is sufficient and every required safeguard has passed. Record nonblocking findings in the [review record](#independent-review), and open a follow-up only when the disposition calls for one.
 - **Evidence.** Preserve meaningful red-green evidence, exact-head Reviewer verdicts and accepted limitations in the existing issue or PR.
@@ -134,5 +134,5 @@ Stop when the authorized queue is exhausted, no further authorized work can proc
 - **Repo configuration**: the repo's `AGENTS.md`.
 - **Publication routes**: [Public PR publication](docs/public-pr-publication.md) in the Ducklab checkout; the private owner-workstation runbook is the procedure authority.
 - **VM lifecycle and workspace retention**: `~/ducklab/docs/operations.md` in the canonical Ducklab checkout, from whichever project the work targets.
-- **Lean Duck pilot**: `~/ducklab/docs/lean-duck-pilot.md`, only for an assignment whose brief names it as an owner-approved Lean Duck pilot assignment. All other work follows this policy without it.
+- **Lean Duck**, the normal workflow: `~/ducklab/docs/lean-duck.md`, for writing any role brief, building a review packet, planning checks or closing out an assignment.
 - **Durable decisions**: GitHub.

@@ -8,7 +8,7 @@ Ducklab is an experimental setup for owner-directed software work with Claude an
 
 [`docs/attribution-preflight.md`](docs/attribution-preflight.md) lists the identity and privacy checks to run before anything leaves the host.
 
-[`docs/lean-duck-pilot.md`](docs/lean-duck-pilot.md) holds the brief templates, verification plan and measurement record for owner-approved Lean Duck pilot assignments only.
+[`docs/lean-duck.md`](docs/lean-duck.md) is the normal workflow: the candidate record, verification plan, role briefs, review packet and measurement record.
 
 [`docs/fresh-guest.md`](docs/fresh-guest.md) brings up a fresh, isolated Debian 13 guest from a verified clean image. Its [Compliance checklist](docs/fresh-guest.md#compliance-checklist) lists the preflight, during-execution and closeout checks for every assignment, including [Night Duck](docs/fresh-guest.md#night-duck).
 
@@ -57,6 +57,31 @@ cmp engineering.md ~/.claude/CLAUDE.md
 ```
 
 When `engineering.md` changes, re-run the baseline check, then both steps, only after the owner approves and the change lands in `~/ducklab`; a credential-free guest takes it in through [Existing offline guest](docs/fresh-guest.md#existing-offline-guest).
+
+### Updating policy and launcher together
+
+When a landed change touches both `engineering.md` and `bin/ducklab-project`, install them in one sitting with no Writer or Reviewer running, so that briefs and Build & Test records follow the same rules. Each needs the owner's approval, and `COMMIT` must pass the baseline check above.
+
+1. Keep what is installed now, and record the directory and its checksums in the deployment receipt:
+
+   ```sh
+   umask 077
+   OLD=$(mktemp -d ~/.local/state/ducklab/replaced-XXXXXX)
+   cp -p ~/.local/bin/ducklab-project ~/.claude/CLAUDE.md "$OLD/" && cp -p ~/.codex/AGENTS.md "$OLD/"
+   sha256sum "$OLD"/*
+   ```
+
+2. Install the launcher from `~/ducklab`, then the policy copies as above:
+
+   ```sh
+   install -m 0755 bin/ducklab-project ~/.local/bin/
+   cmp bin/ducklab-project ~/.local/bin/ducklab-project
+   ```
+
+   This brings every landed launcher change since the last install. Compare `$OLD/ducklab-project` with the new one first, and name the differences in the approval request.
+3. Log `git status --short --branch` in `~/ducklab`. Done when its record shows `SOURCE start HEAD COMMIT clean`, a `TOOLCHAIN` line and `SOURCE end unchanged`, and every `cmp` is silent.
+
+**Rollback** is also the owner's decision. Land the revert on `main` and repeat these steps from it. If the installed launcher can't wait for that, the owner can approve restoring the files in `$OLD` first; check them against the recorded checksums. Existing records stay valid either way, because the older launcher ignores the added lines.
 
 ## Agent settings
 
