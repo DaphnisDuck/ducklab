@@ -36,22 +36,23 @@ MEANING = {
     "health-stale": "hours since the health timer last recorded",
     "go-cache-limit": "GiB in the Go build cache within the last day, above the 40 GiB limit, even if since cleaned",
     "go-cache-uncleaned": "GiB in the Go build cache, and cleaning it failed or keeps being deferred",
-    "maintenance-updated": "Debian packages updated by the last maintenance",
-    "maintenance-tools": "approved tools updated by the last maintenance",
-    "maintenance-rebooted": "the guest was restarted by maintenance and verified",
     "maintenance-hold": "hours that a recovery hold has kept agents from starting",
     "maintenance-owner-action": "maintenance results that need you: failed, incomplete, or a restart overdue",
     "maintenance-stale": "days since maintenance last ran in the guest",
+    "maintenance-weekly-late": "days that the weekly tools or retention audit have been waiting for a night with room",
     "maintenance-deferred": "maintenance runs in a row that were deferred",
     "maintenance-blocked": "interrupted backups or maintenance runs that block the other side",
     "maintenance-attention": "the workstation's last maintenance run or its lease needs you",
+    "tools-candidate": "verified new tool versions staged on the workstation that wait for your decision",
+    "tools-discovery": "tool vendors that could not be checked for days",
     UNREACHABLE: "checks in a row could not get a valid summary from the guest",
 }
 # What only the workstation can know; a guest summary naming one is refused.
-LOCAL = {UNREACHABLE, "maintenance-deferred", "maintenance-blocked", "maintenance-attention"}
-# Something that happened, not a state: the next time is news again, even the following night.
-EVENTS = {"maintenance-updated", "maintenance-tools", "maintenance-rebooted"}
+LOCAL = {UNREACHABLE, "maintenance-deferred", "maintenance-blocked", "maintenance-attention", "tools-candidate",
+         "tools-discovery"}
 LEASE = "/usr/local/libexec/ducklab/ducklab-backup-lease"
+STAGE = "/usr/local/libexec/ducklab/ducklab-tool-stage"
+IDENTITY = re.compile(r"[0-9a-f]{64}")
 FAILED_NIGHTS = 3      # a busy night or two is normal
 ALIAS = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
 ADDRESS = re.compile(r"[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9.-]+")
@@ -59,7 +60,6 @@ UTC = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ")
 SUMMARY_BYTES, SUMMARY_SECONDS, RELAY_SECONDS = 16 * 1024, 300, 60
 FAILED_CHECKS = 3      # a guest that is briefly down or busy is not news
 FORGET = 24 * 3600     # a condition gone for this long is new when it returns
-FORGET_EVENT = 12 * 3600  # since it was first seen; the guest names a change for as long
 
 
 def say(level, text):
@@ -138,11 +138,28 @@ def lease_conditions():
     return {name: value for name, value in found.items() if value}
 
 
+def tool_conditions():
+    """({condition: number}, the identities of the candidates) of the workstation's tool stager, where installed."""
+    if not os.path.exists(STAGE):
+        return {}, []
+    try:
+        shown = subprocess.run([STAGE, "status"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                               stderr=subprocess.DEVNULL, timeout=60)
+        document = json.loads(shown.stdout)
+        failing, candidates = int(document["failing"]), document["candidates"]
+        if shown.returncode or not isinstance(candidates, list) or not all(map(IDENTITY.fullmatch, candidates)):
+            raise ValueError
+    except (OSError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired):
+        return {"tools-discovery": 1}, []
+    found = {"tools-candidate": len(candidates), "tools-discovery": failing}
+    return {name: value for name, value in found.items() if value}, candidates
+
+
 def load_state():
     """What was seen and mailed before. Unusable state starts over, at worst repeating one message."""
     try:
         state = json.loads((STATE / "state.json").read_text())
-        rows = {name: dict(seen=float(row["seen"]), mailed=bool(row["mailed"]))
+        rows = {name: dict(seen=float(row["seen"]), mailed=bool(row["mailed"]), told=list(map(str, row.get("told", []))))
                 for name, row in state["conditions"].items() if name in MEANING}
         return dict(failures=int(state["failures"]), conditions=rows)
     except FileNotFoundError:
@@ -186,14 +203,16 @@ def check(config):
         else:
             state["failures"], present = 0, dict(pulled)
         present.update(lease_conditions())
+        tools, candidates = tool_conditions()
+        present.update(tools)
         if pulled is not None:
-            for name in [name for name, row in rows.items() if now - row["seen"] > (FORGET_EVENT if name in EVENTS else FORGET)
-                         and (name in EVENTS or name not in present)]:
+            for name in [name for name, row in rows.items() if now - row["seen"] > FORGET and name not in present]:
                 del rows[name]
         for name, value in present.items():
-            row = rows.setdefault(name, dict(mailed=False, seen=now))
-            if name not in EVENTS:
-                row["seen"] = now
+            row = rows.setdefault(name, dict(mailed=False, told=[]))
+            row["seen"] = now
+            if name == "tools-candidate" and set(candidates) - set(row["told"]):
+                row["mailed"] = False  # each candidate is news once, by its digest
             say("WARN", f"condition={name} value={value} {'known' if rows[name]['mailed'] else 'new'}")
         if pulled is not None and not present:
             say("INFO", "no conditions")
@@ -205,8 +224,11 @@ def check(config):
             sent = send(config, f"Ducklab health: {len(new)} new condition{'s' * (len(new) > 1)}", [
                 "New:", *listed(new), *(["", "Already reported and still present:", *listed(known)] if known else []),
                 "", "Details stay in the guest: ducklab-health report, ducklab-maintain gocache.",
+                "Staged tools are on this workstation: ducklab-tool-stage show.",
                 "Guide: docs/operations.md, Guest housekeeping; docs/scheduled-maintenance.md. You get one message per condition while it lasts."])
             for name in new:
+                if sent and name == "tools-candidate":
+                    rows[name]["told"] = candidates
                 rows[name]["mailed"] = sent  # an unsent condition stays new, so the next check retries it
         save_state(state)
     return 0 if sent and pulled is not None else 1

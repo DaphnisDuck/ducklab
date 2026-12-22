@@ -33,8 +33,10 @@ class ToolsTest(HealthTest):
         self.install("glow", self.script("glow version 3.1.0 (abc)"))
 
     @staticmethod
-    def script(answer, extra=""):
-        return f'#!/bin/sh\n[ "$*" = --version ] || exit 9\n{extra}\necho "{answer}"\n'
+    def script(answer, extra="", render="sed 's/`//g' \"$5\""):
+        """A tool that names its version and, as Glow does, renders a file given as `-s notty -w 60 FILE`."""
+        return (f'#!/bin/sh\ncase "$*" in --version) ;; "-s notty -w 60 "*) {render}; exit;; *) exit 9;; esac\n'
+                f'{extra}\necho "{answer}"\n')
 
     def install(self, name, text):
         path = self.bin / name
@@ -108,6 +110,46 @@ class ToolsTest(HealthTest):
         entry = self.stage("glow", "3.2.0", {"glow": self.script("glow version 3.2.0", 'case "$0" in */.local/bin/*) exit 1;; esac')})
         self.assertEqual(self.activate(entry), [("glow", "rolled-back", "does-not-start")])
         self.assertIn("3.1.0", self.version())
+
+    def test_a_glow_that_names_its_version_but_does_not_render_changes_nothing(self):
+        for render in ("exit 1", "true", 'cat "$5"', "sleep 0; echo Ducklab"):
+            with self.subTest(render=render):
+                entry = self.stage("glow", "3.2.0", {"glow": self.script("glow version 3.2.0", render=render)})
+                self.assertEqual(self.activate(entry), [("glow", "failed", "does-not-render")])
+                self.assertIn("3.1.0", self.version())
+        entry = self.stage("glow", "3.2.0", {"glow": self.script(
+            "glow version 3.2.0", render='case "$0" in */.local/bin/*) exit 1;; esac; sed "s/\`//g" "$5"')})
+        self.assertEqual(self.activate(entry), [("glow", "rolled-back", "does-not-render")])
+        self.assertIn("3.1.0", self.version())
+        self.assertFalse((self.fixture.home / ".config/glow").exists(), "a trial leaves the account's settings alone")
+
+    def test_activated_files_do_not_stay_staged_but_nothing_else_is_removed(self):
+        entry = self.stage("glow", "3.2.0", {"glow": self.script("glow version 3.2.0")})
+        folder = self.fixture.home / "incoming/ducklab-tools/glow-3.2.0"
+        (folder / "mine.txt").write_text("notes")
+        self.activate(entry)
+        self.assertEqual([path.name for path in folder.iterdir()], ["mine.txt"])
+        (folder / "mine.txt").unlink()
+        self.stage("glow", "3.2.0", {"glow": self.script("glow version 3.2.0")})
+        self.assertEqual(self.activate(entry), [("glow", "current", "")])
+        self.assertFalse(folder.exists())
+
+    def test_what_is_installed_can_be_asked_at_any_time_without_changing_anything(self):
+        self.install("go", '#!/bin/sh\n[ "$*" = version ] && echo "go version go1.27.4 linux/amd64"\n')
+        self.install("herdr", self.script("", "exit 1"))
+        plugins = self.fixture.home / ".claude/plugins/installed_plugins.json"
+        plugins.parent.mkdir(parents=True, exist_ok=True)
+        rows = [dict(version=version, gitCommitSha=commit) for version, commit in (
+            ("1.3.2", "a" * 40), ("1.3.3", "b" * 40), ("1.3.2", "a" * 40), ("1.3.2", "-x"), (None, "c" * 40))]
+        plugins.write_text(json.dumps(dict(version=2, plugins={"mattpocock-skills@mattpocock": rows})))
+        (self.shared / "hold.json").write_text("{}")
+        with (self.shared / "launch.lock").open() as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            result = self.execute("installed")
+        self.assertEqual(json.loads(result.stdout), dict(
+            schema="ducklab.tools-installed.v1", skills=[dict(version="1.3.2", commit="a" * 40), dict(version="1.3.3", commit="b" * 40)],
+            versions=dict(claude=None, codex=None, glow="3.1.0", go="1.27.4", herdr=None)))
+        self.assertFalse(self.kept.exists())
 
     def test_codex_needs_its_matching_helpers_and_moves_as_one(self):
         for name in ("codex", "codex-code-mode-host"):

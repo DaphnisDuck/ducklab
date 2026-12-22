@@ -3,7 +3,7 @@
 
 The manifest names each tool's exact version and the SHA-256 of every file; the files wait in
 ~/incoming/ducklab-tools/NAME-VERSION. Nothing is downloaded and no agent session is started: a tool qualifies by
-starting and naming its version. The replaced version is kept. An interrupted switch is undone by the next run, which
+starting and naming its version, and Glow also by rendering a fixed text. The replaced version is kept. An interrupted switch is undone by the next run, which
 fails unless the files it leaves are exactly the earlier ones.
 
 One lock keeps every use of this program apart, so recovery waits for no one but refuses while an activation that
@@ -24,6 +24,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 
 SCHEMA = "ducklab.tools.v1"
 FIELDS = {"name", "version", "approval", "acceptance", "files"}
@@ -34,6 +35,8 @@ HELD = {"go": "repository-pin", "skills": "needs-review"}
 # Starting says nothing about how these behave with their account and model, or in a managed pane; the owner
 # accepts that separately.
 ACCEPTED = {"claude", "codex", "herdr"}
+PLUGIN, COMMIT = "mattpocock-skills@mattpocock", re.compile(r"[0-9a-f]{40}")
+SAMPLE = "# Ducklab\n\n- first item\n\nsome `code`\n"
 VERSION = re.compile(r"\d+(?:\.\d+){1,3}")
 FAILURES = (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError)
 
@@ -74,6 +77,47 @@ def reported(program):
         return None
     found = VERSION.search(result.stdout)
     return found[0] if found and result.returncode == 0 else None
+
+
+def renders(program):
+    """Whether Glow PROGRAM turns a fixed text into plain output. It gets a home of its own, as it writes settings there."""
+    with tempfile.TemporaryDirectory(prefix="ducklab-glow-") as home:
+        text = Path(home, "sample.md")
+        text.write_text(SAMPLE)
+        try:
+            result = subprocess.run([str(program), "-s", "notty", "-w", "60", str(text)], cwd=home, stdin=subprocess.DEVNULL,
+                                    env=dict(HOME=home, PATH="/usr/bin:/bin", LC_ALL="C.UTF-8"), capture_output=True,
+                                    text=True, errors="replace", timeout=60)
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+    return result.returncode == 0 and "`" not in result.stdout \
+        and all(words in result.stdout for words in ("Ducklab", "first item", "some code"))
+
+
+def fault(name, program, version):
+    """Why PROGRAM does not qualify as VERSION of the tool, or nothing."""
+    if reported(program) != version:
+        return "does-not-start"
+    return "does-not-render" if name == "glow" and not renders(program) else ""
+
+
+def installed():
+    """The versions in use, for the workstation to compare with what it finds. Reads only and takes no lock."""
+    versions = {name: reported(BIN / files[0]) for name, files in FILES.items()}
+    try:
+        shown = subprocess.run([str(BIN / "go"), "version"], cwd=health.HOME, env=dict(os.environ, GOTOOLCHAIN="local"),
+                               stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
+        found = re.match(r"go version go(\d+(?:\.\d+){1,2}) ", shown.stdout)
+    except (OSError, subprocess.TimeoutExpired):
+        found = None
+    try:
+        document = json.loads((health.HOME / ".claude/plugins/installed_plugins.json").read_text())
+        plugins = {(str(row.get("version")), str(row.get("gitCommitSha"))) for row in document["plugins"].get(PLUGIN, [])}
+    except FileNotFoundError:
+        plugins = set()
+    return dict(schema="ducklab.tools-installed.v1", versions=dict(versions, go=found and found[1]),
+                skills=[dict(version=version, commit=commit) for version, commit in sorted(plugins)
+                        if VERSION.fullmatch(version) and COMMIT.fullmatch(commit)])
 
 
 def numbers(version):
@@ -185,8 +229,8 @@ def activate(entry):
     if installed and numbers(installed) > numbers(version):
         raise Held("newer-installed")
     copy = copy_staged(entry, files)
-    if reported(copy / main) != version:
-        return "failed", "does-not-start"
+    if wrong := fault(name, copy / main, version):
+        return "failed", wrong
     if in_use(name):
         raise Held("in-use")
     entries = sorted({path.split("/")[0] for path in files})
@@ -199,10 +243,10 @@ def activate(entry):
         if item in record["had"]:
             (BIN / item).rename(kept / item)
         (copy / item).rename(BIN / item)
-    if reported(BIN / main) != version:
+    if wrong := fault(name, BIN / main, version):
         restore(record)
         PENDING.unlink()
-        return "rolled-back", "does-not-start"  # and the way back to the version before that one is untouched
+        return "rolled-back", wrong  # and the way back to the version before that one is untouched
     receipt.unlink(missing_ok=True)  # from here on it would name files that are about to be replaced
     discard(previous)
     PENDING.unlink()  # done; stopped after this, the new version stays, without a way back
@@ -222,6 +266,19 @@ def recover():
     return [dict(name=record["name"], outcome="rolled-back", reason="interrupted")]
 
 
+def unstage(entry):
+    """Remove the staged copy of what is now installed: the listed files, and the folders that this leaves empty."""
+    folder = STAGED / f"{entry['name']}-{entry['version']}"
+    for path in entry["files"]:
+        (folder / path).unlink(missing_ok=True)
+    for path in sorted({folder, *(parent for file in entry["files"] for parent in (folder / file).parents
+                                  if parent.is_relative_to(folder))}, key=lambda path: len(path.parts), reverse=True):
+        try:
+            path.rmdir()
+        except OSError:
+            pass  # not there, or it holds something of somebody's
+
+
 def activate_all(manifest):
     document = json.loads(manifest.read_text())
     if not isinstance(document, dict) or document.get("schema") != SCHEMA or not isinstance(document.get("tools"), list) \
@@ -232,6 +289,8 @@ def activate_all(manifest):
     for entry in document["tools"]:
         try:
             outcome, reason = activate(entry)
+            if outcome in ("activated", "current"):
+                unstage(entry)
         except Held as error:
             outcome, reason = "held", str(error)
         except FAILURES as error:
@@ -285,10 +344,14 @@ def main():
     commands = parser.add_subparsers(dest="action", required=True)
     commands.add_parser("activate").add_argument("manifest", type=Path)
     commands.add_parser("recover", help="only undo a switch that never finished")
+    commands.add_parser("installed", help="the versions in use, as JSON; changes nothing")
     commands.add_parser("rollback").add_argument("name", choices=sorted(FILES))
     args = parser.parse_args()
     if os.geteuid() == 0:
         raise ValueError("run as the ordinary ducklab account")
+    if args.action == "installed":
+        print(json.dumps(installed()))
+        return 0
     KEPT.mkdir(parents=True, exist_ok=True)
     locks = take_locks(args.action)  # until this process ends
     rows = recover() if args.action == "recover" else rollback(args.name) if args.action == "rollback" else \

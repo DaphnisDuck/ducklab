@@ -28,10 +28,10 @@ class HealthMailTest(unittest.TestCase):
                            f'printf "%s\\n" "$@" > "{self.root}/relay.args"; cat > "{self.outbox}/$(ls "{self.outbox}" | wc -l)"')
         self.settings()
         self.reply({})
-        installed = '"/usr/local/libexec/ducklab/ducklab-backup-lease"'
-        self.assertTrue(installed in MAIL.read_text())
+        installed = '"/usr/local/libexec/ducklab/ducklab-'
+        self.assertEqual(MAIL.read_text().count(installed), 2)
         self.program = self.root / "ducklab-health-mail"
-        self.program.write_text(MAIL.read_text().replace(installed, f'"{self.stubs}/ducklab-backup-lease"'))
+        self.program.write_text(MAIL.read_text().replace(installed, f'"{self.stubs}/ducklab-'))
         self.program.chmod(0o755)
 
     def stub(self, name, script):
@@ -55,6 +55,11 @@ class HealthMailTest(unittest.TestCase):
         """Install the workstation's own lease, answering with these values."""
         document = dict(schema="ducklab.lease.v1", deferred=0, owner_action=False, interrupted=[])
         self.stub("ducklab-backup-lease", f"[ \"$*\" = status ] && echo '{json.dumps({**document, **changes})}'")
+
+    def tools(self, **changes):
+        """Install the workstation's tool stager, answering with these values."""
+        document = dict(schema="ducklab.tool-stage.v1", failing=0, candidates=[])
+        self.stub("ducklab-tool-stage", f"[ \"$*\" = status ] && echo '{json.dumps({**document, **changes})}'")
 
     def run_mail(self, *args):
         env = dict(os.environ, HOME=str(self.home), PATH=f"{self.stubs}:{os.environ['PATH']}")
@@ -131,30 +136,54 @@ class HealthMailTest(unittest.TestCase):
                 self.assertEqual(result.returncode, 1)
                 self.assertNotIn("SECRET", result.stdout + result.stderr + "".join(self.sent()))
 
-    def test_each_nights_update_is_news_but_a_healthy_unchanged_night_is_not(self):
-        for hours, conditions, mails in ((0, {"maintenance-updated": 3, "maintenance-rebooted": 1}, 1),
-                                         (1, {"maintenance-updated": 3, "maintenance-rebooted": 1}, 1),
-                                         (11, {}, 1), (12, {"maintenance-updated": 3}, 2), (24, {}, 2), (24, {}, 2)):
-            if hours:
-                self.forget_time(hours * 3600)
-            self.reply(conditions)
+    def test_a_successful_night_sends_nothing_whatever_it_changed(self):
+        self.lease()
+        self.tools()
+        for _ in range(3):
             self.assertEqual(self.run_mail().returncode, 0)
-            self.assertEqual(len(self.sent()), mails)
-        self.assertIn("maintenance-updated (3)", self.sent()[0])
+        self.assertEqual(self.sent(), [])
+        for success in ("maintenance-updated", "maintenance-tools", "maintenance-rebooted"):
+            self.reply({success: 1})
+            self.assertEqual(self.run_mail().returncode, 1, "a success is no longer a condition at all")
+        self.assertNotIn("updated", "".join(self.sent()))
 
-    def test_a_check_only_once_a_night_still_reports_every_night(self):
-        for mails in (1, 2, 3):  # nobody logged in: only the maintenance unit runs the check
-            self.reply({"maintenance-updated": 1})
-            self.run_mail()
-            self.assertEqual(len(self.sent()), mails)
-            self.forget_time(24 * 3600)
+    def test_a_candidate_is_mailed_once_and_only_another_one_again(self):
+        first, second, third = (letter * 64 for letter in "abc")
+        for candidates, mails in (([], 0), ([first], 1), ([first], 1), ([first, second], 2), ([second], 2), ([third], 3), ([], 3)):
+            with self.subTest(candidates=candidates):
+                self.tools(candidates=candidates)
+                self.assertEqual(self.run_mail().returncode, 0)
+                self.assertEqual(len(self.sent()), mails)
+        self.assertIn("tools-candidate (1)", self.sent()[0])
+        self.assertNotIn(first, "".join(self.sent()))
 
-    def test_a_change_first_seen_in_the_morning_is_not_repeated_by_later_checks(self):
-        for _ in range(12):
-            self.reply({"maintenance-updated": 1})
+    def test_a_candidate_whose_message_was_refused_is_mailed_later(self):
+        self.tools(candidates=["a" * 64])
+        self.run_mail()
+        self.tools(candidates=["b" * 64])
+        (self.root / "relay.down").touch()
+        self.assertEqual(self.run_mail().returncode, 1)
+        (self.root / "relay.down").unlink()
+        self.run_mail()
+        self.run_mail()
+        self.assertEqual(len(self.sent()), 2)
+
+    def test_a_candidate_outlives_days_of_checks_without_another_message(self):
+        self.tools(candidates=["a" * 64])
+        for _ in range(4):
             self.run_mail()
-            self.forget_time(3500)
+            self.forget_time(25 * 3600)
         self.assertEqual(len(self.sent()), 1)
+
+    def test_tool_discovery_that_keeps_failing_is_mailed_and_a_strange_answer_counts_as_that(self):
+        self.tools(failing=2)
+        self.run_mail()
+        self.assertIn("tools-discovery (2)", self.sent()[0])
+        for script in ("echo SECRET", "exit 1", """echo '{"failing": 0, "candidates": ["SECRET"]}'"""):
+            self.stub("ducklab-tool-stage", script)
+            result = self.run_mail()
+            self.assertIn("condition=tools-discovery", result.stdout)
+            self.assertNotIn("SECRET", result.stdout + result.stderr + "".join(self.sent()))
 
     def test_the_workstations_own_side_is_reported_even_without_the_guest(self):
         self.lease()

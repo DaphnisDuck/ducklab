@@ -205,6 +205,20 @@ class LeaseTest(unittest.TestCase):
         self.assertEqual(self.exit_of("backup", "host", "--not-guest", "--", "true"), 75)
         self.finish(maintenance)
 
+    def test_the_backup_that_covers_the_guest_can_never_claim_not_to_touch_it(self):
+        self.exit_of("maintenance", "--", "false")  # an unresolved run, which that option would ignore
+        receipt = (self.state / "recovery.json").read_text()
+        for command in (COPY, ["touch", str(self.root / "ran")]):
+            output, status = self.run_it("backup", "vm", "--not-guest", "--", *command)
+            self.assertEqual((status, "covers the guest" in output), (2, True))
+        self.assertFalse((self.root / "ran").exists())
+        self.assertEqual((self.state / "recovery.json").read_text(), receipt)
+        self.exit_of("maintenance", "--", "true")
+        words = ["vm", "--not-guest", "--", *COPY]
+        self.identify(units={"vm-copy.service": words, "host-copy.service": ["host", "--not-guest", "--", *HOST_COPY]})
+        self.show_units(**{"vm-copy.service": self.unit(*words)})
+        self.assertIsNone(self.told(), "nor as a reviewed unit")
+
     def test_the_command_may_have_its_own_double_dash(self):
         self.assertEqual(self.run_it("backup", "disk", "--", "printf", "%s ", "--", "a", "--", "b")[0], "-- a -- b ")
 
@@ -347,7 +361,7 @@ class SettlementTest(unittest.TestCase):
         self.program.write_text(text.replace(HOME, f'HOME = Path("{self.root}")').replace("\nPOLL = 10\n", "\nPOLL = 0\n"))
         self.config = self.root / ".config/ducklab/maintenance.json"
         self.config.parent.mkdir(parents=True)
-        self.config.write_text(json.dumps(dict(schema="ducklab.maintenance-host.v1", admin_alias="guest-admin",
+        self.config.write_text(json.dumps(dict(schema="ducklab.maintenance-host.v1", admin_alias="guest-admin", guest_alias="guest",
                                                relay_ensure=[], relay_restart=[])))
         self.config.chmod(0o600)
         (self.root / "ssh").write_text(SSH.replace("{root}", str(self.root)))

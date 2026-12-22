@@ -119,6 +119,8 @@ def identity():
     guest = [words for words in row["units"].values() if words[0] == row["backup"]]
     if len(guest) != 1 or guest[0][guest[0].index("--") + 1:] != row["command"] or len(row["units"]) < 2:
         raise ValueError("ducklab-lease.json must name the unit of the guest's backup, with its command, and the workstation's")
+    if "--not-guest" in guest[0][:guest[0].index("--")]:
+        raise ValueError("the backup that covers the guest cannot be --not-guest")
     return row
 
 
@@ -189,7 +191,17 @@ def refuse(name, reason, attention=False):
     return BUSY
 
 
+def covers_guest(name):
+    """Whether the owner named this backup as the guest's. A damaged identity cannot say, and allows no maintenance."""
+    try:
+        return trusted(IDENTITY)["backup"] == name
+    except FAILURES:
+        return False
+
+
 def hold(name, wait, command, not_guest=False):
+    if not_guest and covers_guest(name):
+        raise ValueError(f"{name} covers the guest, so it cannot be --not-guest")
     kind, deadline = fcntl.LOCK_EX if name == MAINTENANCE else fcntl.LOCK_SH, time.monotonic() + wait
     lock = os.open(STATE / "lock", os.O_RDONLY | os.O_CREAT, 0o600)
     while True:

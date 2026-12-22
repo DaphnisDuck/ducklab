@@ -1,0 +1,527 @@
+"""Tests for workstation/ducklab-tool-stage: its real checks and files against synthetic vendor feeds.
+
+Only the outside is replaced: the one function that opens an address, the clock, the paths, and ssh and gpg as stubs on
+PATH. The feeds have the shape of the vendors' own. Nothing is downloaded.
+"""
+
+import contextlib
+import hashlib
+from importlib.machinery import SourceFileLoader
+from importlib.util import module_from_spec, spec_from_loader
+import io
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import unittest
+from unittest import mock
+from datetime import datetime
+from zoneinfo import ZoneInfo
+
+ROOT = Path(__file__).resolve().parent.parent
+STAGE = ROOT / "workstation/ducklab-tool-stage"
+PRIMARY = "31DDDE24DDFAB679F42D7BD2BAA929FF1A7ECACE"
+CLAUDE = "https://downloads.claude.ai/claude-code-releases"
+ASSETS = "https://release-assets.githubusercontent.com/x"
+
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def archive(members):
+    """A .tar.gz of {name: bytes}, or of ready TarInfo entries."""
+    out = io.BytesIO()
+    with tarfile.open(fileobj=out, mode="w:gz") as tar:
+        for name, data in members:
+            info = name if isinstance(name, tarfile.TarInfo) else tarfile.TarInfo(name)
+            info.size, info.mode = len(data), 0o755
+            tar.addfile(info, io.BytesIO(data))
+    return out.getvalue()
+
+
+def odd(name, kind, target=""):
+    info = tarfile.TarInfo(name)
+    info.type, info.linkname = kind, target
+    return info
+
+
+class Response(io.BytesIO):
+    def __init__(self, status, data=b"", headers=()):
+        super().__init__(data)
+        self.status, self.headers = status, dict(headers)
+
+
+class StageTest(unittest.TestCase):
+    def setUp(self):
+        self.addCleanup(setattr, sys, "dont_write_bytecode", sys.dont_write_bytecode)
+        sys.dont_write_bytecode = True
+        self.root = Path(tempfile.mkdtemp(prefix="ducklab-stage-test-")).resolve()
+        self.addCleanup(shutil.rmtree, self.root, ignore_errors=True)
+        loader = SourceFileLoader("ducklab_tool_stage", str(STAGE))
+        self.stage = module_from_spec(spec_from_loader(loader.name, loader))
+        loader.exec_module(self.stage)
+        self.web, self.asked = {}, []
+        self.cache, self.state = self.root / "cache", self.root / "state"
+        self.at(2026, 12, 27, 0, 30)
+        config = self.root / "maintenance.json"
+        config.write_text(json.dumps(dict(schema="ducklab.maintenance-host.v1", admin_alias="guest-admin", guest_alias="guest",
+                                          relay_ensure=[], relay_restart=[])))
+        config.chmod(0o600)
+        for target, name, value in ((self.stage, "CACHE", self.cache), (self.stage, "STATE", self.state),
+                                    (self.stage, "request", self.request), (self.stage, "now", lambda: self.clock),
+                                    (self.stage, "free_bytes", lambda: 2 ** 40), (self.stage.host, "CONFIG", config)):
+            self.assertTrue(hasattr(target, name), name)
+            patch = mock.patch.object(target, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.stubs, self.home = self.root / "stubs", self.root / "guest"
+        self.stubs.mkdir()
+        self.home.mkdir()
+        path = mock.patch.dict(os.environ, PATH=f"{self.stubs}:{os.environ['PATH']}")
+        path.start()
+        self.addCleanup(path.stop)
+        self.installed()
+        self.gpg()
+        self.claude("2.1.352")
+        self.github("openai/codex", "rust-v0.179.0", {})
+        self.github("herdrdev/herdr", "v0.9.5", {})
+        self.github("charmbracelet/glow", "v3.1.0", {})
+        self.github("mattpocock/skills", "v1.3.2", {})
+        self.go("1.27.4")
+
+    def at(self, *when):
+        self.clock = datetime(*when, tzinfo=ZoneInfo("America/Chicago")).timestamp()
+
+    def request(self, url):
+        self.asked.append(url)
+        answer = self.web.get(url)
+        if isinstance(answer, Exception):
+            raise answer
+        if isinstance(answer, tuple):
+            return Response(answer[0], headers=[("Location", answer[1])])
+        return Response(200, answer) if answer is not None else Response(404)
+
+    def stub(self, name, text):
+        (self.stubs / name).write_text(text)
+        (self.stubs / name).chmod(0o755)
+
+    def installed(self, **versions):
+        """What the guest answers over ssh; its shell runs everything else for real in a throwaway home."""
+        known = dict(claude="2.1.355", codex="0.179.0", glow="3.1.0", go="1.27.4", herdr="0.9.5")
+        skills = versions.pop("skills", [dict(version="1.3.2", commit="a" * 40)])
+        answer = json.dumps(dict(schema="ducklab.tools-installed.v1", versions={**known, **versions}, skills=skills))
+        self.guest_says(answer)
+
+    def guest_says(self, answer, status=0):
+        (self.root / "answer").write_text(answer)
+        self.stub("ssh", f'#!/bin/sh\nfor last; do :; done\necho "$@" >> "{self.root}/ssh.log"\n[ {status} = 0 ] || exit {status}\n'
+                         f'case "$last" in *"ducklab-tools installed") cat "{self.root}/answer";; '
+                         f'*) HOME="{self.home}" exec sh -c "$last";; esac\n')
+
+    def gpg(self, primary=PRIMARY, status="GOODSIG", exit_status=0):
+        """Answers like gpg. The real one is used by RealGpgTest where it is installed."""
+        self.stub("gpg", f'#!/bin/sh\ncase "$*" in *--import-options*) echo "pub:-:4096:1:X:1:::-:::scESC::::::23::0:"; '
+                         f'echo "fpr:::::::::{primary}:"; echo "sub:-:4096:1:Y:1::::::s::::::23:"; echo "fpr:::::::::{"B" * 40}:";; '
+                         f'*--verify*) echo "[GNUPG:] {status} X"; echo "[GNUPG:] VALIDSIG {"B" * 40} 2026-12-01 1 0 4 0 1 10 00 {primary}"; '
+                         f'exit {exit_status};; esac\n')
+
+    def claude(self, version, data=b"claude", **changes):
+        self.web[f"{CLAUDE}/stable"] = version.encode()
+        self.web["https://downloads.claude.ai/keys/claude-code.asc"] = b"key"
+        manifest = dict(version=version, platforms={"linux-x64": dict(checksum=sha(data), size=len(data))}, **changes)
+        self.web[f"{CLAUDE}/{version}/manifest.json"] = json.dumps(manifest).encode()
+        self.web[f"{CLAUDE}/{version}/manifest.json.sig"] = b"signature"
+        self.web[f"{CLAUDE}/{version}/linux-x64/claude"] = data
+
+    def github(self, repo, tag, assets, **changes):
+        rows = []
+        for name, data in assets.items():
+            url = f"https://github.com/{repo}/releases/download/{tag}/{name}"
+            rows.append(dict(name=name, size=len(data), digest=f"sha256:{sha(data)}", state="uploaded", browser_download_url=url))
+            self.web[url] = (302, f"{ASSETS}/{name}?token=t")
+            self.web[f"{ASSETS}/{name}?token=t"] = data
+        document = {**dict(tag_name=tag, draft=False, prerelease=False, assets=rows), **changes}
+        self.web[f"https://api.github.com/repos/{repo}/releases/latest"] = json.dumps(document).encode()
+
+    def glow(self, version, members=None, **changes):
+        data = archive([(f"glow_{version}_Linux_x86_64/README.md", b"x"), (f"glow_{version}_Linux_x86_64/glow", b"glow " + version.encode())]
+                       if members is None else members)
+        self.github("charmbracelet/glow", f"v{version}", {f"glow_{version}_Linux_x86_64.tar.gz": data}, **changes)
+
+    def codex(self, version, package=None, extra=()):
+        target = "x86_64-unknown-linux-musl"
+        self.github("openai/codex", f"rust-v{version}", {
+            f"codex-{target}.tar.gz": archive([(f"codex-{target}", b"codex")]),
+            f"codex-app-server-package-{target}.tar.gz": archive([
+                ("bin/codex-app-server", b"not wanted"), ("bin/codex-code-mode-host", b"host"), ("codex-resources/bwrap", b"bwrap"),
+                ("codex-package.json", json.dumps(dict(version=package or version)).encode()), *extra])})
+
+    def go(self, version, data=b"go archive"):
+        file = f"go{version}.linux-amd64.tar.gz"
+        rows = [dict(version="go1.99rc1", stable=False, files=[]), dict(version=f"go{version}", stable=True, files=[
+            dict(filename=file, os="linux", arch="amd64", kind="archive", sha256=sha(data), size=len(data), version=f"go{version}")])]
+        self.web["https://go.dev/dl/?mode=json"] = json.dumps(rows).encode()
+        self.web[f"https://go.dev/dl/{file}"] = (302, f"https://dl.google.com/go/{file}")
+        self.web[f"https://dl.google.com/go/{file}"] = data
+
+    def run_it(self, *arguments):
+        with contextlib.redirect_stdout(io.StringIO()) as output, contextlib.redirect_stderr(io.StringIO()):
+            self.code = self.stage.main(list(arguments))
+        return output.getvalue()
+
+    def discover(self):
+        self.asked.clear()
+        self.run_it("discover")
+        return {name: (row["outcome"], row["reason"]) for name, row in self.catalog()["checked"].items()}
+
+    def catalog(self):
+        return json.loads((self.state / "catalog.json").read_text())
+
+    def status(self):
+        return json.loads(self.run_it("status"))
+
+    def staged(self):
+        return sorted(str(path.relative_to(self.cache)) for path in self.cache.rglob("*") if path.is_file())
+
+
+class DiscoverTest(StageTest):
+    def test_nothing_newer_is_neither_downloaded_nor_a_candidate(self):
+        found = self.discover()  # Claude's stable version is older than the installed one
+        self.assertEqual(found["claude"], ("current", "not-newer"))
+        self.assertEqual({outcome for outcome, _ in found.values()}, {"current"})
+        self.assertEqual(self.staged(), [])
+        self.assertFalse([url for url in self.asked if "download/" in url or url.endswith("/claude")])
+        self.assertEqual((self.code, self.status()["candidates"]), (0, []))
+
+    def test_every_newer_stable_version_is_staged_verified_and_waits_for_whoever_may_decide(self):
+        self.claude("2.1.360")
+        self.codex("0.180.0")
+        self.github("herdrdev/herdr", "v0.9.6", {"herdr-linux-x86_64": b"herdr"})
+        self.glow("3.2.0")
+        self.go("1.27.5")
+        self.assertEqual({outcome for name, (outcome, _) in self.discover().items() if name != "skills"}, {"staged"})
+        self.assertEqual(self.staged(), ["claude-2.1.360/claude", "codex-0.180.0/codex", "codex-0.180.0/codex-code-mode-host",
+                                         "codex-0.180.0/codex-resources/bwrap", "glow-3.2.0/glow",
+                                         "go-1.27.5/go1.27.5.linux-amd64.tar.gz", "herdr-0.9.6/herdr"])
+        tools = self.catalog()["tools"]
+        self.assertEqual(tools["codex"]["files"], {"codex": sha(b"codex"), "codex-code-mode-host": sha(b"host"),
+                                                   "codex-resources/bwrap": sha(b"bwrap")})
+        self.assertEqual(len(self.status()["candidates"]), 4, "Glow needs nobody")
+        shown = self.run_it("show")
+        for text in ("claude 2.1.360", sha(b"claude"), "glow 3.2.0"):
+            self.assertIn(text, shown)
+
+    def test_glows_program_may_be_at_the_top_of_its_archive_but_not_there_twice(self):
+        self.glow("3.2.0", [("./glow", b"glow"), ("glow_3.2.0_Linux_x86_64/glow", b"other")])
+        self.assertEqual(self.discover()["glow"], ("failed", "archive"))
+        self.glow("3.2.0", [("./glow", b"glow")])
+        self.assertEqual(self.discover()["glow"], ("staged", ""))
+
+    def test_a_week_is_checked_once_and_a_failed_source_again_the_next_night(self):
+        self.glow("3.2.0")
+        self.web["https://go.dev/dl/?mode=json"] = OSError("no network")
+        self.assertEqual(self.discover()["go"][0], "failed")
+        self.go("1.27.5")
+        self.at(2026, 12, 28, 0, 30)
+        self.assertEqual(self.discover()["go"][0], "staged")
+        self.assertTrue(all("go.dev" in url or "google" in url for url in self.asked), "the others are done")
+        self.at(2027, 1, 3, 0, 30)
+        self.assertEqual(self.discover()["glow"], ("staged", "already"))
+        self.assertFalse([url for url in self.asked if "download/" in url], "the same files are not downloaded twice")
+
+    def test_the_same_candidate_keeps_its_identity_and_replaced_or_withdrawn_files_do_not(self):
+        self.github("herdrdev/herdr", "v0.9.6", {"herdr-linux-x86_64": b"herdr"})
+        self.discover()
+        first = self.status()["candidates"]
+        self.at(2027, 1, 3, 0, 30)
+        self.discover()
+        self.assertEqual(self.status()["candidates"], first)
+        self.github("herdrdev/herdr", "v0.9.6", {"herdr-linux-x86_64": b"other"})
+        self.at(2027, 1, 10, 0, 30)
+        self.discover()
+        self.assertEqual((len(first), len(set(first + self.status()["candidates"]))), (1, 2))
+        self.github("herdrdev/herdr", "v0.9.5", {})
+        self.at(2027, 1, 17, 0, 30)
+        self.discover()
+        self.assertEqual((self.status()["candidates"], self.staged()), ([], []))
+
+    def test_only_the_latest_version_of_a_tool_stays_and_damaged_files_are_staged_again(self):
+        self.glow("3.2.0")
+        self.discover()
+        (self.cache / "glow-3.2.0/glow").write_text("damaged")
+        self.at(2027, 1, 3, 0, 30)
+        self.assertEqual(self.discover()["glow"], ("staged", ""))
+        self.glow("3.3.0")
+        self.at(2027, 1, 10, 0, 30)
+        self.discover()
+        self.assertEqual(self.staged(), ["glow-3.3.0/glow"])
+
+    def test_a_candidate_ends_once_the_guest_has_it(self):
+        self.github("herdrdev/herdr", "v0.9.6", {"herdr-linux-x86_64": b"herdr"})
+        self.discover()
+        self.installed(herdr="0.9.6")
+        self.at(2026, 12, 28, 0, 30)
+        self.discover()
+        self.assertEqual(self.status()["candidates"], [])
+
+    def test_the_last_known_versions_serve_while_the_guest_is_down_for_its_backup(self):
+        self.discover()
+        self.guest_says("", 255)
+        self.glow("3.2.0")
+        self.at(2027, 1, 3, 0, 30)
+        self.assertEqual(self.discover()["glow"][0], "staged")
+
+    def test_without_ever_an_answer_from_the_guest_nothing_is_downloaded(self):
+        good = json.loads((self.root / "answer").read_text())
+        for answer in ("", "[]", json.dumps(dict(good, extra=1)), json.dumps(dict(good, versions=dict(good["versions"], glow="$(x)"))),
+                       json.dumps(dict(good, skills=[dict(version="1.3.2", commit="--upload-pack=x")])), "x" * 100_000):
+            with self.subTest(answer=answer[:60]):
+                self.guest_says(answer)
+                self.assertEqual(set(self.discover().values()), {("failed", "guest-unknown")})
+                self.assertEqual((self.asked, self.code), ([], 1))
+
+    def test_a_tool_the_guest_does_not_have_is_not_looked_for(self):
+        self.installed(herdr=None)
+        self.assertEqual(self.discover()["herdr"], ("current", "not-installed"))
+
+    def test_a_source_that_keeps_failing_or_a_timer_that_stopped_is_reported(self):
+        self.web["https://go.dev/dl/?mode=json"] = OSError()
+        for day, failing in ((27, 0), (28, 0), (30, 1), (31, 1)):
+            self.at(2026, 12, day, 0, 30)
+            self.discover()
+            self.assertEqual(self.status()["failing"], failing)
+        self.go("1.27.4")
+        self.at(2027, 1, 1, 0, 30)
+        self.discover()
+        self.assertEqual(self.status()["failing"], 0)
+        self.at(2027, 1, 5, 0, 30)
+        self.assertEqual(self.status()["failing"], 6)
+
+
+class IntegrityTest(StageTest):
+    def refused(self, name, reason):
+        self.assertEqual(self.discover()[name], ("failed", reason))
+        self.assertEqual(self.staged(), [])
+        self.assertNotIn(name, self.catalog()["tools"])
+        self.assertEqual(self.code, 1)
+
+    def test_a_release_without_usable_official_integrity_is_not_staged(self):
+        url = "https://api.github.com/repos/charmbracelet/glow/releases/latest"
+        self.glow("3.2.0")
+        good = json.loads(self.web[url])
+        asset = good["assets"][0]
+        for change, reason in ((dict(assets=[dict(asset, digest=None)]), "no-digest"), (dict(assets=[]), "no-asset"),
+                               (dict(assets=[asset, asset]), "no-asset"), (dict(prerelease=True), "not-stable"), (dict(draft=True), "not-stable"),
+                               (dict(tag_name="nightly"), "version"), (dict(assets=[dict(asset, digest="sha256:" + "0" * 64)]), "digest"),
+                               (dict(assets=[dict(asset, size=10 ** 10)]), "too-large"), (dict(assets=[dict(asset, size=5)]), "size"),
+                               (dict(assets=[dict(asset, browser_download_url="https://github.com/evil/glow/x")]), "address")):
+            with self.subTest(change=change):
+                self.web[url] = json.dumps({**good, **change}).encode()
+                self.refused("glow", reason)
+
+    def test_only_the_vendors_own_https_hosts_are_followed(self):
+        for location in ("http://release-assets.githubusercontent.com/x", "https://evil.example/x", "https://github.com@evil.example/x",
+                         "https://release-assets.githubusercontent.com:8443/x", "file:///etc/passwd"):
+            with self.subTest(location=location):
+                self.glow("3.2.0")
+                self.web["https://github.com/charmbracelet/glow/releases/download/v3.2.0/glow_3.2.0_Linux_x86_64.tar.gz"] = (302, location)
+                self.refused("glow", "address")
+                self.assertNotIn(location, self.asked)
+        self.at(2027, 1, 3, 0, 30)
+        self.web["https://go.dev/dl/?mode=json"] = (302, "https://go.dev/dl/?mode=json")
+        self.refused("go", "redirects")
+
+    def test_an_archive_with_any_odd_member_is_refused_as_a_whole(self):
+        glow = ("glow_3.2.0_Linux_x86_64/glow", b"glow")
+        for members, reason in (([glow, (odd("link", tarfile.SYMTYPE, "/etc/passwd"), b"")], "archive-member"),
+                                ([glow, (odd("hard", tarfile.LNKTYPE, "glow"), b"")], "archive-member"),
+                                ([glow, (odd("pipe", tarfile.FIFOTYPE), b"")], "archive-member"), ([glow, ("../glow", b"x")], "archive-member"),
+                                ([glow, ("/glow", b"x")], "archive-member"), ([glow, glow], "archive-member"),
+                                ([("elsewhere/glow", b"x")], "archive-files"), ([], "archive-files")):
+            with self.subTest(members=[getattr(name, "name", name) for name, _ in members]):
+                self.glow("3.2.0", members)
+                self.refused("glow", reason)
+        self.assertFalse((self.root / "glow").exists())
+
+    def test_an_archive_that_unpacks_to_too_much_or_is_damaged_is_refused(self):
+        with mock.patch.object(self.stage, "UNPACKED_BYTES", 10 ** 5):
+            self.glow("3.2.0", [("glow_3.2.0_Linux_x86_64/glow", b"\0" * 10 ** 6)])
+            self.refused("glow", "too-large")
+        self.github("charmbracelet/glow", "v3.2.0", {"glow_3.2.0_Linux_x86_64.tar.gz": b"not an archive"})
+        self.refused("glow", "archive")
+
+    def test_codex_helpers_must_be_of_the_same_version(self):
+        self.codex("0.180.0", package="0.179.0")
+        self.refused("codex", "version")
+        self.codex("0.180.0", extra=[("codex-resources/a/../../x", b"x")])
+        self.refused("codex", "archive-member")
+
+    def test_claude_needs_the_pinned_signature_on_its_manifest_and_the_manifests_checksum(self):
+        self.claude("2.1.360")
+        for stub in (dict(primary="C" * 40), dict(exit_status=1), dict(status="EXPKEYSIG"), dict(status="REVKEYSIG"), dict(status="BADSIG")):
+            with self.subTest(stub=stub):
+                self.gpg(**stub)
+                self.refused("claude", "signature")
+        self.gpg()
+        self.web[f"{CLAUDE}/2.1.360/linux-x64/claude"] = b"CLAUDE"
+        self.refused("claude", "digest")
+        self.claude("2.1.360", data=b"claude")
+        self.web[f"{CLAUDE}/stable"] = b"2.1.361"
+        self.refused("claude", "http-404")
+        self.web[f"{CLAUDE}/2.1.361/manifest.json"] = self.web[f"{CLAUDE}/2.1.360/manifest.json"]
+        self.web[f"{CLAUDE}/2.1.361/manifest.json.sig"] = b"signature"
+        self.refused("claude", "version")
+        (self.stubs / "gpg").unlink()
+        self.claude("2.1.360")
+        with mock.patch.dict(os.environ, PATH=str(self.stubs)):
+            self.assertEqual(self.discover()["claude"], ("failed", "signature"))
+
+    def test_little_disk_space_stops_before_the_download(self):
+        self.glow("3.2.0")
+        with mock.patch.object(self.stage, "free_bytes", lambda: 2 ** 30):
+            self.refused("glow", "disk-space")
+
+    def test_one_bad_source_does_not_stop_the_others(self):
+        self.web[f"{CLAUDE}/stable"] = b"<html>"
+        self.glow("3.2.0")
+        found = self.discover()
+        self.assertEqual((found["claude"], found["glow"][0]), (("failed", "version"), "staged"))
+
+    @unittest.skipUnless(shutil.which("gpg"), "no gpg here")
+    def test_the_real_gpg_accepts_only_the_pinned_key(self):
+        (self.stubs / "gpg").unlink()
+        home = self.root / "gnupg"
+        home.mkdir(mode=0o700)
+        run = lambda *arguments: subprocess.run(["gpg", "--homedir", str(home), "--batch", *arguments], capture_output=True, check=True).stdout
+        run("--passphrase", "", "--quick-gen-key", "test@example.invalid", "ed25519", "sign")
+        primary = next(line.split(":")[9] for line in run("--with-colons", "--list-keys").decode().splitlines() if line.startswith("fpr"))
+        self.claude("2.1.360")
+        self.web["https://downloads.claude.ai/keys/claude-code.asc"] = run("--armor", "--export")
+        (self.root / "manifest").write_bytes(self.web[f"{CLAUDE}/2.1.360/manifest.json"])
+        self.web[f"{CLAUDE}/2.1.360/manifest.json.sig"] = run("--detach-sign", "-o", "-", str(self.root / "manifest"))
+        self.refused("claude", "signature")
+        with mock.patch.object(self.stage, "CLAUDE_KEY", primary):
+            self.assertEqual(self.discover()["claude"][0], "staged")
+
+
+class SkillsTest(StageTest):
+    def setUp(self):
+        super().setUp()
+        self.origin = self.root / "origin"
+        self.git("init", "-q", "-b", "main", str(self.origin), cwd=self.root)
+        self.git("config", "uploadpack.allowAnySHA1InWant", "true")
+        self.old = self.commit("Be careful.")
+        self.new = self.commit("Be bold.")
+        self.git("tag", "-a", "-m", "v1.3.3", "v1.3.3")
+        self.tag = self.git("rev-parse", "v1.3.3")
+        self.installed(skills=[dict(version="1.3.2", commit=self.old)])
+        self.github("mattpocock/skills", "v1.3.3", {})
+        self.pin(self.tag)
+        for name, value in (("SKILLS_URL", f"file://{self.origin}"), ("GIT_PROTOCOL", "file")):
+            patch = mock.patch.object(self.stage, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def git(self, *arguments, cwd=None):
+        env = dict(os.environ, GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1", **{
+            f"GIT_{who}_{what}": value for who in ("AUTHOR", "COMMITTER") for what, value in (("NAME", "x"), ("EMAIL", "x@example.invalid"))})
+        return subprocess.run(["git", *arguments], cwd=cwd or self.origin, env=env, capture_output=True, text=True, check=True).stdout.strip()
+
+    def commit(self, text):
+        (self.origin / "SKILL.md").write_text(text + "\n")
+        self.git("add", ".")
+        self.git("commit", "-q", "-m", text)
+        return self.git("rev-parse", "HEAD")
+
+    def pin(self, sha1):
+        self.web["https://api.github.com/repos/mattpocock/skills/git/ref/tags/v1.3.3"] = json.dumps(
+            dict(ref="refs/tags/v1.3.3", object=dict(sha=sha1, type="tag"))).encode()
+
+    def test_a_newer_release_is_pinned_by_commit_and_tree_and_staged_as_a_diff_to_review(self):
+        self.assertEqual(self.discover()["skills"], ("staged", ""))
+        entry = self.catalog()["tools"]["skills"]
+        self.assertEqual(entry["integrity"], {"commit": self.new, "tree": self.git("rev-parse", f"{self.new}^{{tree}}")})
+        folder = self.cache / "skills-1.3.3"
+        self.assertEqual({path.name for path in folder.iterdir()}, {f"changes-from-{self.old}.patch", "source.tar"})
+        patch = (folder / f"changes-from-{self.old}.patch").read_text()
+        self.assertIn("-Be careful.\n+Be bold.", patch)
+        self.assertEqual(len(self.status()["candidates"]), 1)
+        self.assertNotIn('"skills"', self.run_it("show"), "there is nothing to approve in tools.json")
+
+    def test_a_tag_that_is_not_the_pinned_object_is_refused(self):
+        self.pin("f" * 40)
+        self.assertEqual(self.discover()["skills"], ("failed", "moved"))
+        self.assertEqual(self.staged(), [])
+
+    def test_the_same_version_is_not_news(self):
+        self.installed(skills=[dict(version="1.3.3", commit=self.old)])
+        self.assertEqual(self.discover()["skills"], ("current", "not-newer"))
+
+
+class HandOverTest(StageTest):
+    def pushed(self):
+        folder = self.home / "incoming/ducklab-tools"
+        return {str(path.relative_to(folder)): path.read_bytes() for path in folder.rglob("*") if path.is_file()}
+
+    def test_glow_is_handed_over_and_offered_by_digest(self):
+        self.glow("3.2.0")
+        self.discover()
+        for _ in range(2):  # again, when it is there already
+            self.assertEqual(self.run_it("offer").split(), ["glow", "3.2.0", sha(b"glow 3.2.0")])
+            self.assertEqual(self.pushed(), {"glow-3.2.0/glow": b"glow 3.2.0"})
+        self.assertTrue(os.access(self.home / "incoming/ducklab-tools/glow-3.2.0/glow", os.X_OK))
+
+    def test_nothing_that_needs_the_owner_or_is_not_what_was_verified_is_offered(self):
+        self.assertEqual(self.run_it("offer"), "", "nothing was ever discovered")
+        self.github("herdrdev/herdr", "v0.9.6", {"herdr-linux-x86_64": b"herdr"})
+        self.discover()
+        self.assertEqual(self.run_it("offer"), "")
+        self.glow("3.2.0")
+        self.at(2027, 1, 3, 0, 30)
+        self.discover()
+        (self.cache / "glow-3.2.0/glow").write_bytes(b"changed")
+        self.assertEqual(self.run_it("offer"), "")
+        self.assertFalse((self.home / "incoming").exists())
+
+    def test_a_failed_hand_over_is_still_offered_so_that_the_guest_waits_for_it(self):
+        self.glow("3.2.0")
+        self.discover()
+        self.guest_says("", 255)
+        self.assertEqual(self.run_it("offer").split()[0], "glow")
+
+    def test_a_copy_cut_between_two_files_is_not_kept_and_the_next_one_succeeds(self):
+        self.codex("0.180.0")
+        self.discover()
+        ssh = (self.stubs / "ssh").read_text()
+        # The guest sees the stream end after the first file: its header and one block of content.
+        self.stub("ssh", ssh.replace('exec sh -c "$last"', 'sh -c "head -c 1024 | (cat; cat >/dev/null) | ( $last )"'))
+        with self.assertRaises(ValueError):
+            self.run_it("push", "codex")
+        self.assertFalse((self.home / "incoming/ducklab-tools/codex-0.180.0").exists())
+        self.stub("ssh", ssh)
+        self.run_it("push", "codex")
+        self.assertEqual(len(self.pushed()), 3)
+
+    def test_the_owner_hands_over_a_candidate_by_name(self):
+        self.codex("0.180.0")
+        self.discover()
+        shown = self.run_it("push", "codex")
+        self.assertEqual(self.code, 0)
+        self.assertEqual(set(self.pushed()), {"codex-0.180.0/codex", "codex-0.180.0/codex-code-mode-host", "codex-0.180.0/codex-resources/bwrap"})
+        entry = json.loads(shown[shown.index("{"):])
+        self.assertEqual((entry["approval"], entry["acceptance"], entry["version"]), ("", "", "0.180.0"), "the owner fills these in")
+        last = json.loads((self.state / "receipts.jsonl").read_text().splitlines()[-1])
+        self.assertEqual((last["tool"], last["version"], last["outcome"]), ("codex", "0.180.0", "handed-over"))
+        self.assertIn("-- guest ", (self.root / "ssh.log").read_text())
+        self.assertNotIn("guest-admin", (self.root / "ssh.log").read_text())
+        with self.assertRaises(ValueError):
+            self.run_it("push", "herdr")
+
+
+if __name__ == "__main__":
+    unittest.main()

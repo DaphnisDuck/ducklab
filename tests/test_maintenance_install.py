@@ -69,9 +69,12 @@ class InstallTest(unittest.TestCase):
 
     def test_the_workstation_side(self):
         self.ok("workstation", "install")
-        self.assertEqual(self.files(), {f"{LIBEXEC}/ducklab-backup-lease", f"{LIBEXEC}/ducklab-maintenance-host",
-                                        f"{LIBEXEC}/ducklab-maintenance-install", *(
-            f"etc/systemd/system/ducklab-maintenance{name}" for name in ("@.service", "@.timer", "-now@.service"))})
+        programs = {f"{LIBEXEC}/ducklab-{name}" for name in ("backup-lease", "maintenance-host", "maintenance-install",
+                                                             "maintenance-setup", "tool-stage")}
+        self.assertEqual(self.files(), programs | {f"etc/systemd/system/ducklab-{name}" for name in (
+            "maintenance@.service", "maintenance@.timer", "maintenance-now@.service", "tool-stage@.service", "tool-stage@.timer")})
+        self.assertEqual({stat.S_IMODE((self.root / name).stat().st_mode) for name in programs}, {0o755})
+        self.ok("workstation", "install")  # again, as for an update
         self.assertTrue((self.root / "var/lib/ducklab-lease").is_dir())
         (self.root / "var/lib/ducklab-lease/maintenance.marker").write_text("{}")
         self.assertNotEqual(self.install("workstation", "remove").returncode, 0)

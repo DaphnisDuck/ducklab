@@ -247,7 +247,7 @@ Expected last output: `true  BASE  SHA` (tab-separated). Then read the published
 
 ## Vendor artifacts
 
-Tool binaries are staged on the host, checksum-verified, and copied in; the guest proxy never needs a download host. Record each version and checksum on the tracking issue.
+Tool binaries are staged on the host, checksum-verified, and copied in; the guest proxy never needs a download host. Record each version and checksum on the tracking issue. Once [scheduled maintenance](scheduled-maintenance.md#tools) is installed, `ducklab-tool-stage` does the finding, checking and staging of new versions; the steps here are for a new guest and for doing it by hand.
 
 - **Claude Code** (official artifact host `downloads.claude.ai`), on the host:
 
@@ -316,7 +316,7 @@ Optional, for the interactive project views:
   systemctl --user start ducklab-retention.service && journalctl --user -u ducklab-retention.service -n 20 -o cat
   ```
 
-Optional, installed by the owner as root: [scheduled maintenance](scheduled-maintenance.md), which updates Debian every night and approved tools on Sundays. Until then Debian's own daily updates from the [admin bootstrap](#steps) stay in charge.
+Optional, installed by the owner as root: [scheduled maintenance](scheduled-maintenance.md), which updates Debian every night and finds, verifies and, where that is safe, activates new tool versions every week. Until then Debian's own daily updates from the [admin bootstrap](#steps) stay in charge.
 
 ## GitHub path
 

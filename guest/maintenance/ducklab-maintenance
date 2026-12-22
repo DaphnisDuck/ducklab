@@ -37,7 +37,9 @@ CODENAME = "trixie"
 RECOVERY_SECONDS = 192 * 3600  # the oldest recovery image that still allows a change
 LINGER = Path("/var/lib/systemd/linger") / USER
 ZONE, OPENS, WINDOW = ZoneInfo("America/Chicago"), 4, 3600
-SUNDAY = 6
+WEEKLY = ("tools", "retention")  # due from Sunday until a night has done them
+# Why a tool could not be tried at all, so that the next night tries again. Any other answer is this week's.
+UNTRIED = {"in-use", "not-staged", "no-answer"}
 # What must be left of the window before a stage may start.
 PACKAGE_SECONDS, TOOLS_SECONDS, RETENTION_SECONDS, REBOOT_SECONDS = 20 * 60, 10 * 60, 6 * 60, 15 * 60
 FREE_BYTES = 2 * 2 ** 30
@@ -64,6 +66,9 @@ INST = re.compile(r"^Inst (\S+) \[\S+\] \(\S+ Debian(?:-Security)?:", re.M)
 STEP = re.compile(r"Inst (\S+) (?:\[\S+\] )?\((\S+) (.+?) \[\S+\]\)")
 ARCHIVE = re.compile(r"'[^']+' ([^\s/]+) \d+ SHA256:([0-9a-f]{64})")
 RUN = re.compile(r"[0-9a-f]{12}")
+# What a start may offer without an entry in the owner's manifest. ducklab-tools knows how to try these by itself.
+AUTOMATIC = {"glow"}
+TOOL_VERSION, SHA256 = re.compile(r"\d{1,6}(?:\.\d{1,6}){1,3}"), re.compile(r"[0-9a-f]{64}")
 KEEP = 400
 STOPPING = []  # filled when the guest is being shut down during a transaction
 
@@ -225,6 +230,35 @@ def receipt(**row):
     temporary.write_text("\n".join([*lines, json.dumps(dict(at=now(), **row))]) + "\n")
     temporary.chmod(0o644)
     temporary.replace(path)
+
+
+def week():
+    """The Sunday that began this week, by the local date."""
+    today = datetime.fromtimestamp(now(), ZONE).date()
+    return (today - timedelta(days=(today.weekday() + 1) % 7)).isoformat()
+
+
+def weekly():
+    """What was last done for which week. Without a usable record it is all due: repeating it does no harm."""
+    try:
+        return read("weekly.json") or {}
+    except ValueError:
+        return {}
+
+
+def weekly_due():
+    done = weekly()
+    return [name for name in WEEKLY if done.get(name) != week()]
+
+
+def weekly_done(name):
+    write(STATE / "weekly.json", {**weekly(), name: week()})
+
+
+def note_waiting():
+    """Since when weekly work has been waiting, however many Sundays ago that was."""
+    record = weekly()
+    write(STATE / "weekly.json", {**record, "waiting": (record.get("waiting") or now()) if weekly_due() else None})
 
 
 class Locked:
@@ -509,7 +543,9 @@ def close_hold(hold, accept=False, repaired=False):
         restarted = hold.get("phase") == "rebooting"
         before, after = hold.get("packages") or {}, packages()
         changed = [name for name in after if before.get(name) != after[name]] if boot_id() == hold.get("boot") else []
-        needed = reboot_needed(changed) or restart_owed()
+        # A hold that says so itself is enough, even if every other sign of it is lost.
+        owed = hold.get("phase") == "restart-owed" and boot_id() == hold.get("boot")
+        needed = owed or reboot_needed(changed) or restart_owed()
         if needed:
             wrong = ["restart-owed"]
             write(STATE / "hold.json", dict(hold, phase="restart-owed"))
@@ -594,10 +630,26 @@ def packages_stage(run, lock, left, baseline):
     return changes(baseline["packages"]), pending()
 
 
-def tools_stage(run, baseline):
-    """Activate exactly what the owner's manifest approves, as the ordinary user, who owns those tools."""
+def with_offer(owners, offer):
+    """Root's own manifest: the owner's entries and OFFER, unless the owner's already decide about that tool."""
+    document = json.loads(owners.read_text()) if owners.exists() else dict(schema="ducklab.tools.v1", tools=[])
+    name, version, digest = offer
+    if name not in {tool["name"] for tool in document["tools"]}:
+        document["tools"].append(dict(name=name, version=version, approval="automatic", acceptance="", files={name: digest}))
+    write(STATE / "tools.json", document)
+    return STATE / "tools.json"
+
+
+def tools_stage(run, baseline, offer):
+    """Activate exactly what the owner's manifest or the start's own digest approves, as the ordinary user, who owns
+    those tools. The files wait in that user's folder, but nothing there says what may be activated."""
     manifest = ETC / "tools.json"
-    if not manifest.exists():
+    if offer:
+        try:
+            manifest = with_offer(manifest, offer)
+        except (ValueError, KeyError, TypeError, AttributeError):
+            return [dict(name="tools", outcome="failed", reason="manifest")]
+    elif not manifest.exists():
         return []
     if read("hold.json") is None:
         open_hold(run, "tools", baseline)
@@ -609,7 +661,7 @@ def tools_stage(run, baseline):
 
 def maintain(request, lock):
     """One run with the launch lock held; its result as status fields."""
-    began, run, preflight = now(), request["run"], request["mode"] == "preflight"
+    run, preflight = request["run"], request["mode"] == "preflight"
 
     def left():
         return window_left() or 0
@@ -650,14 +702,17 @@ def maintain(request, lock):
     changed, remaining = packages_stage(run, lock, left, baseline)
     needed = reboot_needed(changed) or restart_owed()
     reserve = REBOOT_SECONDS if needed else 0
-    tools = []
-    if datetime.fromtimestamp(began, ZONE).weekday() == SUNDAY:
+    tools, due = [], weekly_due()  # after the packages, so weekly work can never cost a night its updates
+    if "tools" in due:
         if left() >= TOOLS_SECONDS + reserve:
-            tools = tools_stage(run, baseline)
+            tools = tools_stage(run, baseline, request.get("tool"))
+            if not UNTRIED & {row.get("reason") for row in tools}:
+                weekly_done("tools")
         else:
             tools = [dict(name="tools", outcome="held", reason="insufficient-time")]
-        if left() >= RETENTION_SECONDS + reserve:  # reads only; removal still takes an approved plan
-            retention()
+    if "retention" in due and left() >= RETENTION_SECONDS + reserve:  # reads only; removal still takes an approved plan
+        if retention():
+            weekly_done("retention")
     activated = sum(row.get("outcome") == "activated" for row in tools)
     window = window_left()
     return dict(outcome="changed" if changed or activated else "unchanged", reasons=[], packages=len(changed),
@@ -666,14 +721,17 @@ def maintain(request, lock):
 
 
 def retention():
+    """Whether the audit ended by itself."""
     uid, home = account()
     try:
         shown = call(["runuser", "-u", USER, "--", "env", "-i", f"HOME={home}", "PATH=/usr/bin:/bin", "/usr/bin/python3", "-I",
                       LIBEXEC / "ducklab-maintain", "retention", "audit", "--totals", "--max-seconds", "240"],
                      timeout=RETENTION_SECONDS - 30)
         print(shown.stdout, flush=True)
+        return True
     except subprocess.TimeoutExpired:
         print("retention audit did not finish in time", flush=True)
+        return False
 
 
 def run():
@@ -696,17 +754,21 @@ def run():
     since = (owed and earlier.get("reboot_since") or now()) if result["reboot_pending"] else None
     versions = result.pop("versions", {})
     receipt(run=request["run"], event="run", mode=request["mode"], versions=versions, **result)
+    if request["mode"] != "preflight":
+        note_waiting()
     update_status(state="finished", finished_at=now(), reboot_since=since, reboot_boot=boot_id(), **result)
     print(json.dumps(result), flush=True)
     return 0
 
 
-def start(mode, run_id, host_time, target, taken):
+def start(mode, run_id, host_time, target, taken, tool):
+    if tool and not (tool[0] in AUTOMATIC and TOOL_VERSION.fullmatch(tool[1]) and SHA256.fullmatch(tool[2])):
+        raise ValueError("only a tool that needs no acceptance can be offered, by version and SHA-256")
     if abs(now() - host_time) > 120:
         raise Deferred("clock-skew")
     if working(SERVICE):
         raise Deferred("already-running")
-    write(STATE / "request.json", dict(run=run_id, mode=mode, at=now(), target=target, taken=taken), 0o600)
+    write(STATE / "request.json", dict(run=run_id, mode=mode, at=now(), target=target, taken=taken, tool=tool), 0o600)
     started = call(["systemctl", "start", "--no-block", SERVICE], timeout=60)
     if started.returncode:
         (STATE / "request.json").unlink(missing_ok=True)
@@ -767,6 +829,8 @@ def main(arguments):
     starting.add_argument("--recovery-target")
     starting.add_argument("--recovery-at", type=float)
     starting.add_argument("--host-time", type=float, required=True)
+    starting.add_argument("--tool", nargs=3, metavar=("NAME", "VERSION", "SHA256"), help="a staged tool that may be "
+                          "activated without an entry in the owner's manifest: " + ", ".join(sorted(AUTOMATIC)))
     commands.add_parser("run", help="the service's own command")
     commands.add_parser("status", help="the last run, the hold and the boot, as JSON")
     rebooting = commands.add_parser("reboot", help="restart now if the named run said so and it is still safe")
@@ -787,7 +851,7 @@ def main(arguments):
     require_root()
     try:
         if args.action == "start":
-            return start(args.mode, args.run_id, args.host_time, args.recovery_target, args.recovery_at)
+            return start(args.mode, args.run_id, args.host_time, args.recovery_target, args.recovery_at, args.tool)
         if args.action == "run":
             return run()
         if args.action == "reboot":
@@ -798,7 +862,8 @@ def main(arguments):
         print(json.dumps(dict(failed=isinstance(error, Failed), reasons=error.reasons)))
         return 1 if isinstance(error, Failed) else 75
     if args.action == "status":
-        print(json.dumps(dict(last_status(), active=working(SERVICE), hold=(STATE / "hold.json").exists(), boot=boot_id())))
+        print(json.dumps(dict(last_status(), active=working(SERVICE), hold=(STATE / "hold.json").exists(), boot=boot_id(),
+                              weekly_due=weekly_due())))
     elif args.action == "volatile":
         print("\n".join(map(repr, map(str, volatile_files()))) or "nothing")
     elif args.action == "pause":

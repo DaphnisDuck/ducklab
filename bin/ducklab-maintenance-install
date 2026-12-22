@@ -63,9 +63,10 @@ case "$1 $2" in
     install -d -m 0755 "$libexec" "$units" "$lease"
     cd "$source"
     install -m 0755 -t "$libexec" workstation/ducklab-backup-lease workstation/ducklab-maintenance-host \
-        bin/ducklab-maintenance-install
+        workstation/ducklab-maintenance-setup workstation/ducklab-tool-stage bin/ducklab-maintenance-install
     install -m 0644 -t "$units" workstation/systemd/ducklab-maintenance@.service \
-        workstation/systemd/ducklab-maintenance@.timer workstation/systemd/ducklab-maintenance-now@.service
+        workstation/systemd/ducklab-maintenance@.timer workstation/systemd/ducklab-maintenance-now@.service \
+        workstation/systemd/ducklab-tool-stage@.service workstation/systemd/ducklab-tool-stage@.timer
     reload
     ;;
 "workstation remove")
@@ -73,8 +74,12 @@ case "$1 $2" in
         [ ! -e "$marker" ] || die "$(basename "$marker" .marker) is running or was interrupted; resolve it first"
     done
     ! grep -rqs --include='*.conf' ducklab-backup-lease "$units" || die "a backup still uses the lease; remove its drop-in first"
-    rm -f "$units/ducklab-maintenance@.service" "$units/ducklab-maintenance@.timer" "$units/ducklab-maintenance-now@.service"
-    rm -f "$libexec/ducklab-backup-lease" "$libexec/ducklab-maintenance-host" "$libexec/ducklab-maintenance-install"
+    rm -f "$units/ducklab-maintenance@.service" "$units/ducklab-maintenance@.timer" "$units/ducklab-maintenance-now@.service" \
+        "$units/ducklab-tool-stage@.service" "$units/ducklab-tool-stage@.timer"
+    for name in ducklab-backup-lease ducklab-maintenance-host ducklab-maintenance-setup ducklab-tool-stage \
+        ducklab-maintenance-install; do
+        rm -f "$libexec/$name"
+    done
     reload
     ;;
 *) usage ;;

@@ -278,13 +278,13 @@ Leave the module cache (`go clean -modcache`) alone unless the owner agrees, bec
 
 ### Scheduled maintenance
 
-[`scheduled-maintenance.md`](scheduled-maintenance.md) covers the nightly Debian updates, the Sunday tools, the restart, the lease shared with the workstation's backups, and recovery. "Guest maintenance is running" or "recovery hold" in a refused launch comes from there.
+[`scheduled-maintenance.md`](scheduled-maintenance.md) covers the nightly Debian updates, the weekly tool discovery and activation, the restart, the lease shared with the workstation's backups, and recovery. "Guest maintenance is running" or "recovery hold" in a refused launch comes from there.
 
 ### Health mail
 
 The guest can't send mail, and its egress stays that way. Instead, `ducklab-health-mail` on the owner workstation runs `ducklab-maintain summary` in the guest over the existing SSH alias. The summary is one JSON document of fixed condition names and whole numbers. The helper refuses anything else, and takes the message wording from its own list. No process, path, project, run or repository content is in the summary or the mail.
 
-A condition is journalled at every check and mailed once, when it is new. It counts as new again only after a day's absence. If the relay refuses a message, the next check tries again. A healthy guest sends nothing. Three failed checks in a row are a condition too (`guest-unreachable`).
+A condition is journalled at every check and mailed once, when it is new. It counts as new again only after a day's absence. If the relay refuses a message, the next check tries again. A healthy guest sends nothing, and neither does a maintenance run that succeeded, whatever it updated. A staged tool version that needs a decision is mailed once for each release. Three failed checks in a row are a condition too (`guest-unreachable`).
 
 Install on the workstation, with the owner's approval, after the guest has the matching `ducklab-maintain`. `SENDMAIL` is the absolute path of the relay's sendmail-compatible command, which must accept `-i -t` and set the sender itself. The address goes only in this private file:
 

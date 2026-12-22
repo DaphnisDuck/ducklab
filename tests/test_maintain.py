@@ -669,15 +669,15 @@ class MaintenanceSummaryTest(MaintainTest):
         self.assertEqual(result.returncode, 0, result.stderr)
         return {name: value for name, value in json.loads(result.stdout)["conditions"].items() if name.startswith("maintenance")}
 
-    def test_quiet_unless_something_changed_or_needs_someone(self):
+    def test_quiet_unless_something_needs_someone(self):
         self.assertEqual(self.conditions(), {})
         self.assertEqual(self.conditions(outcome="deferred", reasons=["agent-session"]), {})
-        self.assertEqual(self.conditions(packages=3, rebooted_at=time.time(), tools=[dict(outcome="activated"), dict(outcome="held")]),
-                         {"maintenance-updated": 3, "maintenance-tools": 1, "maintenance-rebooted": 1})
-        self.assertEqual(self.conditions(hours=13, packages=3, rebooted_at=time.time() - 13 * 3600), {})
+        self.assertEqual(self.conditions(packages=3, rebooted_at=time.time(), tools=[
+            dict(outcome="activated", reason=""), dict(outcome="held", reason="needs-acceptance")]), {}, "success is only recorded")
         self.assertEqual(self.conditions(hold=0.2), {}, "a run in progress")
         self.assertEqual(self.conditions(hold=5), {"maintenance-hold": 5})
         for trouble in (dict(outcome="failed"), dict(remaining=["sudo"]), dict(tools=[dict(outcome="rolled-back")]),
+                        dict(tools=[dict(outcome="held", reason="digest")]),
                         dict(reboot_pending=True, reboot_since=time.time() - 4 * 86400)):
             with self.subTest(trouble=trouble):
                 self.assertEqual(self.conditions(**trouble), {"maintenance-owner-action": 1})
@@ -686,8 +686,16 @@ class MaintenanceSummaryTest(MaintainTest):
         (self.shared / "pause.json").write_text(json.dumps(dict(until=time.time() + 3600)))
         self.assertEqual(self.conditions(hours=100), {}, "the owner paused it")
 
+    def test_weekly_work_that_keeps_waiting_is_reported(self):
+        weekly = self.shared / "weekly.json"
+        for waiting, expected in ((None, {}), (time.time() - 2 * 86400, {}), (time.time() - 5 * 86400, {"maintenance-weekly-late": 5})):
+            weekly.write_text(json.dumps(dict(waiting=waiting)))
+            self.assertEqual(self.conditions(), expected)
+        weekly.write_text("{torn")
+        self.assertEqual(self.conditions(), {}, "the next run does it all again and writes a new record")
+
     def test_damaged_state_is_something_for_the_owner(self):
-        self.assertEqual(self.conditions(packages="many"), {"maintenance-owner-action": 1})
+        self.assertEqual(self.conditions(tools="many"), {"maintenance-owner-action": 1})
 
 
 if __name__ == "__main__":

@@ -49,11 +49,10 @@ KEEP_RECORDS = 500
 SUMMARY_SCHEMA = "ducklab.health-summary.v1"
 # Everything a summary may say; ducklab-health-mail on the workstation accepts no other name.
 CONDITIONS = ("disk-high", "disk-growth", "cache-large", "orphan-processes", "busy-processes", "unclosed-runs",
-              "health-stale", "go-cache-limit", "go-cache-uncleaned", "maintenance-updated", "maintenance-tools",
-              "maintenance-rebooted", "maintenance-hold", "maintenance-owner-action", "maintenance-stale")
+              "health-stale", "go-cache-limit", "go-cache-uncleaned", "maintenance-hold", "maintenance-owner-action",
+              "maintenance-stale", "maintenance-weekly-late")
 # Root-owned, written only by the guest's maintenance service; absent where that is not installed.
 SCHEDULED = Path("/var/lib/ducklab-maintenance")
-NEWS = 12 * 3600  # how long a finished change is told; the mail helper reports it once
 PLAN_SCHEMA = "ducklab.retention-plan.v1"
 PLAN_ITEMS, PLAN_BYTES = 200, 256 * 1024
 WORKTREE_ITEM = {"kind", "project", "path", "head", "branch"}
@@ -694,7 +693,8 @@ def scheduled_document(name):
 
 
 def maintenance_conditions(now):
-    """What the last scheduled maintenance did or needs. Damaged state is itself something for the owner."""
+    """What scheduled maintenance needs from the owner. Successes stay in its receipts and journal. Damaged state is
+    itself something for the owner."""
     found = {}
     try:
         status, hold, pause = map(scheduled_document, ("status.json", "hold.json", "pause.json"))
@@ -704,21 +704,21 @@ def maintenance_conditions(now):
             return found
         tools = Counter(tool["outcome"] for tool in status.get("tools") or [])
         finished = status.get("finished_at")
-        if finished and now - finished <= NEWS:
-            if int(status.get("packages") or 0) > 0:
-                found["maintenance-updated"] = int(status["packages"])
-            if tools["activated"]:
-                found["maintenance-tools"] = tools["activated"]
-        if now - (status.get("rebooted_at") or 0) <= NEWS:
-            found["maintenance-rebooted"] = 1
         waiting = status.get("reboot_pending") and now - (status.get("reboot_since") or now) > 3 * 86400
-        needs = sum(map(bool, (status.get("outcome") == "failed", status.get("remaining"),
+        altered = any(tool.get("reason") == "digest" for tool in status.get("tools") or [])  # staged files, since approval
+        needs = sum(map(bool, (altered, status.get("outcome") == "failed", status.get("remaining"),
                                tools["failed"] + tools["rolled-back"], waiting)))
         if needs:
             found["maintenance-owner-action"] = needs
         last = finished or status.get("started_at") or now
         if now - last > 3 * 86400 and now >= pause.get("until", 0):
             found["maintenance-stale"] = int((now - last) / 86400)
+        try:
+            waiting = float(scheduled_document("weekly.json").get("waiting") or now)
+        except ValueError:
+            waiting = now  # the next run does all of it again and writes a new record
+        if now - waiting > 3 * 86400 and now >= pause.get("until", 0):
+            found["maintenance-weekly-late"] = int((now - waiting) / 86400)
     except (ValueError, KeyError, TypeError, AttributeError, OSError):
         found = {"maintenance-owner-action": 1}
     return found

@@ -180,6 +180,7 @@ class MaintenanceTest(unittest.TestCase):
             self.addCleanup(patch.stop)
         self.guest.at(4)
         self.runs = 0
+        self.weekly(tools="2026-12-20", retention="2026-12-20", waiting=None)  # last Sunday's work is done
 
     def rest(self, seconds):
         self.guest.clock += seconds
@@ -205,6 +206,9 @@ class MaintenanceTest(unittest.TestCase):
         target, hours = self.recovery
         return ["--recovery-target", target, "--recovery-at", str(int(self.guest.clock - hours * 3600))]
 
+    def weekly(self, **record):
+        (self.state / "weekly.json").write_text(json.dumps(record))
+
     def status(self):
         return json.loads((self.state / "status.json").read_text())
 
@@ -213,6 +217,167 @@ class MaintenanceTest(unittest.TestCase):
 
     def receipts(self):
         return [json.loads(line) for line in (self.state / "receipts.jsonl").read_text().splitlines()]
+
+
+class WeeklyTest(MaintenanceTest):
+    """Sunday's tools and retention audit stay due until a night has done them."""
+
+    def setUp(self):
+        super().setUp()
+        (self.root / "etc/tools.json").write_text(json.dumps(dict(schema="ducklab.tools.v1", tools=[])))
+
+    def night(self, day, hour=4, minute=0, verify=True):
+        """The weekly stages one night ran."""
+        self.guest.at(hour, minute, day)
+        self.run_it()
+        ran = [name for name in ("tools", "retention") if name in self.guest.names()]
+        if verify:
+            self.assertEqual(self.command("verify"), 0)
+        return ran
+
+    def waiting(self):
+        return json.loads((self.state / "weekly.json").read_text())["waiting"]
+
+    def test_a_missed_sunday_is_made_up_once_and_the_next_week_starts_on_sunday(self):
+        self.guest.busy = ["agent-session"]
+        for day in ((2026, 12, 27), (2026, 12, 28)):
+            self.assertEqual(self.night(day), [])
+        self.assertTrue(self.waiting())
+        self.guest.busy = []
+        self.assertEqual(self.night((2026, 12, 29)), ["tools", "retention"])
+        self.assertIsNone(self.waiting())
+        for day in ((2026, 12, 29), (2026, 12, 30), (2027, 1, 2)):  # the same night again, and over the new year
+            self.assertEqual(self.night(day), [])
+        self.assertEqual(self.night((2027, 1, 3)), ["tools", "retention"])
+
+    def test_a_sunday_without_any_run_is_made_up_and_two_missed_ones_are_one(self):
+        self.assertEqual(self.night((2027, 1, 5)), ["tools", "retention"])
+        self.assertEqual(self.night((2027, 1, 6)), [])
+
+    def test_the_week_follows_the_local_date_across_clock_changes(self):
+        for sunday, monday in (((2027, 3, 14), (2027, 3, 15)), ((2027, 11, 7), (2027, 11, 8))):
+            self.assertEqual(self.night(tuple([*sunday[:2], sunday[2] - 1])), ["tools", "retention"], "Saturday, last week's")
+            self.assertEqual(self.night(sunday), ["tools", "retention"])
+            self.assertEqual(self.night(monday), [])
+
+    def test_a_long_package_transaction_leaves_only_what_did_not_fit(self):
+        self.guest.updates = {"sudo": "2"}
+        self.guest.took["install"] = 55 * 60
+        self.assertEqual(self.night(SUNDAY), [])
+        self.guest.took["install"] = 1
+        self.guest.took["tools"] = 15 * 60
+        self.assertEqual(self.night((2026, 12, 28), 4, 39), ["tools"])
+        self.assertEqual(self.night((2026, 12, 29)), ["retention"])
+
+    def test_an_owed_restart_comes_first_and_the_weekly_work_the_night_after(self):
+        self.guest.updates = {"linux-image-cloud-amd64": "2"}
+        self.guest.on["install"] = lambda: setattr(self.guest, "kernels", ("6.12.1", "6.12.2"))
+        self.guest.took["install"] = 50 * 60
+        self.assertEqual(self.night(SUNDAY, verify=False), [])
+        self.assertEqual(self.night((2026, 12, 28), verify=False), [])
+        self.assertTrue(self.status()["reboot_due"])
+        self.assertEqual(self.command("reboot", "--run", self.id), 0)
+        self.guest.restart()
+        self.assertEqual(self.command("verify"), 0)
+        self.assertEqual(self.night((2026, 12, 29)), ["tools", "retention"])
+
+    def test_a_restart_stays_owed_even_when_the_status_and_the_signs_of_it_are_lost(self):
+        self.guest.updates = {"libc6": "2"}
+        self.guest.packages["libc6"] = "1"
+        self.guest.took["install"] = 50 * 60
+        self.night((2026, 12, 23), verify=False)
+        self.assertEqual(self.command("verify"), 1)
+        self.assertEqual(json.loads((self.state / "hold.json").read_text())["phase"], "restart-owed")
+        (self.state / "status.json").write_text("{torn")
+        self.guest.packages["libc6"] = "1"  # nothing but the hold remembers it
+        for arguments in ((), ("--accept",), ("--repaired",), ("--accept", "--repaired")):
+            self.assertEqual(self.command("verify", *arguments), 1, "no option talks it away")
+        self.assertTrue(self.hold())
+        self.guest.restart()  # by the owner
+        self.assertEqual(self.command("verify", "--accept"), 0)
+        self.assertFalse(self.hold())
+
+    def test_a_tool_that_could_not_be_tried_is_tried_again_but_a_failed_one_waits_a_week(self):
+        for reason in ("in-use", "not-staged"):
+            self.weekly(tools="2026-12-20", retention="2026-12-20", waiting=None)
+            self.guest.tools = {"tools": [dict(name="glow", outcome="held", reason=reason)]}
+            self.assertEqual(self.night(SUNDAY), ["tools", "retention"])
+            self.assertEqual(self.night((2026, 12, 28)), ["tools"])
+        self.guest.tools = {"tools": [dict(name="glow", outcome="failed", reason="does-not-start")]}
+        self.assertEqual(self.night((2026, 12, 29)), ["tools"])
+        self.assertEqual(self.night((2026, 12, 30)), [])
+
+    def test_damaged_missing_or_future_records_mean_due_and_never_stop_debian_updates(self):
+        for record in ("{torn", "[]", '{"tools": "2030-01-06", "retention": 7}', None):
+            with self.subTest(record=record):
+                (self.state / "weekly.json").unlink()
+                if record:
+                    (self.state / "weekly.json").write_text(record)
+                self.assertEqual(self.night(WEDNESDAY), ["tools", "retention"])
+                self.assertEqual(self.night(WEDNESDAY), [])
+
+    def test_a_preflight_neither_does_nor_postpones_weekly_work(self):
+        self.guest.at(4, 0, SUNDAY)
+        before = (self.state / "weekly.json").read_text()
+        self.run_it("preflight")
+        self.assertEqual((self.state / "weekly.json").read_text(), before)
+
+
+class OfferTest(MaintenanceTest):
+    """The one tool the workstation may offer for activation without the owner, bound to its digest by the start itself."""
+
+    OFFER = ("glow", "3.2.0", "a" * 64)
+
+    def setUp(self):
+        super().setUp()
+        self.guest.at(4, 0, SUNDAY)
+
+    def offer(self, *offer, mode="scheduled"):
+        self.runs += 1
+        self.id = f"{self.runs:012x}"
+        status = self.command("start", mode, "--run", self.id, "--host-time", str(int(self.guest.clock)), *self.image(),
+                              "--tool", *offer)
+        self.assertEqual(status, 0)
+        self.guest.calls.clear()
+        self.command("run")
+
+    def used(self):
+        """The manifest the tools were activated from."""
+        manifest, = [argv[-1] for name, argv, _ in self.guest.calls if name == "tools"]
+        return Path(manifest), json.loads(Path(manifest).read_text())["tools"]
+
+    def test_an_offered_glow_is_activated_by_exactly_that_digest(self):
+        self.offer(*self.OFFER)
+        path, tools = self.used()
+        self.assertEqual(tools, [dict(name="glow", version="3.2.0", approval="automatic", acceptance="", files={"glow": "a" * 64})])
+        self.assertEqual(path.parent, self.state, "root's own file, not one that the ordinary account could replace")
+        self.assertTrue(self.hold())
+
+    def test_the_owners_approvals_stay_and_an_entry_for_glow_pins_it(self):
+        claude = dict(name="claude", version="2.1.360", approval="#1", acceptance="#1", files={"claude": "b" * 64})
+        glow = dict(name="glow", version="3.1.0", approval="#1", acceptance="", files={"glow": "c" * 64})
+        for owners, expected in (([claude], ["claude", "glow"]), ([claude, glow], ["claude", "glow"])):
+            (self.root / "etc/tools.json").write_text(json.dumps(dict(schema="ducklab.tools.v1", tools=owners)))
+            self.weekly()
+            self.guest.at(4, 0, SUNDAY)
+            self.offer(*self.OFFER)
+            tools = self.used()[1]
+            self.assertEqual([tool["name"] for tool in tools], expected)
+            self.assertEqual(tools[:len(owners)], owners)
+            self.command("verify")
+
+    def test_nothing_else_can_be_offered(self):
+        for offer in (("claude", "2.1.360", "a" * 64), ("go", "1.27.5", "a" * 64), ("glow", "../x", "a" * 64),
+                      ("glow", "3.2.0", "A" * 64), ("glow", "3.2.0", "a" * 63)):
+            with self.subTest(offer=offer), self.assertRaises(ValueError):
+                self.command("start", "scheduled", "--run", "0" * 12, "--host-time", str(int(self.guest.clock)), "--tool", *offer)
+        self.assertFalse((self.state / "request.json").exists())
+
+    def test_an_unusable_owner_manifest_is_the_owners_to_repair_and_activates_nothing(self):
+        (self.root / "etc/tools.json").write_text("{torn")
+        self.offer(*self.OFFER)
+        self.assertNotIn("tools", self.guest.names())
+        self.assertEqual([tool["outcome"] for tool in self.status()["tools"]], ["failed"])
 
 
 class DailyTest(MaintenanceTest):

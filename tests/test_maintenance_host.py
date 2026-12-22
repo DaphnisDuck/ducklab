@@ -26,7 +26,9 @@ class HostTest(MaintenanceTest):
         self.config = self.root / "maintenance.json"
         self.settings()
         self.up, self.asked, self.relayed = True, [], []
-        for name, value in dict(CONFIG=self.config, ssh=self.ssh, sleep=self.sleep, clock=lambda: self.guest.clock,
+        self.stager = self.root / "ducklab-tool-stage"
+        self.staged("exit 9")
+        for name, value in dict(CONFIG=self.config, STAGE=self.stager, ssh=self.ssh, sleep=self.sleep, clock=lambda: self.guest.clock,
                                 relay=lambda command: self.relayed.append(command)).items():
             self.assertTrue(hasattr(self.host, name), name)
             patch = mock.patch.object(self.host, name, value)
@@ -39,9 +41,13 @@ class HostTest(MaintenanceTest):
         self.guest.on["reboot"] = self.guest.restart
 
     def settings(self, mode=0o600, **changes):
-        self.config.write_text(json.dumps({**dict(schema="ducklab.maintenance-host.v1", admin_alias="guest-admin",
+        self.config.write_text(json.dumps({**dict(schema="ducklab.maintenance-host.v1", admin_alias="guest-admin", guest_alias="guest",
                                                   relay_ensure=["ensure"], relay_restart=["restart"]), **changes}))
         self.config.chmod(mode)
+
+    def staged(self, script):
+        """What the stager beside the host program does when it is asked for its offer."""
+        self.stager.write_text(f'import subprocess, sys\nsys.exit(subprocess.run(["sh", "-c", {script!r}, *sys.argv]).returncode)\n')
 
     def sleep(self, seconds):
         self.guest.clock += seconds
@@ -214,9 +220,48 @@ class OutcomeTest(HostTest):
         self.assertEqual(self.go(), OWNER)
 
 
+class ToolOfferTest(HostTest):
+    LINE = f"glow 3.2.0 {'a' * 64}"
+
+    def offered(self):
+        return [argv[-1] for name, argv, _ in self.guest.calls if name == "tools"]
+
+    def test_a_staged_glow_reaches_the_guests_weekly_run_by_digest_and_only_when_due(self):
+        self.staged(f'[ "$1" = offer ] && echo "$1" >> "{self.root}/offers" && echo "{self.LINE}"')
+        self.assertEqual(self.go(), DONE)
+        self.assertFalse((self.root / "offers").exists(), "nothing weekly is due, so nothing is copied")
+        self.guest.at(4, 0, SUNDAY)
+        self.assertEqual(self.go(), DONE)
+        manifest = json.loads((self.state / "tools.json").read_text())["tools"]
+        self.assertEqual([(tool["name"], tool["version"], tool["files"]) for tool in manifest], [("glow", "3.2.0", {"glow": "a" * 64})])
+        self.assertEqual(len(self.offered()), 1)
+
+    def test_no_stager_or_a_strange_answer_never_costs_the_night(self):
+        self.guest.updates = {"sudo": "2"}
+        for number, script in enumerate(("exit 1", "echo glow; echo", f"echo '{self.LINE} --run x'", f"echo 'claude 2.1.360 {'a' * 64}'",
+                                         f"echo '{self.LINE}'; exit 1"), 3):
+            with self.subTest(script=script):
+                self.weekly()
+                self.guest.updates = {"sudo": str(number)}
+                self.guest.at(4)
+                self.staged(script)
+                self.assertEqual(self.go(), DONE)
+                self.assertEqual((self.guest.packages["sudo"], self.offered()), (str(number), []))
+        self.stager.unlink()
+        self.weekly()
+        self.guest.at(4)
+        self.assertEqual(self.go(), DONE)
+
+    def test_a_preflight_copies_nothing(self):
+        self.guest.at(4, 0, SUNDAY)
+        self.staged(f'touch "{self.root}/offers"')
+        self.go("preflight")
+        self.assertFalse((self.root / "offers").exists())
+
+
 class InterfaceTest(HostTest):
     def test_settings_must_be_private_and_exact(self):
-        for change in (dict(mode=0o644), dict(admin_alias="-oProxyCommand=x"), dict(relay_restart="systemctl"), dict(extra=1)):
+        for change in (dict(mode=0o644), dict(admin_alias="-oProxyCommand=x"), dict(guest_alias="guest-admin"), dict(relay_restart="systemctl"), dict(extra=1)):
             with self.subTest(change=change):
                 self.settings(**change)
                 self.assertEqual(self.go(), OWNER, "nothing was contacted, so nothing stays blocked")
@@ -252,9 +297,21 @@ class UnitTest(unittest.TestCase):
                           "/usr/local/libexec/ducklab/ducklab-maintenance-host notify\n", service)
             self.assertNotIn("[Install]", service)
 
-    def test_the_calendar_means_the_same_local_hour_in_winter_and_summer(self):
-        expression = "*-*-* 04:00:00 America/Chicago"
-        for base, expected in (("2026-12-23 00:00:00 UTC", "2026-12-23 10:00:00 UTC"), ("2027-07-01 00:00:00 UTC", "2027-07-01 09:00:00 UTC")):
+    def test_tools_are_discovered_without_root_and_long_before_the_window(self):
+        folder = ROOT / "workstation/systemd"
+        service, timer = ((folder / f"ducklab-tool-stage@.{kind}").read_text() for kind in ("service", "timer"))
+        for line in ("User=%i", "NoNewPrivileges=yes", "TimeoutStartSec=2h",
+                     "ExecStart=/usr/bin/python3 -I /usr/local/libexec/ducklab/ducklab-tool-stage discover"):
+            self.assertIn(f"\n{line}\n", service)
+        self.assertIn("\nOnCalendar=*-*-* 00:30:00 America/Chicago\n", timer)
+        self.assertIn("\nPersistent=false\n", timer)
+
+    def test_the_calendars_mean_the_same_local_hours_in_winter_and_summer_and_on_the_days_between(self):
+        for expression, base, expected in (
+                ("04:00:00", "2026-12-23 00:00:00 UTC", "2026-12-23 10:00:00 UTC"), ("04:00:00", "2027-07-01 00:00:00 UTC", "2027-07-01 09:00:00 UTC"),
+                ("04:00:00", "2027-03-14 06:00:00 UTC", "2027-03-14 09:00:00 UTC"), ("00:30:00", "2027-03-14 06:00:00 UTC", "2027-03-14 06:30:00 UTC"),
+                ("04:00:00", "2027-11-07 05:00:00 UTC", "2027-11-07 10:00:00 UTC"), ("00:30:00", "2027-11-07 05:00:00 UTC", "2027-11-07 05:30:00 UTC")):
+            expression = f"*-*-* {expression} America/Chicago"
             shown = subprocess.run(["systemd-analyze", "calendar", "--base-time", base, expression], capture_output=True, text=True,
                                    env=dict(os.environ, TZ="UTC", LC_ALL="C"), check=True).stdout
             self.assertIn(expected, re.sub(r" +", " ", shown))
