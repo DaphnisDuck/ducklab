@@ -9,19 +9,25 @@ fails unless the files it leaves are exactly the earlier ones.
 One lock keeps every use of this program apart, so recovery waits for no one but refuses while an activation that
 outlived its caller is still at work. Maintenance runs it under its own launch lock; run by hand, it takes that lock.
 Go and the engineering skills are never activated here: Go is pinned in repositories, and skills change policy.
+
+`receive` and `retire` are for the workstation's ducklab-tool-stage: they put a verified copy into ~/incoming/ducklab-tools
+or take one out again. Whatever happens in that folder happens without following a link.
 Guide: docs/scheduled-maintenance.md, Tools.
 """
 
 import argparse
+import contextlib
+import errno
 import fcntl
 import hashlib
 from importlib.machinery import SourceFileLoader
 from importlib.util import module_from_spec, spec_from_loader
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -52,9 +58,14 @@ def load_health():
 health = load_health()
 BIN = health.HOME / ".local/bin"
 KEPT = health.STATE / "tools"
-STAGED = health.HOME / "incoming/ducklab-tools"
+STAGED = "incoming/ducklab-tools"  # in the home folder; only ever opened through staging()
 PENDING = KEPT / "pending.json"  # a switch in progress: what to put back, and from where
 MAINTENANCE = Path("/var/lib/ducklab-maintenance")
+DELIVERED, COLLISION, PRESENT, NO_SPACE = 0, 3, 4, 6  # how `receive` ends; anything else is a failure
+FOLDER = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+FILE = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+# Of a path in the staging folder: there is no file of ours, but nothing, a link, something else, or somebody's own.
+NOT_OURS = {errno.ENOENT, errno.ENOTDIR, errno.ELOOP, errno.ENXIO, errno.EISDIR, errno.EACCES}
 
 
 class Held(Exception):
@@ -118,6 +129,156 @@ def installed():
     return dict(schema="ducklab.tools-installed.v1", versions=dict(versions, go=found and found[1]),
                 skills=[dict(version=version, commit=commit) for version, commit in sorted(plugins)
                         if VERSION.fullmatch(version) and COMMIT.fullmatch(commit)])
+
+
+# --- The staging folder. It is the account's own, so a name in it, or on the way to it, may be anybody's or a link.
+
+@contextlib.contextmanager
+def inside(start, path, make=False):
+    """The open folder PATH below the open folder START, reached one name at a time and through no link."""
+    here = os.dup(start)
+    try:
+        for name in PurePosixPath(path).parts:
+            if make:
+                with contextlib.suppress(FileExistsError):
+                    os.mkdir(name, 0o755, dir_fd=here)
+            below = os.open(name, FOLDER, dir_fd=here)
+            os.close(here)
+            here = below
+        yield here
+    finally:
+        os.close(here)
+
+
+@contextlib.contextmanager
+def staging(make=False):
+    home = os.open(health.HOME, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        with inside(home, STAGED, make) as folder:
+            yield folder
+    finally:
+        os.close(home)
+
+
+@contextlib.contextmanager
+def sole_use(folder):
+    lock = os.open(".ducklab-tool-stage.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, 0o644,
+                   dir_fd=folder)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+    finally:
+        os.close(lock)
+
+
+@contextlib.contextmanager
+def regular(folder, path):
+    """The regular file at PATH, open for reading."""
+    path = PurePosixPath(path)
+    with inside(folder, path.parent) as parent, open(os.open(path.name, FILE, dir_fd=parent), "rb") as file:
+        if not stat.S_ISREG(os.fstat(file.fileno()).st_mode):
+            raise OSError(errno.ENXIO, "not a regular file")
+        yield file
+
+
+def matching(folder, path, value):
+    """The status of the file at PATH if it has the SHA-256 VALUE; None if it has not or no such file is there."""
+    try:
+        with regular(folder, path) as file:
+            return os.fstat(file.fileno()) if hashlib.file_digest(file, "sha256").hexdigest() == value else None
+    except OSError as error:
+        if error.errno in NOT_OURS:
+            return None
+        raise
+
+
+def taken(folder, name):
+    try:
+        return os.stat(name, dir_fd=folder, follow_symlinks=False)
+    except FileNotFoundError:
+        return None
+
+
+def clear(folder, place, files, scratch=False):
+    """Remove FILES from PLACE where they still are what was put there, and the folders that this leaves empty.
+
+    An empty folder where nothing was removed is somebody's, except in a SCRATCH place.
+    """
+    emptied = set()
+    for path, value in files.items():
+        path = PurePosixPath(place, path)
+        found = matching(folder, path, value)
+        if found:
+            with inside(folder, path.parent) as parent:
+                if os.path.samestat(found, os.stat(path.name, dir_fd=parent, follow_symlinks=False)):
+                    os.unlink(path.name, dir_fd=parent)
+        if found or scratch:
+            emptied.update(path.parents)
+    for path in sorted(emptied - {PurePosixPath(".")}, key=lambda path: len(path.parts), reverse=True):
+        with contextlib.suppress(OSError):  # it is a link, or holds something of somebody's
+            with inside(folder, path.parent) as parent:
+                os.rmdir(path.name, dir_fd=parent)
+
+
+def retire(entry):
+    """Remove the staged copy of a version, as far as it still is that copy."""
+    with staging() as folder, sole_use(folder):
+        clear(folder, f"{entry['name']}-{entry['version']}", entry["files"])
+
+
+def receive(entry, stream):
+    """Take the entry's files from STREAM, one after the other in its order, whole and verified or not at all.
+
+    A folder that has the place is compared and never changed. The files have no name until every one has arrived and
+    agrees, so a copy that is cut short leaves nothing. A stop in the moment after that leaves a scratch folder with only
+    verified files, under a name that belongs to exactly these files; the next attempt clears it.
+    """
+    files, sizes, programs = entry["files"], entry["sizes"], set(entry["programs"])
+    place = f"{entry['name']}-{entry['version']}"
+    scratch = f".ducklab-tool-stage.{place}.{hashlib.sha256(json.dumps(files, sort_keys=True).encode()).hexdigest()[:12]}"
+    with staging(make=True) as folder, sole_use(folder):
+        if taken(folder, place):
+            found = {path: matching(folder, f"{place}/{path}", value) for path, value in files.items()}
+            same = all(found.values()) and all(found[path].st_mode & 0o100 for path in programs)
+            return PRESENT if same else COLLISION
+        clear(folder, scratch, files, scratch=True)
+        if taken(folder, scratch):
+            return COLLISION
+        space = os.fstatvfs(folder)
+        if space.f_bavail * space.f_frsize < sum(sizes.values()) + entry["free"]:
+            return NO_SPACE
+        with contextlib.ExitStack() as opened:
+            arrived = {}
+            for path, value in files.items():
+                file = opened.enter_context(open(os.open(".", os.O_TMPFILE | os.O_RDWR | os.O_CLOEXEC,
+                                                         0o755 if path in programs else 0o644, dir_fd=folder), "w+b"))
+                left = sizes[path]
+                while left and (data := stream.read(min(left, 2 ** 20))):
+                    file.write(data)
+                    left -= len(data)
+                file.flush()
+                os.fsync(file.fileno())
+                file.seek(0)
+                if left or hashlib.file_digest(file, "sha256").hexdigest() != value:
+                    raise ValueError("the files did not arrive whole")
+                arrived[path] = file
+            for path, file in arrived.items():
+                path = PurePosixPath(scratch, path)
+                with inside(folder, path.parent, make=True) as parent:
+                    os.link(f"/proc/self/fd/{file.fileno()}", path.name, dst_dir_fd=parent, follow_symlinks=True)
+        if taken(folder, place):
+            return COLLISION
+        os.rename(scratch, place, src_dir_fd=folder, dst_dir_fd=folder)
+        return DELIVERED
+
+
+def staged_entry(text):
+    """What the workstation says about one version. It is trusted, but a mistake in it must not leave the folder either."""
+    entry = json.loads(text)
+    if entry["name"] not in {*FILES, *HELD} or not VERSION.fullmatch(entry["version"]) or not entry["files"] \
+            or any({"", ".", ".."} & set(path.split("/")) for path in entry["files"]):
+        raise ValueError("not a staged version")
+    return entry
 
 
 def numbers(version):
@@ -202,18 +363,19 @@ def is_current(files):
 
 def copy_staged(entry, files):
     """A private copy of the staged files, checked after copying, so what was checked is what is activated."""
-    source, copy = STAGED / f"{entry['name']}-{entry['version']}", KEPT / "new"
-    if not source.is_dir():
-        raise Held("not-staged")
+    copy = KEPT / "new"
     discard(copy)
-    for path in files:
-        (copy / path).parent.mkdir(parents=True, exist_ok=True)
-        try:
-            shutil.copy(source / path, copy / path, follow_symlinks=False)
-            if digest(copy / path) != files[path]:
-                raise Held("digest")
-        except (OSError, ValueError):
-            raise Held("not-staged") from None
+    try:
+        with staging() as folder:
+            for path in files:
+                (copy / path).parent.mkdir(parents=True, exist_ok=True)
+                with regular(folder, f"{entry['name']}-{entry['version']}/{path}") as file, (copy / path).open("wb") as target:
+                    shutil.copyfileobj(file, target)
+                    os.fchmod(target.fileno(), os.fstat(file.fileno()).st_mode & 0o777)
+                if digest(copy / path) != files[path]:
+                    raise Held("digest")
+    except (OSError, ValueError):
+        raise Held("not-staged") from None
     for program in FILES[entry["name"]]:
         (copy / program).chmod(0o755)
     return copy
@@ -266,19 +428,6 @@ def recover():
     return [dict(name=record["name"], outcome="rolled-back", reason="interrupted")]
 
 
-def unstage(entry):
-    """Remove the staged copy of what is now installed: the listed files, and the folders that this leaves empty."""
-    folder = STAGED / f"{entry['name']}-{entry['version']}"
-    for path in entry["files"]:
-        (folder / path).unlink(missing_ok=True)
-    for path in sorted({folder, *(parent for file in entry["files"] for parent in (folder / file).parents
-                                  if parent.is_relative_to(folder))}, key=lambda path: len(path.parts), reverse=True):
-        try:
-            path.rmdir()
-        except OSError:
-            pass  # not there, or it holds something of somebody's
-
-
 def activate_all(manifest):
     document = json.loads(manifest.read_text())
     if not isinstance(document, dict) or document.get("schema") != SCHEMA or not isinstance(document.get("tools"), list) \
@@ -290,7 +439,8 @@ def activate_all(manifest):
         try:
             outcome, reason = activate(entry)
             if outcome in ("activated", "current"):
-                unstage(entry)
+                with contextlib.suppress(OSError):  # not there, out of reach or being copied: it can stay
+                    retire(entry)
         except Held as error:
             outcome, reason = "held", str(error)
         except FAILURES as error:
@@ -345,12 +495,19 @@ def main():
     commands.add_parser("activate").add_argument("manifest", type=Path)
     commands.add_parser("recover", help="only undo a switch that never finished")
     commands.add_parser("installed", help="the versions in use, as JSON; changes nothing")
+    commands.add_parser("receive", help="for ducklab-tool-stage: take files from standard input").add_argument("entry", type=staged_entry)
+    commands.add_parser("retire", help="for ducklab-tool-stage: remove an earlier copy").add_argument("entry", type=staged_entry)
     commands.add_parser("rollback").add_argument("name", choices=sorted(FILES))
     args = parser.parse_args()
     if os.geteuid() == 0:
         raise ValueError("run as the ordinary ducklab account")
     if args.action == "installed":
         print(json.dumps(installed()))
+        return 0
+    if args.action == "receive":
+        return receive(args.entry, sys.stdin.buffer)
+    if args.action == "retire":
+        retire(args.entry)
         return 0
     KEPT.mkdir(parents=True, exist_ok=True)
     locks = take_locks(args.action)  # until this process ends

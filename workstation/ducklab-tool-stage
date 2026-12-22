@@ -28,6 +28,7 @@ import os
 from pathlib import Path, PurePosixPath
 import re
 import resource
+import shlex
 import shutil
 import subprocess
 import sys
@@ -82,7 +83,7 @@ AUTOMATIC = "glow"
 APPROVABLE = {"claude", "codex", "herdr"}  # by an entry in the guest's tools.json
 DELIVERED = APPROVABLE | {"go"}            # the skills' difference is read on the workstation
 GUEST_FREE_BYTES, DELIVER_SECONDS = 4 * 2 ** 30, 8 * 60
-FILE_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]*(?:/[A-Za-z0-9_][A-Za-z0-9._-]*)*")  # safe in any shell
+FILE_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]*(?:/[A-Za-z0-9_][A-Za-z0-9._-]*)*")
 FAILURES = (ValueError, KeyError, TypeError, AttributeError, OSError, subprocess.SubprocessError, EOFError, zlib.error,
             RecursionError)
 
@@ -470,43 +471,33 @@ def installed_versions(route):
     return dict(versions, skills=plugins or None)
 
 
-# In the guest's shell: whether folder $1 has exactly these files, whatever else is in it, and the staging lock.
-SAME = """same() {{ [ -d "$1" ] && [ ! -L "$1" ] && ( cd "$1" && for f in {files}; do [ -f "$f" ] && [ ! -L "$f" ] || exit 1; done
-for f in {programs}; do [ -x "$f" ] || exit 1; done; sha256sum --check --strict --status <<'END'
-{sums}
-END
-) }}
-"""
-ENTER = 'set -eu; umask 022; cd; mkdir -p incoming/ducklab-tools; cd incoming/ducklab-tools; ' \
-        'exec 9>>.ducklab-tool-stage.lock; flock -n 9\n'
 OUTCOMES = {0: "handed-over", 3: "collision", 4: "present", 6: "no-space"}
+
+
+def staging(action, name, version, files, **more):
+    """The guest's own program does all work in its staging folder, where a name may be the owner's, or a link."""
+    entry = json.dumps(dict(name=name, version=version, files=files, **more))
+    return f"/usr/bin/python3 -I /usr/local/libexec/ducklab/ducklab-tools {action} {shlex.quote(entry)}"
 
 
 def hand_over(route, name, entry, seconds):
     """Copy a staged version into the guest account's ~/incoming/ducklab-tools, whole and verified there, or not at all.
 
-    A folder of that name is compared, and never changed: it is `present`, or somebody's own and a `collision`. What an
-    interrupted copy leaves is one hidden folder for each tool, which the next copy replaces.
+    A folder of that name is compared, and never changed: it is `present`, or somebody's own and a `collision`.
     """
-    files, place, new = sorted(entry["files"]), f"{name}-{entry['version']}", f".ducklab-tool-stage.{name}"
-    programs = [path for path in files if os.access(CACHE / place / path, os.X_OK)]
-    room = (sum((CACHE / place / path).stat().st_size for path in files) + GUEST_FREE_BYTES) // 1024
-    same = SAME.format(files=" ".join(files), programs=" ".join(programs),
-                       sums="\n".join(f"{entry['files'][path]}  {path}" for path in files))
-    script = (f'{ENTER}{same}if [ -e {place} ] || [ -L {place} ]; then if same {place}; then exit 4; fi; exit 3; fi\n'
-              f'[ "$(df -Pk . | awk \'NR == 2 {{print $4}}\')" -ge {room} ] || exit 6\n'
-              f'rm -rf {new}; mkdir {new}; tar -x --no-same-owner -C {new} || :\n'
-              f'if same {new}; then mv -T {new} {place}; else rm -rf {new}; exit 1; fi')
-    with subprocess.Popen(host.ssh_command(route, script), stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+    files, folder = entry["files"], CACHE / f"{name}-{entry['version']}"
+    command = staging("receive", name, entry["version"], files, free=GUEST_FREE_BYTES,
+                      sizes={path: (folder / path).stat().st_size for path in files},
+                      programs=[path for path in files if os.access(folder / path, os.X_OK)])
+    with subprocess.Popen(host.ssh_command(route, command), stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
                           stderr=subprocess.DEVNULL) as child:
         timer = threading.Timer(seconds, child.kill)
         timer.start()
         try:
             with contextlib.suppress(BrokenPipeError):  # the guest needs no more; its status says why
-                with tarfile.open(fileobj=child.stdin, mode="w|") as tar:
-                    for path in files:
-                        tar.add(CACHE / place / path, arcname=path,
-                                filter=lambda info: info.replace(uid=0, gid=0, uname="", gname="", deep=False))
+                for path in files:
+                    with (folder / path).open("rb") as file:
+                        shutil.copyfileobj(file, child.stdin)
             with contextlib.suppress(BrokenPipeError):
                 child.stdin.close()
             return OUTCOMES.get(child.wait(), "failed")
@@ -521,13 +512,7 @@ def hand_over(route, name, entry, seconds):
 
 def retire(route, name, copy):
     """Remove an earlier copy from the guest: only files that still are what was put there, and folders left empty."""
-    place = f"{name}-{copy['version']}"
-    folders = sorted({str(parent) for path in copy["files"] for parent in PurePosixPath(path).parents if str(parent) != "."}, reverse=True)
-    script = f"{ENTER}[ -d {place} ] && [ ! -L {place} ] || exit 0\ncd {place}\n" + "".join(
-        f"if echo '{digest}  {path}' | sha256sum --check --strict --status 2>/dev/null; then rm -f {path}; fi\n"
-        for path, digest in sorted(copy["files"].items())) + "".join(
-        f"rmdir {folder} 2>/dev/null || :\n" for folder in folders) + f"cd ..; rmdir {place} 2>/dev/null || :"
-    return ask_guest(route, script, 1024, 60) is not None
+    return ask_guest(route, staging("retire", name, copy["version"], copy["files"]), 1024, 60) is not None
 
 
 # --- The catalog

@@ -24,6 +24,7 @@ from zoneinfo import ZoneInfo
 
 ROOT = Path(__file__).resolve().parent.parent
 STAGE = ROOT / "workstation/ducklab-tool-stage"
+GUEST_TOOLS = ROOT / "guest/maintenance/ducklab-tools"
 PRIMARY = "31DDDE24DDFAB679F42D7BD2BAA929FF1A7ECACE"
 CLAUDE = "https://downloads.claude.ai/claude-code-releases"
 ASSETS = "https://release-assets.githubusercontent.com/x"
@@ -82,6 +83,10 @@ class StageTest(unittest.TestCase):
         self.stubs, self.home = self.root / "stubs", self.root / "guest"
         self.stubs.mkdir()
         self.home.mkdir()
+        self.libexec = self.root / "libexec"  # the guest's own programs, as installed there
+        self.libexec.mkdir()
+        for program in (ROOT / "bin/ducklab-health", GUEST_TOOLS):
+            shutil.copy(program, self.libexec)
         path = mock.patch.dict(os.environ, PATH=f"{self.stubs}:{os.environ['PATH']}")
         path.start()
         self.addCleanup(path.stop)
@@ -121,7 +126,8 @@ class StageTest(unittest.TestCase):
         (self.root / "answer").write_text(answer)
         self.stub("ssh", f'#!/bin/sh\nfor last; do :; done\necho "$@" >> "{self.root}/ssh.log"\n[ {status} = 0 ] || exit {status}\n'
                          f'case "$last" in *"ducklab-tools installed") cat "{self.root}/answer";; '
-                         f'*) HOME="{self.home}" exec sh -c "$last";; esac\n')
+                         f'*) last=$(printf "%s\\n" "$last" | sed "s|/usr/local/libexec/ducklab/|{self.libexec}/|"); '
+                         f'HOME="{self.home}" exec sh -c "$last";; esac\n')
 
     def gpg(self, primary=PRIMARY, status="GOODSIG", exit_status=0):
         """Answers like gpg. The real one is used by RealGpgTest where it is installed."""
@@ -573,16 +579,126 @@ class HandOverTest(StageTest):
         self.codex("0.180.0")
         self.discover()
         ssh = (self.stubs / "ssh").read_text()
-        # The guest sees the stream end after the first file: its header and one block of content.
-        self.stub("ssh", ssh.replace('exec sh -c "$last"', 'sh -c "head -c 1024 | (cat; cat >/dev/null) | ( $last )"'))
-        for _ in range(3):
+        for size in (0, 5, 7):  # the guest sees the stream end: at once, after the first file, or within the second
+            self.stub("ssh", ssh.replace('exec sh -c "$last"', f'sh -c "head -c {size} | ( $last )"'))
             self.run_it("deliver")
-        self.assertEqual((self.last()[2], self.held()), ("failed", {}), "and what was cut short does not pile up")
+            self.assertEqual((self.last()[2], self.held()), ("failed", {}))
+            self.assertEqual([path.name for path in self.incoming.iterdir()], [".ducklab-tool-stage.lock"], "not even a folder")
         self.stub("ssh", ssh)
-        (self.incoming / ".ducklab-tool-stage.codex").mkdir()  # left by a copy whose guest lost power
-        (self.incoming / ".ducklab-tool-stage.codex/codex").write_text("half")
         self.run_it("deliver")
         self.assertEqual((self.last()[2], len(self.held())), ("handed-over", 3))
+
+    def test_a_copy_stopped_just_before_its_final_name_is_cleared_and_repeated(self):
+        self.codex("0.180.0")
+        self.discover()
+        program = self.libexec / "ducklab-tools"
+        text = program.read_text()
+        self.assertEqual(text.count("os.rename("), 1)
+        program.write_text(text.replace("os.rename(", "os._exit(9) or os.rename("))
+        for _ in range(2):
+            self.run_it("deliver")
+            self.assertEqual((self.last()[2], len(self.held())), ("failed", 3), "one incomplete copy, however often")
+        self.assertFalse((self.incoming / "codex-0.180.0").exists())
+        scratch = next(path for path in self.incoming.iterdir() if path.is_dir())
+        program.write_text(text)
+        (scratch / "mine.txt").write_text("notes")
+        self.run_it("deliver")
+        self.assertEqual(self.last()[2], "collision")
+        self.assertEqual(list(self.held().values()), [b"notes"], "only the verified files are cleared")
+        (scratch / "mine.txt").unlink()
+        shutil.rmtree(scratch)
+        outside = self.sentinel()
+        scratch.symlink_to(outside)
+        self.run_it("deliver")
+        self.assertEqual(self.last()[2], "collision")
+        self.untouched(outside)
+        scratch.unlink()
+        self.run_it("deliver")
+        self.assertEqual((self.last()[2], len(self.held())), ("handed-over", 3))
+
+    CODEX = {"codex": b"codex", "codex-code-mode-host": b"host", "codex-resources/bwrap": b"bwrap"}
+
+    def sentinel(self):
+        """A folder of somebody else's whose files are the very same as a staged version's."""
+        outside = self.root / "outside"
+        shutil.rmtree(outside, ignore_errors=True)
+        for start in ("", "ducklab-tools/codex-0.180.0/", "codex-0.180.0/", "codex-resources/"):
+            for name, data in self.CODEX.items():
+                path = outside / start / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(data)
+                path.chmod(0o755)
+        (outside / "bwrap").write_bytes(b"bwrap")
+        (outside / "bwrap").chmod(0o755)
+        self.before = self.tree(outside)
+        return outside
+
+    @staticmethod
+    def tree(folder):
+        return {str(path.relative_to(folder)): path.read_bytes() if path.is_file() else None for path in folder.rglob("*")}
+
+    def untouched(self, outside):
+        self.assertEqual(self.tree(outside), self.before)
+
+    def lay_link(self, link, outside):
+        """The staged version as it should be, except that LINK leads elsewhere."""
+        shutil.rmtree(self.home / "incoming", ignore_errors=True)
+        (self.home / "incoming").unlink(missing_ok=True)
+        folder = self.incoming / "codex-0.180.0"
+        for name, data in self.CODEX.items():
+            (folder / name).parent.mkdir(parents=True, exist_ok=True)
+            (folder / name).write_bytes(data)
+            (folder / name).chmod(0o755)
+        path = self.home / link
+        shutil.rmtree(path) if path.is_dir() else path.unlink()
+        path.symlink_to(outside / "codex" if path.name == "codex" else outside)
+
+    LINKS = ("incoming", "incoming/ducklab-tools", "incoming/ducklab-tools/codex-0.180.0",
+             "incoming/ducklab-tools/codex-0.180.0/codex-resources", "incoming/ducklab-tools/codex-0.180.0/codex")
+
+    def test_retiring_never_leaves_the_staging_folder_through_a_link(self):
+        copy = dict(version="0.180.0", files={name: sha(data) for name, data in self.CODEX.items()})
+        for link in self.LINKS:
+            with self.subTest(link=link):
+                outside = self.sentinel()
+                self.lay_link(link, outside)
+                gone = self.stage.retire(self.stage.host.settings()["guest_route"], "codex", copy)
+                self.untouched(outside)
+                self.assertTrue((self.home / link).is_symlink())
+                self.assertEqual(gone, link.count("/") > 1, "with the folder itself out of reach it is tried again")
+                if link.endswith("codex-resources"):
+                    self.assertEqual(self.held(), {}, "the stager's own files beside the link are removed")
+
+    def test_the_same_files_behind_a_link_are_not_a_delivered_copy_and_nothing_is_written_there(self):
+        self.codex("0.180.0")
+        self.discover()
+        for link in self.LINKS:
+            with self.subTest(link=link):
+                outside = self.sentinel()
+                self.lay_link(link, outside)
+                self.run_it("deliver")
+                self.assertEqual(self.last()[2], "collision" if link.count("/") > 1 else "failed")
+                self.untouched(outside)
+                self.assertTrue((self.home / link).is_symlink())
+                self.assertEqual(self.status()["candidates"], [])
+        shutil.rmtree(self.home / "incoming")
+        self.incoming.mkdir(parents=True)
+        (self.incoming / ".ducklab-tool-stage.lock").symlink_to(self.root / "made-elsewhere")
+        self.run_it("deliver")
+        self.assertEqual((self.last()[2], (self.root / "made-elsewhere").exists()), ("failed", False))
+
+    def test_retiring_leaves_changed_files_and_an_empty_folder_that_somebody_made(self):
+        copy = dict(version="0.180.0", files={name: sha(data) for name, data in self.CODEX.items()})
+        route = self.stage.host.settings()["guest_route"]
+        folder = self.incoming / "codex-0.180.0"
+        folder.mkdir(parents=True)
+        self.assertTrue(self.stage.retire(route, "codex", copy))
+        self.assertTrue(folder.is_dir())
+        (folder / "codex").write_bytes(b"codex")
+        (folder / "codex-code-mode-host").write_bytes(b"mine")
+        os.mkfifo(folder / "codex-resources")
+        self.assertTrue(self.stage.retire(route, "codex", copy))
+        self.assertEqual({path.name for path in folder.iterdir()}, {"codex-code-mode-host", "codex-resources"})
 
     def test_a_guest_with_little_space_gets_nothing(self):
         self.codex("0.180.0")

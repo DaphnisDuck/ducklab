@@ -134,6 +134,28 @@ class ToolsTest(HealthTest):
         self.assertEqual(self.activate(entry), [("glow", "current", "")])
         self.assertFalse(folder.exists())
 
+    def test_activation_neither_reads_nor_removes_through_a_link_or_removes_a_changed_file(self):
+        text = self.script("glow version 3.2.0")
+        entry = self.stage("glow", "3.2.0", {"glow": text})
+        incoming, outside = self.fixture.home / "incoming", self.fixture.root / "outside"
+        for link in ("ducklab-tools/glow-3.2.0/glow", "ducklab-tools/glow-3.2.0", "ducklab-tools", ""):
+            with self.subTest(link=link):
+                shutil.rmtree(outside, ignore_errors=True)
+                self.install("glow", self.script("glow version 3.1.0"))
+                (incoming / link).rename(outside)
+                (incoming / link).symlink_to(outside)
+                kept = outside if outside.is_file() else next(outside.rglob("glow"))
+                self.assertEqual(self.activate(entry), [("glow", "held", "not-staged")])
+                self.install("glow", text)
+                self.assertEqual(self.activate(entry), [("glow", "current", "")])
+                self.assertEqual(kept.read_text(), text)
+                outside.unlink() if outside.is_file() else None
+                (incoming / link).unlink()
+                self.stage("glow", "3.2.0", {"glow": text})
+        self.stage("glow", "3.2.0", {"glow": "the owner's own"})
+        self.assertEqual(self.activate(entry), [("glow", "current", "")])
+        self.assertEqual((incoming / "ducklab-tools/glow-3.2.0/glow").read_text(), "the owner's own")
+
     def test_what_is_installed_can_be_asked_at_any_time_without_changing_anything(self):
         self.install("go", '#!/bin/sh\n[ "$*" = version ] && echo "go version go1.27.4 linux/amd64"\n')
         self.install("herdr", self.script("", "exit 1"))
