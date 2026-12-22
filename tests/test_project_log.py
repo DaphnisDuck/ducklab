@@ -381,7 +381,9 @@ class SourceEvidenceTest(unittest.TestCase):
         git("checkout", "-q", "work", cwd=self.work)
         (self.work / "staged").write_text("work\n")
         self.commit("work")
-        subprocess.run(["git", "merge", "-q", "side"], cwd=self.work, capture_output=True)
+        with self.assertRaises(subprocess.CalledProcessError):
+            git("merge", "-q", "side", cwd=self.work)
+        self.assertIn("UU staged", output("status", "--porcelain", cwd=self.work))
         self.assertRegex(self.source("start"), r"^HEAD \w+ modified · files \w{40} · index unmerged · ")
 
     def test_the_end_says_whether_the_source_changed_without_touching_the_result(self):
