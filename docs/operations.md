@@ -153,7 +153,7 @@ Removing a historical recovery generation, migration staging or retained base im
 
 ## Guest housekeeping
 
-`ducklab-health` looks for the things that quietly use up a guest: leftover processes, open viewers, disk growth, large caches and old worktrees. It never stops a process or deletes anything. It names a process by PID, short name and working directory, never by its arguments or environment, which can hold credentials.
+`ducklab-health` looks for the things that quietly use up a guest: leftover processes, open viewers, disk growth, large caches and old worktrees. It never stops a process or deletes anything; [`ducklab-maintain`](#removing-worktrees) holds the few actions that do. It names a process by PID, short name and working directory, never by its arguments or environment, which can hold credentials.
 
 ### Parking check
 
@@ -201,18 +201,97 @@ The [optional timer](fresh-guest.md#agent-tooling) runs it hourly at idle priori
 journalctl --user -u ducklab-health.service -p warning --since -1d
 ```
 
-Nothing leaves the guest. The journal can be forwarded later through journald's own tools, but the lines contain project names and worktree paths, so forwarding them needs the owner's authorization.
+The journal stays in the guest; only the [health mail](#health-mail) summary, without names or paths, leaves it. The journal can be forwarded later through journald's own tools, but the lines contain project names and worktree paths, so forwarding them needs the owner's authorization.
 
 ### Worktree inventory
 
-`ducklab-health worktrees [NAME...]` lists every linked worktree with a verdict. `keep` gives its reasons: `uncommitted`, `unmerged`, `in-use`, `locked` or `missing-directory`. `review` means only that the worktree is clean, unused and merged. It is a candidate for [Before removing anything](#before-removing-anything), which also covers what this command cannot see, such as references from handoffs and ignored files. A squash-merged branch shows as `unmerged`.
+`ducklab-health worktrees [NAME...]` lists every linked worktree with a verdict. `keep` gives its reasons: `uncommitted`, `unmerged`, `in-use`, `locked` or `missing-directory`. `review` means only that the worktree is clean, unused and merged. It is a candidate for [Before removing anything](#before-removing-anything), which also covers what this command cannot see. [Removing worktrees](#removing-worktrees) checks more, including ignored files and references. A squash-merged branch shows as `unmerged`.
 
-### Regenerable caches
+### Removing worktrees
 
-Only clear a cache when the report flags it or space is short, and only one that can be rebuilt. The Go build cache has no size limit of its own: it drops entries that have gone unused for several days, so heavy test work can outgrow the disk first. To clear it safely:
+`ducklab-maintain retention` turns the inventory into an exact plan and removes only what an approved plan names:
 
-1. Confirm that no Go build or test is running, in any project: `pgrep -u "$(id -u)" -x 'go|compile|link'` prints nothing, and Build & Test shows no command in progress.
-2. Record the size: `du -sh "$(go env GOCACHE)"`.
-3. Run `go clean -cache`, then record the size again. The next build of each project is slower.
+```sh
+ducklab-maintain retention audit NAME --plan PLAN.json    # reads only; writes a new plan of up to 200 candidates
+sha256sum PLAN.json                                       # after cutting every line a person wants kept
+ducklab-maintain retention remove --plan PLAN.json --sha256 HEX --approval REFERENCE           # dry run
+ducklab-maintain retention remove --plan PLAN.json --sha256 HEX --approval REFERENCE --apply
+```
+
+`audit` gives the first reason it found to keep each item. A candidate passed all of these checks:
+
+- Its exact head is in `main` or `master`, local or `origin`, and isn't tagged.
+- It has no uncommitted, untracked, ignored or hidden (`skip-worktree`, `assume-unchanged`) files, no Git operation in progress, and no commit that only its own reflog still reaches.
+- It isn't locked. No process works in it, has a file in it open, or names it. No unclosed logged run started in it, and no command in `~/.local/bin` links into it.
+- Its directory name appears in no Report, Activity, pilot, recovery or rollout record, or user unit. Its directory and branch names don't say candidate, release, approval, acceptance, evidence, backup or recovery.
+
+`remove` repeats every check for each item right before acting on it, then uses `git worktree remove` without `--force`. Anything that changed is refused and the rest continues. A failed removal stops the run. Branches, tags, Reports, sessions and recovery material are never touched. The only other kind of item is a finished run's abandoned private Go cache under `projects/NAME/gocache/`. Each step is recorded in `~/.local/state/ducklab/maintenance/receipts.jsonl`. To undo a removal, run `git worktree add PATH BRANCH`; for a detached one, use the head from the receipt.
+
+Some things need a person before approval, because the tool can't see them:
+
+- **Provenance**: whether the assignment is closed, and whether someone means to resume a session there.
+- **References elsewhere**: handoffs, issues, PRs and records outside this guest, and copies of recovery trees, whose contents it doesn't read.
+- **The approval itself**: `--approval` records a Report ID or issue, but the tool can't confirm who approved it. Approve the digest, not just the list. If a Report lists the plan's items, it must also quote the plan's SHA-256, and its ID must be the `--approval` reference. Otherwise its mention keeps them.
+
+To protect a worktree whatever happens, use Git's own `git worktree lock --reason WHY PATH`. Both commands start no further item after `--max-seconds` (default 600). An item `audit` didn't reach is kept.
+
+### Go build cache
+
+Go's shared build cache has no size limit of its own. `ducklab-maintain gocache` measures it and says what is due:
+
+| Size | What happens |
+| --- | --- |
+| Below 20 GiB | Nothing. |
+| 20 GiB to exactly 30 GiB | Eligible, but only at a verified parking point: `ducklab-maintain gocache --apply --at-parking NAME`. |
+| Above 30 GiB | Required. `--apply`, as the timer runs it, cleans as soon as Go is idle. |
+| Above 40 GiB | Also a `gocache-limit` warning, even if it is cleaned at once. Find out what grows it. |
+
+It runs `go clean -cache` on `~/.cache/go-build` and nothing else, and only after Go itself has confirmed that path as its cache. Modules, toolchains and the fuzz cache stay. It is deferred, never forced, in any of these cases:
+
+- Any project has an active or [unclosed run](build-and-test.md#interrupted-and-unclosed-runs).
+- Any Go build, test or test binary is running, however it was started.
+- A logged run holds `~/.local/state/ducklab/gocache.lock`.
+- The parking check of the project named by `--at-parking` is blocked.
+
+Logged runs share that lock and never wait for each other. A run that starts during a clean waits for it to finish, at most about five minutes. A standalone `go` command doesn't take the lock: one started in the middle of a clean can fail, and then just needs repeating.
+
+Don't run `gocache` through `ducklab-project log`, because it would defer to its own run. With `--apply`, each result goes to `~/.local/state/ducklab/maintenance/gocache.jsonl` (the newest 500) with its action, reason and sizes. Without `--apply` it only reports.
+
+The hourly timer is [installed separately](fresh-guest.md#agent-tooling). To stop it: `systemctl --user disable --now ducklab-maintain.timer`.
+
+### Other caches
 
 Leave the module cache (`go clean -modcache`) alone unless the owner agrees, because an offline guest may be unable to download it again. Other directories under `~/.cache` belong to the assignment that made them: check ownership, then remove that one directory. Never clear `~/.cache` as a whole. Prefer `--isolated-gocache` for one-off clean builds, since the launcher removes that cache itself.
+
+### Health mail
+
+The guest can't send mail, and its egress stays that way. Instead, `ducklab-health-mail` on the owner workstation runs `ducklab-maintain summary` in the guest over the existing SSH alias. The summary is one JSON document of fixed condition names and whole numbers. The helper refuses anything else, and takes the message wording from its own list. No process, path, project, run or repository content is in the summary or the mail.
+
+A condition is journalled at every check and mailed once, when it is new. It counts as new again only after a day's absence. If the relay refuses a message, the next check tries again. A healthy guest sends nothing. Three failed checks in a row are a condition too (`guest-unreachable`).
+
+Install on the workstation, with the owner's approval, after the guest has the matching `ducklab-maintain`. `SENDMAIL` is the absolute path of the relay's sendmail-compatible command, which must accept `-i -t` and set the sender itself. The address goes only in this private file:
+
+```sh
+install -m 0755 bin/ducklab-health-mail ~/.local/bin/
+install -d -m 0700 ~/.config/ducklab
+(umask 077; cat > ~/.config/ducklab/health-mail.json) <<'JSON'
+{"schema": "ducklab.health-mail.v1", "ssh_alias": "ducklab", "to": "OWNER_ADDRESS", "sendmail": "SENDMAIL"}
+JSON
+```
+
+Then verify real delivery once, by hand, before enabling anything. The first command sends one labelled test message through a transient unit, without contacting the guest. Exit 0 means only that the relay accepted it, so confirm that it arrived. The second runs one real check, which mails only if there is a condition:
+
+```sh
+systemd-run --user --wait --pipe --collect ~/.local/bin/ducklab-health-mail test
+systemd-run --user --wait --pipe --collect ~/.local/bin/ducklab-health-mail check
+```
+
+Enable the hourly check, and read its results:
+
+```sh
+install -D -m 0644 -t ~/.config/systemd/user workstation/systemd/ducklab-health-mail.service workstation/systemd/ducklab-health-mail.timer
+systemctl --user daemon-reload && systemctl --user enable --now ducklab-health-mail.timer
+journalctl --user -u ducklab-health-mail.service -n 20 -o cat
+```
+
+To undo: `systemctl --user disable --now ducklab-health-mail.timer`, then remove the two units, the command, the settings file and `~/.local/state/ducklab/health-mail/`.

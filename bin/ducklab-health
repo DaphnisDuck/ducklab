@@ -155,12 +155,12 @@ def cpu_totals():
     return sum(values), values[3] + values[4]
 
 
-def git(path, *arguments):
+def git(path, *arguments, timeout=60):
     """Git without inherited GIT_* state, optional locks or a filesystem monitor, so reading changes nothing."""
     env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
     env.update(GIT_OPTIONAL_LOCKS="0", LC_ALL="C")
     return subprocess.run(["git", "-C", str(path), "-c", "core.fsmonitor=false", *arguments], env=env,
-                          stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
+                          stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout)
 
 
 def checkout(name):
@@ -187,6 +187,17 @@ def linked_worktrees(repo):
         if "worktree" in fields:
             entries.append(fields)
     return entries[1:]
+
+
+def mainlines(repo):
+    """The refs that preserve merged work."""
+    return [ref for ref in ("refs/heads/main", "refs/remotes/origin/main", "refs/heads/master",
+                            "refs/remotes/origin/master")
+            if git(repo, "rev-parse", "--verify", "--quiet", ref).returncode == 0]
+
+
+def merged(repo, head, mains):
+    return any(git(repo, "merge-base", "--is-ancestor", head, ref).returncode == 0 for ref in mains)
 
 
 def within(process, roots):
@@ -296,9 +307,7 @@ def worktrees(output, names):
     table = processes()
     for name in names or projects():
         repo = checkout(name)
-        mains = [ref for ref in ("refs/heads/main", "refs/remotes/origin/main", "refs/heads/master",
-                                 "refs/remotes/origin/master")
-                 if git(repo, "rev-parse", "--verify", "--quiet", ref).returncode == 0]
+        mains = mainlines(repo)
         for entry in linked_worktrees(repo):
             path, head = Path(entry["worktree"]), entry.get("HEAD", "")
             reasons, days = [], "unknown"
@@ -315,7 +324,7 @@ def worktrees(output, names):
                 users = [str(process.pid) for process in table.values() if within(process, [path])]
                 if users:
                     reasons.append("in-use:" + "+".join(users))
-            if not any(git(repo, "merge-base", "--is-ancestor", head, ref).returncode == 0 for ref in mains):
+            if not merged(repo, head, mains):
                 reasons.append("unmerged")
             committed = git(repo, "show", "-s", "--format=%ct", head)
             if committed.returncode == 0 and committed.stdout.strip():

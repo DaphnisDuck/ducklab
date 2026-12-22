@@ -1,0 +1,198 @@
+#!/usr/bin/env python3
+"""Mail the owner when Ducklab's guest needs attention. Runs on the owner workstation, never in the guest.
+
+`check` pulls one structured health summary over the existing SSH alias, accepts only the condition names and
+numbers listed here, prints them (the journal keeps them under systemd), and mails a condition once, when it is
+new, through the workstation's own sendmail-compatible relay. `test` sends one test message.
+Guide: docs/operations.md, Health mail.
+"""
+
+import argparse
+from email.utils import formatdate
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import subprocess
+import sys
+import threading
+import time
+
+HOME = Path.home()
+CONFIG = HOME / ".config/ducklab/health-mail.json"
+STATE = HOME / ".local/state/ducklab/health-mail"
+CONFIG_SCHEMA, SUMMARY_SCHEMA = "ducklab.health-mail.v1", "ducklab.health-summary.v1"
+# The whole vocabulary. Message text comes from here, never from the guest.
+UNREACHABLE = "guest-unreachable"
+MEANING = {
+    "disk-high": "percent of the guest disk is used",
+    "disk-growth": "GiB of disk growth within about a day",
+    "cache-large": "large caches other than Go's",
+    "orphan-processes": "processes left without a parent",
+    "busy-processes": "processes busy for over an hour",
+    "unclosed-runs": "logged runs ended without a result and need adjudication",
+    "health-stale": "hours since the health timer last recorded",
+    "go-cache-limit": "GiB in the Go build cache within the last day, above the 40 GiB limit, even if since cleaned",
+    "go-cache-uncleaned": "GiB in the Go build cache, and cleaning it failed or keeps being deferred",
+    UNREACHABLE: "checks in a row could not get a valid summary from the guest",
+}
+ALIAS = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
+ADDRESS = re.compile(r"[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9.-]+")
+UTC = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ")
+SUMMARY_BYTES, SUMMARY_SECONDS, RELAY_SECONDS = 16 * 1024, 300, 60
+FAILED_CHECKS = 3      # a guest that is briefly down or busy is not news
+FORGET = 24 * 3600     # a condition gone for this long is new when it returns
+
+
+def say(level, text):
+    try:
+        stream = os.fstat(sys.stdout.fileno())
+        journal = os.environ.get("JOURNAL_STREAM") == f"{stream.st_dev}:{stream.st_ino}"
+    except OSError:
+        journal = False
+    print(({"WARN": "<4>", "INFO": "<6>"}[level] if journal else "") + f"{level} {text}", flush=True)
+
+
+def settings():
+    """The owner's private settings, exactly the four expected ones. Errors never quote a value."""
+    with open(os.open(CONFIG, os.O_RDONLY | os.O_NOFOLLOW), "rb") as file:
+        status = os.fstat(file.fileno())
+        if not stat.S_ISREG(status.st_mode) or status.st_uid != os.getuid() or status.st_mode & 0o077:
+            raise ValueError(f"{CONFIG.name} must be your own regular file with mode 0600")
+        try:
+            document = json.loads(file.read(16 * 1024))
+        except ValueError:
+            raise ValueError(f"{CONFIG.name} is not valid JSON") from None
+    if not isinstance(document, dict) or set(document) != {"schema", "ssh_alias", "to", "sendmail"} \
+            or document["schema"] != CONFIG_SCHEMA or not all(isinstance(value, str) for value in document.values()):
+        raise ValueError(f"{CONFIG.name} must be a {CONFIG_SCHEMA} document with ssh_alias, to and sendmail")
+    if not ALIAS.fullmatch(document["ssh_alias"]):
+        raise ValueError("ssh_alias must name an existing SSH alias")
+    if not ADDRESS.fullmatch(document["to"]):
+        raise ValueError("to must be one plain email address")
+    if not os.path.isabs(document["sendmail"]) or not os.access(document["sendmail"], os.X_OK):
+        raise ValueError("sendmail must be the absolute path of the relay's sendmail-compatible command")
+    return document
+
+
+def pull(alias):
+    """The guest's conditions as {name: number}, or None for anything but one valid summary."""
+    command = ["ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "--", alias,
+               'exec "$HOME/.local/bin/ducklab-maintain" summary']
+    with subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as child:
+        timer = threading.Timer(SUMMARY_SECONDS, child.kill)
+        timer.start()
+        try:
+            data = child.stdout.read(SUMMARY_BYTES + 1)
+            if len(data) > SUMMARY_BYTES:
+                child.kill()
+            status = child.wait()
+        finally:
+            timer.cancel()
+    try:
+        document = json.loads(data) if status == 0 else None
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(document, dict) or set(document) != {"schema", "captured_at", "conditions"} \
+            or document["schema"] != SUMMARY_SCHEMA or not isinstance(document["captured_at"], str) \
+            or not UTC.fullmatch(document["captured_at"]) or not isinstance(document["conditions"], dict):
+        return None
+    for name, value in document["conditions"].items():
+        if name not in MEANING or name == UNREACHABLE or type(value) is not int or not 0 <= value <= 10 ** 6:
+            return None
+    return document["conditions"]
+
+
+def load_state():
+    """What was seen and mailed before. Unusable state starts over, at worst repeating one message."""
+    try:
+        state = json.loads((STATE / "state.json").read_text())
+        rows = {name: dict(seen=float(row["seen"]), mailed=bool(row["mailed"]))
+                for name, row in state["conditions"].items() if name in MEANING}
+        return dict(failures=int(state["failures"]), conditions=rows)
+    except FileNotFoundError:
+        pass
+    except (ValueError, KeyError, TypeError, AttributeError):
+        say("WARN", "state unusable; starting over")
+    return dict(failures=0, conditions={})
+
+
+def save_state(state):
+    temporary = STATE / "state.tmp"
+    temporary.write_text(json.dumps(state))
+    temporary.replace(STATE / "state.json")
+
+
+def send(config, subject, lines):
+    """Hand one message to the relay. The recipient goes in the header, not in arguments other users can list."""
+    message = "\n".join([f"To: {config['to']}", f"Subject: {subject}", f"Date: {formatdate(localtime=False)}",
+                         "Auto-Submitted: auto-generated", "MIME-Version: 1.0",
+                         "Content-Type: text/plain; charset=us-ascii", "", *lines, ""])
+    try:
+        # Its output could repeat the address, so only its status is reported.
+        status = subprocess.run([config["sendmail"], "-i", "-t"], input=message.encode("ascii"), timeout=RELAY_SECONDS,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode
+    except (OSError, subprocess.TimeoutExpired) as error:
+        status = type(error).__name__
+    say("WARN" if status else "INFO", f"mail {f'not accepted by the relay ({status})' if status else 'accepted by the relay'}")
+    return not status
+
+
+def check(config):
+    STATE.mkdir(parents=True, exist_ok=True)
+    with (STATE / "lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        state, now = load_state(), time.time()
+        rows, pulled = state["conditions"], pull(config["ssh_alias"])
+        if pulled is None:
+            state["failures"] += 1
+            say("WARN", f"summary unavailable or invalid, {state['failures']} in a row")
+            present = {UNREACHABLE: state["failures"]} if state["failures"] >= FAILED_CHECKS else {}
+        else:
+            state["failures"], present = 0, pulled
+            for name in [name for name, row in rows.items() if name not in present and now - row["seen"] > FORGET]:
+                del rows[name]
+        for name, value in present.items():
+            rows.setdefault(name, dict(mailed=False))["seen"] = now
+            say("WARN", f"condition={name} value={value} {'known' if rows[name]['mailed'] else 'new'}")
+        if pulled == {}:
+            say("INFO", "no conditions")
+        new, sent = [name for name in present if not rows[name]["mailed"]], True
+        if new:
+            def listed(names):
+                return [f"- {name} ({present[name]}): {MEANING[name]}" for name in names]
+            known = [name for name in present if name not in new]
+            sent = send(config, f"Ducklab health: {len(new)} new condition{'s' * (len(new) > 1)}", [
+                "New:", *listed(new), *(["", "Already reported and still present:", *listed(known)] if known else []),
+                "", "Details stay in the guest: ducklab-health report, ducklab-maintain gocache.",
+                "Guide: docs/operations.md, Guest housekeeping. You get one message per condition while it lasts."])
+            for name in new:
+                rows[name]["mailed"] = sent  # an unsent condition stays new, so the next check retries it
+        save_state(state)
+    return 0 if sent and pulled is not None else 1
+
+
+def main():
+    os.umask(0o077)
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("action", choices=("check", "test"))
+    action, config = parser.parse_args().action, settings()
+    if action == "test":
+        return 0 if send(config, "Ducklab health: test message",
+                         ["This is a test message from ducklab-health-mail. Nothing is wrong."]) else 1
+    return check(config)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(130)
+    except BlockingIOError:
+        print("Ducklab: another check is running", file=sys.stderr)
+        sys.exit(1)
+    except (ValueError, OSError) as error:
+        print(f"Ducklab: {error}", file=sys.stderr)
+        sys.exit(2)

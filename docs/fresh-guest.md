@@ -293,13 +293,20 @@ Optional, for the interactive project views:
 
 - **Herdr.** `herdr` in `~/.local/bin`, then `herdr integration install claude` and `herdr integration install codex`.
 - **Glow.** `glow` in `~/.local/bin` renders reports and agent messages; without it, or without the agent-output style `~/.local/share/ducklab/agent-output-glow.json` (not in this repository), output stays plain.
-- **Project viewers.** `install -m 0755 bin/ducklab-project bin/ducklab-agent-output bin/ducklab-health ~/.local/bin/`. They need `python3`, `tzdata` and `git`; the launcher views also need Herdr, and each project must be a primary checkout at `~/NAME`.
+- **Project viewers.** `install -m 0755 bin/ducklab-project bin/ducklab-agent-output bin/ducklab-health bin/ducklab-maintain ~/.local/bin/`. They need `python3`, `tzdata` and `git`; the launcher views also need Herdr, and each project must be a primary checkout at `~/NAME`.
 - **Health timer.** An hourly read-only report in the user journal ([Guest housekeeping](operations.md#guest-housekeeping)), after the project viewers:
 
   ```sh
   install -D -m 0644 -t ~/.config/systemd/user guest/systemd/ducklab-health.service guest/systemd/ducklab-health.timer
   systemctl --user daemon-reload && systemctl --user enable --now ducklab-health.timer
   systemctl --user start ducklab-health.service && journalctl --user -u ducklab-health.service -n 20 -o cat
+  ```
+- **Maintenance timer.** Hourly [Go build cache](operations.md#go-build-cache) maintenance. Look at a run without `--apply` first; `disable --now` undoes it:
+
+  ```sh
+  ducklab-maintain gocache
+  install -D -m 0644 -t ~/.config/systemd/user guest/systemd/ducklab-maintain.service guest/systemd/ducklab-maintain.timer
+  systemctl --user daemon-reload && systemctl --user enable --now ducklab-maintain.timer
   ```
 
 ## GitHub path

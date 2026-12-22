@@ -1,9 +1,11 @@
 """Black-box tests for `ducklab-project log` in a throwaway HOME with real Git checkouts."""
 
+import fcntl
 import os
 from pathlib import Path
 import shlex
 import shutil
+import signal
 import subprocess
 import tempfile
 import unittest
@@ -152,6 +154,55 @@ class ChildExitTest(unittest.TestCase):
         result = self.fixture.log(self.fixture.worktree, command=("true",))
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("PASS · exit 0 ·", result.stdout)
+
+    def test_a_file_the_kernel_cannot_execute_is_126_and_closes_the_run(self):
+        script = self.fixture.root / "no-shebang"
+        script.write_text("echo never\n")
+        script.chmod(0o755)
+        result = self.fixture.log(self.fixture.worktree, command=(str(script),))
+        self.assertEqual(result.returncode, 126, result.stderr)
+        self.assertIn(f"Could not execute: {script}", result.stdout)
+        self.assertIn("FAIL · exit 126 ·", result.stdout)
+        self.assertEqual(list((self.fixture.home / ".local/state/ducklab/projects" / PROJECT / "open-runs").iterdir()), [])
+
+
+class GoCacheLockTest(unittest.TestCase):
+    """A logged run shares the Go cache lock, so an exclusive cleanup never starts or continues under it."""
+
+    def setUp(self):
+        self.fixture = Fixture()
+        self.addCleanup(self.fixture.cleanup)
+        self.lock = self.fixture.home / ".local/state/ducklab/gocache.lock"
+
+    def test_a_run_holds_the_lock_shared_so_runs_overlap_but_cleanup_cannot(self):
+        command = ("sh", "-c", 'flock -n -s "$LOCK" true && echo shared-ok; flock -n -x "$LOCK" true || echo cleanup-kept-out')
+        self.fixture.env["LOCK"] = str(self.lock)
+        result = self.fixture.log(self.fixture.worktree, command=command)
+        self.assertIn("\nshared-ok\ncleanup-kept-out\n", result.stdout)
+        with self.lock.open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)  # released with the run
+
+    def test_a_run_waits_for_a_cleanup_and_can_be_interrupted_while_it_waits(self):
+        self.lock.parent.mkdir(parents=True)
+        argv = [str(LAUNCHER), "--project", PROJECT, "log", "#1", "writer", "--", "touch", str(self.fixture.probe)]
+        for interrupt in (False, True):
+            with self.subTest(interrupt=interrupt), self.lock.open("a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                process = subprocess.Popen(argv, cwd=self.fixture.worktree, env=self.fixture.env,
+                                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+                self.addCleanup(process.stdout.close)
+                self.addCleanup(process.kill)
+                while "WAITING" not in (line := process.stdout.readline()):
+                    self.assertTrue(line, "the run never said it was waiting")
+                self.assertFalse(self.fixture.probe.exists())
+                if interrupt:
+                    process.send_signal(signal.SIGTERM)
+                else:
+                    fcntl.flock(lock, fcntl.LOCK_UN)
+                output, _ = process.communicate(timeout=15)
+                self.assertEqual(process.returncode, 143 if interrupt else 0, output)
+                self.assertEqual(self.fixture.probe.exists(), not interrupt)
+                self.fixture.probe.unlink(missing_ok=True)
 
 
 class ImplicitProjectDirectoryTest(unittest.TestCase):

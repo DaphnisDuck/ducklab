@@ -56,7 +56,7 @@ These variables would point the command's Git at a different repository or a dif
 
 ## Child environment and exit status
 
-The command inherits the launcher's environment, which is your environment plus the launcher's additions to `PATH` and its proxy defaults. Its standard output and standard error are merged into one stream. The launcher exits with the command's status: 127 if the command is not found, 126 if it can't be executed, and 128 + N if signal N killed it or [interrupted the launcher](#interrupted-and-unclosed-runs). The final marker line is `PASS · exit 0` or `FAIL · exit STATUS`.
+The command inherits the launcher's environment, which is your environment plus the launcher's additions to `PATH` and its proxy defaults. Its standard output and standard error are merged into one stream. The launcher exits with the command's status: 127 if the command is not found, 126 if it can't be executed (no permission, or not an executable format), and 128 + N if signal N killed it or [interrupted the launcher](#interrupted-and-unclosed-runs). The final marker line is `PASS · exit 0` or `FAIL · exit STATUS`.
 
 ## Processes that outlive the command
 
@@ -107,6 +107,8 @@ By default, logged commands use whatever Go build cache they would normally use.
 
 Use it when a result must not depend on earlier builds, such as when checking a clean build or test run. The shared cache is neither read nor changed.
 
+Every logged run also shares a lock that keeps [Go build cache maintenance](operations.md#go-build-cache) from cleaning the shared cache under it. If a clean is already in progress, the run prints `WAITING for a Go build cache cleanup to finish` and starts right after it.
+
 The cache reaches only processes that inherit the environment. A child that builds its own environment from scratch, such as with `env -i`, falls back to its own default cache. A child that sets `GOCACHE` itself also uses that value instead.
 
 ### Cleanup scope
@@ -116,11 +118,7 @@ The launcher removes the private cache when the command finishes, whether the co
 - If the launcher itself is killed, for example with `SIGKILL`, its directory stays behind.
 - A background process that outlives the command can still write to the directory while it is being removed, or recreate files in it after the removal.
 
-When no isolated run is active, any directory left under `gocache/` is safe to delete:
-
-```sh
-rm -rf ~/.local/state/ducklab/projects/example/gocache/*
-```
+`ducklab-maintain retention audit` lists what an ended run left under `gocache/`, and an [approved plan](operations.md#removing-worktrees) removes it.
 
 ## Tests
 

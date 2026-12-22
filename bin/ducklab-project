@@ -411,6 +411,23 @@ def follow_output(child, interrupts, emit):
     return status, finish, closed
 
 
+def share_gocache(lock, interrupts, marker):
+    """Hold the Go cache lock shared, so `ducklab-maintain gocache` cannot clean the cache under this run.
+
+    Runs never wait for each other. A cleanup already in progress is short and bounded; a stopping signal
+    ends the wait, and the command is then not started.
+    """
+    waiting = False
+    while not interrupts.signal:
+        try:
+            return fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            if not waiting:
+                marker("WAITING for a Go build cache cleanup to finish")
+            waiting = True
+            time.sleep(0.1)
+
+
 def run_build(issue, actor, command, *, scratch=False, isolated_gocache=False):
     cwd = execution_directory(scratch)
     identifier = uuid.uuid4().hex[:12]
@@ -429,6 +446,7 @@ def run_build(issue, actor, command, *, scratch=False, isolated_gocache=False):
         append(BUILD, f"  {prefix} | ".encode() + line.rstrip(b"\n") + b"\n")
         echo(line)
 
+    gocache_lock = (STATE / "gocache.lock").open("a")  # released when this returns; the command does not inherit it
     # Present from before the command starts until its result is recorded: a launcher that is killed
     # leaves it behind, and the parking check refuses until the run is adjudicated.
     opened = DATA / "open-runs" / f"{identifier}.json"
@@ -451,6 +469,7 @@ def run_build(issue, actor, command, *, scratch=False, isolated_gocache=False):
         if gocache:
             marker(f"GOCACHE {shlex.quote(str(gocache))} (isolated, fresh, removed after the run)")
         marker(f"$ {shlex.join(command)}")
+        share_gocache(gocache_lock, interrupts, marker)
         try:
             if not interrupts.signal:
                 child = subprocess.Popen(command, cwd=cwd, env=environment,
@@ -458,7 +477,7 @@ def run_build(issue, actor, command, *, scratch=False, isolated_gocache=False):
         except FileNotFoundError:
             marker(f"Command not found: {command[0]}")
             status = 127
-        except PermissionError:
+        except OSError:  # no permission, or not a format the kernel can execute
             marker(f"Could not execute: {command[0]}")
             status = 126
         if child:
