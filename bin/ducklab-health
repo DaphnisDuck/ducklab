@@ -258,7 +258,7 @@ def report_disk(output, record):
         temporary.replace(SAMPLES)
 
 
-def report(output, interval, record):
+def report(output, interval, record, sizes):
     total, idle = cpu_totals()
     before, began = processes(), time.monotonic()
     time.sleep(interval)
@@ -279,7 +279,6 @@ def report(output, interval, record):
         return dict(cpu=f"{cpu(process):.0f}%", age=f"{age(process) / 3600:.1f}h")
 
     report_disk(output, record)
-    sizes = cache_sizes()
     if sizes is None:
         output("WARN", "cache", total="unknown", note="du exceeded 180s")
     else:
@@ -487,7 +486,7 @@ def main():
     if args.action == "report":
         if not 0 < args.interval <= 60:
             raise ValueError("--interval takes up to 60 seconds")
-        report(output, args.interval, args.record)
+        report(output, args.interval, args.record, cache_sizes())
     elif args.action == "worktrees":
         worktrees(output, args.project)
     else:

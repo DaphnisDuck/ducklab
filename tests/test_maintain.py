@@ -3,6 +3,7 @@
 import fcntl
 import hashlib
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -29,7 +30,8 @@ class MaintainTest(HealthTest):
         (self.cache / "README").write_text("This directory holds cached build artifacts from the Go build system.\n")
         self.go_env(self.cache)
         # Reports a chosen size without a cache of that size; `go clean` drops it to 1 GiB.
-        self.stub("du", f'[ "$*" = "-sxk -- {self.cache}" ] && exec cat "{self.stubs}/size"\nexec /usr/bin/du "$@"')
+        self.stub("du", f'[ "$*" = "-sxk -- {self.cache}" ] && exec cat "{self.stubs}/size"\n/usr/bin/du "$@"\n'
+                        f'case "$*" in *--max-depth=1*) printf "%s\\t{self.cache}\\n" "$(cut -f1 "{self.stubs}/size")" ;; esac')
         self.size(0)
 
     def stub(self, name, script, folder=None):
@@ -184,6 +186,24 @@ class GoCacheTest(MaintainTest):
         row, _ = self.gocache("--apply")
         self.assertEqual((row["action"], row["after"], row["delta"]), ("cleaned", "unknown", "unknown"))
 
+    def test_a_full_disk_cannot_hide_the_warning_or_the_result(self):
+        for expected in ("deferred", "cleaned"):
+            with self.subTest(expected=expected):
+                self.size(41 * GIB_KIB)
+                run = self.open_run() if expected == "deferred" else None
+                (self.state / "maintenance").mkdir(exist_ok=True)
+                (self.state / "maintenance/gocache.tmp").symlink_to("/dev/full")
+                result = self.maintain("gocache", "--apply", "--json")
+                self.assertEqual(result.returncode, 2, "a lost record is a failure of its own")
+                self.assertEqual([(row["level"], row["kind"], row.get("action")) for row in self.rows(result)][:2],
+                                 [("WARN", "gocache-limit", None),
+                                  ("WARN" if run else "INFO", "gocache", expected)], result.stderr)
+                self.assertEqual(self.rows(result, "gocache-record")[0]["error"], "ENOSPC")
+                self.assertFalse((self.state / "maintenance/gocache.jsonl").exists())
+                self.assertEqual(len(self.cleans()), expected == "cleaned")
+                if run:
+                    run.unlink()
+
     @unittest.skipUnless(shutil.which("go"), "no Go toolchain on PATH")
     def test_the_real_go_command_accepts_the_same_calls(self):
         stub = self.fixture.home / ".local/bin/go"
@@ -268,6 +288,88 @@ class RetentionTest(MaintainTest):
             "recovery-copy": "protected-name", "candidate-2": "protected-name", "tagged": "tagged",
             "operation": "git-operation", "linked": "linked-command"})
         self.assertEqual([name for name, row in rows.items() if row["verdict"] == "candidate"], ["sample-work"])
+
+    def test_a_name_is_found_behind_escapes_and_markup(self):
+        activity = self.state / "projects" / PROJECT / "activity.jsonl"
+        report = self.reports / "0123456789ab.md"
+        name = "sample-work"
+        texts = {activity: [json.dumps(dict(message=text)) for text in (
+                     f"keep \u201c{name}\u201d", f"keep\u2014{name}\u2014", f"keep\u00a0{name}", f"\x1b[31m{name}\x1b[0m",
+                     json.dumps(f"\u201c{name}\u201d"), "keep sample\u2011work, or sample-work\u2011now")],
+                 report: [f"file:///x%2F{name}", f"%252F{name}%20", "sample%2Dwork", f"_{name}_", f"__{name}__",
+                          f"**{name}**", f"~~{name}~~", f"`{name}`", f"[{name}](x)", f"--{name}--", f"main..{name}",
+                          f"{name}.Then stop", f"\\_{name}\\_", f"\u201c{name}\u201d", f"&#8220;{name}&#8221;"]}
+        for path, lines in texts.items():
+            for line in lines:
+                with self.subTest(line=line):
+                    path.write_text(line + "\n")
+                    self.assertTrue(self.audit()["sample-work"]["reasons"].startswith("cited:"), line)
+            path.unlink()
+        report.write_text("sample-workshop, resample-work2 and sample are other names\n")
+        self.assertEqual(self.audit()["sample-work"]["verdict"], "candidate")
+
+    def test_the_release_evidence_store_keeps_what_it_names_at_audit_and_at_the_recheck(self):
+        self.planned()
+        store = self.state / "projects" / PROJECT / "release-evidence/v1/acceptance"
+        store.mkdir(parents=True)
+        for change in (lambda: (store / "SHA256SUMS").write_text("0  worktrees/sample-work/out\n"),
+                       lambda: (store / "sample-work").mkdir(),
+                       lambda: (store / "latest").symlink_to("/x/sample-work")):
+            change()
+            self.assertEqual(self.audit()["sample-work"]["reasons"], "cited:evidence")
+            result = self.remove("--apply")
+            self.assertEqual(self.outcomes(result), {"sample-work": "refused"})
+            self.assertEqual(self.rows(result, "retention")[0]["reasons"], "cited:evidence")
+            for path in store.iterdir():
+                path.rmdir() if path.is_dir() and not path.is_symlink() else path.unlink()
+
+    def test_a_record_that_cannot_be_searched_keeps_everything(self):
+        self.planned()
+        store = self.state / "projects" / PROJECT / "release-evidence"
+        (store / "closed").mkdir(parents=True)
+        large = store / "large"
+        recovery = self.state / "recovery/closed"
+        recovery.mkdir(parents=True)
+        for make, undo in ((lambda: (store / "closed").chmod(0), lambda: (store / "closed").chmod(0o700)),
+                           (lambda: recovery.chmod(0), lambda: recovery.chmod(0o700)),
+                           (lambda: (large.touch(), os.truncate(large, 2 ** 30)), large.unlink),
+                           (lambda: (large.write_text("x"), large.chmod(0)), large.unlink),
+                           (lambda: large.symlink_to(self.fixture.scratch), large.unlink)):
+            make()
+            try:
+                result = self.maintain("retention", "audit", "--totals", "--json")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                unsearched, = self.rows(result, "retention-unsearched")
+                self.assertEqual((unsearched["level"], unsearched["records"]), ("WARN", 1))
+                self.assertNotIn("closed", result.stdout)
+                self.assertEqual(self.audit()["sample-work"]["reasons"], "unsearched-record")
+                self.assertEqual(self.outcomes(self.remove("--apply")), {"sample-work": "refused"})
+            finally:
+                undo()
+        self.assertEqual(self.audit()["sample-work"]["verdict"], "candidate")
+
+    def test_worktree_private_git_state_is_kept_unless_provably_disposable(self):
+        folder = self.fixture.repo / ".git/worktrees/sample-work"
+        head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=self.fixture.repo, capture_output=True, text=True).stdout
+        lost = subprocess.run(["git", "commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "lost"], cwd=self.fixture.repo,
+                              env=dict(self.fixture.env, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.invalid",
+                                       GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@example.invalid"),
+                              capture_output=True, text=True, check=True).stdout.strip()
+        original = (folder / "ORIG_HEAD").read_text() if (folder / "ORIG_HEAD").exists() else None
+        for name, content, reason in (
+                ("config.worktree", "[core]\n", "own-git-state"), ("info", None, "own-git-state"),
+                ("MERGE_MSG", "draft", "own-git-state"), ("unheard-of", "x", "own-git-state"),
+                ("ORIG_HEAD", head, ""), ("ORIG_HEAD", lost + "\n", "unique-commits"),
+                ("ORIG_HEAD", "garbled", "own-git-state"),
+                ("FETCH_HEAD", f"{head.strip()}\t\tbranch 'main' of /x\n", ""), ("FETCH_HEAD", "", ""),
+                ("FETCH_HEAD", f"{head.strip()}\t\tx\n{lost}\tnot-for-merge\tx\n", "unique-commits")):
+            with self.subTest(name=name, content=content):
+                path = folder / name
+                path.mkdir() if content is None else path.write_text(content)
+                self.assertEqual(self.audit()["sample-work"]["reasons"], reason)
+                path.rmdir() if content is None else path.unlink()
+        if original:
+            (folder / "ORIG_HEAD").write_text(original)
 
     def test_an_unreadable_process_keeps_everything(self):
         self.proc.add(400, 60, "claude")
@@ -424,6 +526,15 @@ class SummaryTest(MaintainTest):
         conditions = self.summary()[1]
         self.assertEqual(conditions["go-cache-limit"], 41)
         self.assertNotIn("go-cache-uncleaned", conditions)
+
+    def test_a_cache_over_the_limit_now_is_a_condition_without_any_record(self):
+        for kib, expected in ((40 * GIB_KIB, None), (40 * GIB_KIB + 1, 41)):
+            self.size(kib)
+            self.assertEqual(self.summary()[1].get("go-cache-limit"), expected)
+        records = self.state / "maintenance/gocache.jsonl"
+        records.parent.mkdir()
+        records.write_text("{torn\n")
+        self.assertEqual(self.summary()[1]["go-cache-limit"], 41)
 
     def test_a_due_clean_that_keeps_not_happening_is_a_condition(self):
         self.size(31 * GIB_KIB)

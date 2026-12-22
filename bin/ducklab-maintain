@@ -9,6 +9,7 @@ Guide: docs/operations.md, Guest housekeeping.
 import argparse
 from collections import Counter, namedtuple
 from concurrent.futures import ThreadPoolExecutor
+import errno
 import fcntl
 import hashlib
 from importlib.machinery import SourceFileLoader
@@ -19,6 +20,7 @@ import math
 from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -60,8 +62,15 @@ PROTECTED = re.compile(r"(^|[/_.-])(release|candidate|rc\d*|recover\w*|backup|ap
 # What a Git operation in progress leaves in a worktree's own Git directory.
 OPERATIONS = ("MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_LOG", "rebase-merge", "rebase-apply", "sequencer",
               "index.lock", "HEAD.lock")
-CITABLE = re.compile(r"[A-Za-z0-9._-]+")
-CITED = re.compile(rb"(?:\\[nrt])?([A-Za-z0-9._-]+)")  # a JSON escape is not part of the name after it
+# The only entries a finished worktree's own Git directory may hold; whatever else is there keeps the worktree.
+ORDINARY = {"HEAD", "ORIG_HEAD", "FETCH_HEAD", "COMMIT_EDITMSG", "index", "gitdir", "commondir", "logs", "refs"}
+OBJECT = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?(?![0-9a-f])")
+CITABLE = re.compile(r"[._-]*[A-Za-z0-9][A-Za-z0-9._-]*")
+WORD = re.compile(rb"[A-Za-z0-9._-]+")
+# Terminal colors, JSON and C escapes and (repeated) URL escapes, which would otherwise join the name after them.
+ESCAPE = re.compile(rb"(?:\x1b|\\+(?:u001[bB]|x1[bB]|033|e))\[[0-9;?]*[A-Za-z]"
+                    rb"|(?:\\+u00|\\+x|%(?:25)*)([0-9a-fA-F]{2})|\\+u[0-9a-fA-F]{4}|\\+[abfnrtv]")
+BREAK = re.compile(rb"\.\.+|--+|__+")
 RECORD_BYTES = 256 * 2 ** 20
 GO_TOOLS = {"go", "compile", "link", "asm", "cgo", "vet", "cover"}
 
@@ -80,8 +89,12 @@ def append_record(name, record, keep=KEEP_RECORDS):
     path = RECORDS / name
     lines = path.read_text().splitlines()[1 - keep:] if path.exists() else []
     temporary = path.with_suffix(".tmp")
-    temporary.write_text("\n".join([*lines, json.dumps(record)]) + "\n")
-    temporary.replace(path)
+    try:
+        temporary.write_text("\n".join([*lines, json.dumps(record)]) + "\n")
+        temporary.replace(path)
+    except OSError:
+        temporary.unlink(missing_ok=True)  # half a record would only hold on to space
+        raise
 
 
 def go_binary():
@@ -184,6 +197,9 @@ def gocache(output, apply, parking):
     before = after = None
     try:
         before = after = gocache_size() if verify_gocache() else 0
+        if before > LIMIT:
+            output("WARN", "gocache-limit", size=gib(before),
+                   note="above 40GiB: find what grows it, even if it was cleaned")
         if before < ELIGIBLE:
             action, reason = "none", "below 20GiB"
         elif before <= REQUIRED and not parking:
@@ -200,32 +216,63 @@ def gocache(output, apply, parking):
         action = "failed"
         reason = f"{type(error).__name__}" if isinstance(error, subprocess.SubprocessError) else str(error)
     delta = None if before is None or after is None else after - before
-    if apply:
-        append_record("gocache.jsonl", dict(at=time.time(), action=action, reason=reason, before=before, after=after,
-                                            delta=delta))
-    if before is not None and before > LIMIT:
-        output("WARN", "gocache-limit", size=gib(before), note="above 40GiB: find what grows it, even if it was cleaned")
     output("INFO" if action in ("none", "eligible", "cleaned") else "WARN", "gocache", action=action, before=gib(before),
            after=gib(after), delta="unknown" if delta is None else f"{delta / GIB:+.1f}GiB", reason=reason)
+    if apply:  # last: a full disk, the likeliest time to need the lines above, may refuse the record
+        try:
+            append_record("gocache.jsonl", dict(at=time.time(), action=action, reason=reason, before=before,
+                                                after=after, delta=delta))
+        except OSError as error:
+            output("WARN", "gocache-record", error=errno.errorcode.get(error.errno, "unknown"),
+                   note="this result is only in this output")
+            return 2
     return 2 if action == "failed" else 0
+
+
+def unescaped(match):
+    """The plain character an escape stands for if a name can contain it, else a space."""
+    character = bytes.fromhex(match[1].decode()) if match[1] else b" "
+    return character if WORD.fullmatch(character) else b" "
+
+
+def possible_names(text):
+    """Every way TEXT may spell a name, without the punctuation around it. Too many is fine, too few is not."""
+    found = set()
+    for word in {*WORD.findall(text), *WORD.findall(ESCAPE.sub(unescaped, text))}:
+        for part in {word, *BREAK.split(word)}:
+            found.add(part.strip(b"._-"))
+            for dot in re.finditer(rb"\.", part):  # `name.log`, or a full stop without a space after it
+                found |= {part[:dot.start()].strip(b"._-"), part[dot.end():].strip(b"._-")}
+    return found
+
+
+def tree_files(root, unsearched):
+    """Paths below ROOT, following no links. A directory that cannot be listed goes to UNSEARCHED."""
+    def failed(error):
+        if not isinstance(error, FileNotFoundError):
+            unsearched.add(Path(error.filename))
+    for folder, folders, files in os.walk(root, onerror=failed):
+        yield from (Path(folder, name) for name in (*folders, *files))
 
 
 class Citations:
     """Which names durable records mention. A mention always keeps the item: only a person can tell its role."""
 
     def __init__(self, names, approval=None):
-        self.names = {name.encode() for name in names}
+        self.names = {}  # without outer punctuation, as possible_names returns them
+        for name in names:
+            self.names.setdefault(name.encode().strip(b"._-"), set()).add(name)
         self.approval = approval  # the one Report that may list the items, since it approves removing them
         self.seen = {}
+        self.unsearched = set()  # records that could not be read, as of the last kinds()
 
-    @staticmethod
-    def records():
-        for path in (STATE / "projects").glob("*/reports/*.md"):
-            yield "report", path
-        for path in (STATE / "projects").glob("*/activity.jsonl"):
-            yield "activity", path
-        for path in (STATE / "projects").glob("*/pilot/**/*"):
-            yield "record", path
+    def records(self):
+        for project in (STATE / "projects").glob("*"):
+            yield from (("report", path) for path in tree_files(project / "reports", self.unsearched)
+                        if path.suffix == ".md")
+            yield "activity", project / "activity.jsonl"
+            yield from (("record", path) for path in tree_files(project / "pilot", self.unsearched))
+            yield from (("evidence", path) for path in tree_files(project / "release-evidence", self.unsearched))
         # Recovery, rollout and acceptance records, but not the copied trees below them.
         for folder in STATE.glob("*"):
             if folder.name not in ("projects", "health", "maintenance"):
@@ -233,33 +280,51 @@ class Citations:
         for path in (HOME / ".config/systemd/user").glob("**/*"):
             yield "unit", path
 
-    def mentioned(self, path):
+    def matching(self, text):
+        return {name for key in self.names.keys() & possible_names(text) for name in self.names[key]}
+
+    def mentioned(self, path, status):
         """Names in one record, read again only when the file has changed."""
-        status = path.stat()
         key = status.st_mtime_ns, status.st_size
         if self.seen.get(path, (None,))[0] != key:
-            if status.st_size > RECORD_BYTES:
-                raise ValueError(f"{health.tilde(path)} is too large to check for references")
             found, tail = set(), b""
             with path.open("rb") as file:
                 while chunk := file.read(8 * 2 ** 20):
-                    tokens = set(CITED.findall(tail + chunk))
-                    found |= self.names & (tokens | {token.rstrip(b".-_") for token in tokens})
-                    tail = chunk[-512:]  # a name split between two chunks is whole here
+                    found |= self.matching(tail + chunk)
+                    tail = chunk[-4096:]  # a name split between two chunks is whole here, even fully escaped
             self.seen[path] = key, found
         return self.seen[path][1]
 
     def kinds(self):
-        """{name: kinds of record that mention it}, as of now."""
+        """{name: kinds of record that mention it}, as of now. What cannot be searched goes to unsearched."""
         cited = {}
+        self.unsearched.clear()
         for kind, path in self.records():
-            if path.is_file() and not path.is_symlink() and path != self.approval:
-                for name in self.mentioned(path):
-                    cited.setdefault(name.decode(), set()).add(kind)
+            if path == self.approval:
+                continue
+            found = set()
+            try:
+                status = path.lstat()
+                if kind == "evidence":  # laid out by hand: its file names and links say something too
+                    found |= self.matching(os.fsencode(path.name))
+                    if stat.S_ISLNK(status.st_mode):
+                        found |= self.matching(os.fsencode(os.readlink(path)))
+                if stat.S_ISREG(status.st_mode) and status.st_size <= RECORD_BYTES:
+                    found |= self.mentioned(path, status)
+                elif stat.S_ISREG(status.st_mode) or kind == "evidence" and not stat.S_ISDIR(status.st_mode):
+                    self.unsearched.add(path)  # too large, or a link or special file whose content is elsewhere
+                elif stat.S_ISDIR(status.st_mode) and not os.access(path, os.R_OK | os.X_OK):
+                    self.unsearched.add(path)
+            except FileNotFoundError:
+                continue  # never there, or gone since it was listed
+            except OSError:
+                self.unsearched.add(path)
+            for name in found:
+                cited.setdefault(name, set()).add(kind)
         return cited
 
 
-Now = namedtuple("Now", "cited runs used unreadable commands")
+Now = namedtuple("Now", "cited unsearched runs used unreadable commands")
 
 
 def used_paths(table):
@@ -289,7 +354,8 @@ def observe(citations):
             runs.append(json.loads(path.read_text()))
         except FileNotFoundError:
             continue  # it closed while this was looking
-    return Now(citations.kinds(), [(run["run"], Path(run["cwd"])) for run in runs], used_paths(table),
+    cited = citations.kinds()
+    return Now(cited, bool(citations.unsearched), [(run["run"], Path(run["cwd"])) for run in runs], used_paths(table),
                any(process.cwd is None and process.name not in health.LOGIN for process in table.values()),
                [path.resolve() for path in (HOME / ".local/bin").glob("*") if path.is_symlink()])
 
@@ -312,6 +378,8 @@ def why_keep_worktree(repo, entry, mains, now):
         return "name-cannot-be-searched"
     if path.name in now.cited:
         return "cited:" + "+".join(sorted(now.cited[path.name]))
+    if now.unsearched:
+        return "unsearched-record"
     if any(cwd.is_relative_to(path) for _, cwd in now.runs):
         return "unclosed-run"
     if pids := users(now, path):
@@ -336,10 +404,17 @@ def why_keep_worktree(repo, entry, mains, now):
         return "unexpected-git-directory"
     if any((folder / name).exists() for name in OPERATIONS):
         return "git-operation"
-    if (folder / "modules").exists() or any(item.is_file() for item in (folder / "refs").glob("**/*")):
-        return "own-refs-or-submodules"
-    # Commits only this worktree's reflog still reaches are lost with it.
+    # Its own configuration, sparse checkout, submodules, refs, a drafted message, or anything not known here.
+    if any(item.name not in ORDINARY for item in folder.iterdir()) \
+            or any(item.is_file() for item in (folder / "refs").glob("**/*")):
+        return "own-git-state"
+    # Commits only this worktree's reflog, ORIG_HEAD or FETCH_HEAD still reaches are lost with it.
     visited = set(asked("reflog", "show", "--format=%H", "HEAD").split())
+    for name in ("ORIG_HEAD", "FETCH_HEAD"):
+        for line in (folder / name).read_text().splitlines() if (folder / name).exists() else ():
+            if not (commit := OBJECT.match(line)):
+                return "own-git-state"
+            visited.add(commit[0])
     if visited and asked("rev-list", "-n1", "--ignore-missing", *sorted(visited), "--not", "--branches", "--tags",
                          "--remotes"):
         return "unique-commits"
@@ -369,6 +444,8 @@ def why_keep_artifact(project, path, now):
         return "no-recorded-result"
     if path.name in now.cited:
         return "cited:" + "+".join(sorted(now.cited[path.name]))
+    if now.unsearched:
+        return "unsearched-record"
     if pids := users(now, path):
         return "in-use:" + pids
     return "unreadable-process" if now.unreadable else ""
@@ -394,7 +471,8 @@ def audit(output, names, plan, seconds, totals):
                  for entry in health.linked_worktrees(repo)]
         work += [(dict(kind="gocache", project=project, path=str(path)), why_keep_artifact, (project, path))
                  for path in private_caches(project)]
-    now = observe(Citations({Path(item["path"]).name for item, *_ in work}))
+    citations = Citations({Path(item["path"]).name for item, *_ in work})
+    now = observe(citations)
 
     def judge(job):
         _, why, arguments = job
@@ -408,6 +486,10 @@ def audit(output, names, plan, seconds, totals):
     with ThreadPoolExecutor(min(4, os.cpu_count() or 1)) as pool:
         verdicts = list(pool.map(judge, work))
     candidates = [item for (item, *_), reason in zip(work, verdicts) if not reason]
+    if citations.unsearched:
+        output("WARN", "retention-unsearched", records=len(citations.unsearched), **(
+            {} if totals else {"paths": ",".join(map(health.tilde, sorted(citations.unsearched)[:5]))}),
+               note="unreadable or oversized records keep every item")
     kept = {}  # reasons per project, without their details
     for (item, *_), reason in zip(work, verdicts):
         kept.setdefault(item["project"], Counter())[reason.partition(":")[0]] += 1
@@ -537,16 +619,22 @@ def unclosed_count():
     return count
 
 
-def gocache_conditions(now):
-    path = RECORDS / "gocache.jsonl"
-    records = [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
-    day = [record["before"] for record in records if now - record["at"] <= 86400 and record["before"] is not None]
+def gocache_conditions(now, size):
+    """From the cache's SIZE now, which needs no record, and the last day's recorded sizes, for one since cleaned."""
+    path, records = RECORDS / "gocache.jsonl", []
+    for line in path.read_text().splitlines() if path.exists() else ():
+        try:
+            record = json.loads(line)
+            records.append(dict(at=float(record["at"]), action=record["action"], before=int(record["before"] or 0)))
+        except (ValueError, KeyError, TypeError):
+            continue  # a damaged record must not hide the current size
+    day = [size, *(record["before"] for record in records if now - record["at"] <= 86400)]
     found = {}
-    if day and max(day) > LIMIT:
+    if max(day) > LIMIT:
         found["go-cache-limit"] = math.ceil(max(day) / GIB)
     last = records[-3:]
     if last and (last[-1]["action"] == "failed" or [record["action"] for record in last] == ["deferred"] * 3):
-        found["go-cache-uncleaned"] = math.ceil((last[-1]["before"] or 0) / GIB)
+        found["go-cache-uncleaned"] = math.ceil(last[-1]["before"] / GIB)
     return found
 
 
@@ -558,7 +646,8 @@ def summary(interval):
         if level == "WARN":
             warned.append((kind, fields))
 
-    health.report(collect, interval, False)
+    sizes = health.cache_sizes()  # one bounded measurement for the report and for the Go cache
+    health.report(collect, interval, False, sizes)
     now, found = time.time(), {}
     for kind, fields in warned:
         if kind == "disk":
@@ -576,7 +665,7 @@ def summary(interval):
     samples = health.load_samples()
     if samples and now - samples[-1]["at"] > 3 * 3600:  # the hourly timer has stopped recording
         found["health-stale"] = round((now - samples[-1]["at"]) / 3600)
-    found.update(gocache_conditions(now))
+    found.update(gocache_conditions(now, (sizes or {}).get(str(GOCACHE), 0)))
     print(json.dumps(dict(schema=SUMMARY_SCHEMA, captured_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now)),
                           conditions={name: found[name] for name in CONDITIONS if name in found})))
     return 0

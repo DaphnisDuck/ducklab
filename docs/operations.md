@@ -221,16 +221,20 @@ ducklab-maintain retention remove --plan PLAN.json --sha256 HEX --approval REFER
 `audit` gives the first reason it found to keep each item. A candidate passed all of these checks:
 
 - Its exact head is in `main` or `master`, local or `origin`, and isn't tagged.
-- It has no uncommitted, untracked, ignored or hidden (`skip-worktree`, `assume-unchanged`) files, no Git operation in progress, and no commit that only its own reflog still reaches.
+- It has no uncommitted, untracked, ignored or hidden (`skip-worktree`, `assume-unchanged`) files, no Git operation in progress, and no commit that only its own reflog, `ORIG_HEAD` or `FETCH_HEAD` still reaches.
+- Its own Git directory holds nothing beyond Git's ordinary files: no `config.worktree`, sparse checkout, submodule, private ref, drafted message or unknown entry.
 - It isn't locked. No process works in it, has a file in it open, or names it. No unclosed logged run started in it, and no command in `~/.local/bin` links into it.
-- Its directory name appears in no Report, Activity, pilot, recovery or rollout record, or user unit. Its directory and branch names don't say candidate, release, approval, acceptance, evidence, backup or recovery.
+- Its directory name appears in no Report, Activity, pilot, recovery or rollout record, user unit, or project `release-evidence/` store, including the store's file names. Names are also found behind JSON and URL escapes, terminal colors and Markdown markup. The match errs towards keeping, so `NAME.log` counts as `NAME`. Its directory and branch names don't say candidate, release, approval, acceptance, evidence, backup or recovery.
+
+If a record can't be read, is over 256 MiB, or is a link inside `release-evidence/`, every item is kept as `unsearched-record` and the audit prints a `retention-unsearched` warning.
 
 `remove` repeats every check for each item right before acting on it, then uses `git worktree remove` without `--force`. Anything that changed is refused and the rest continues. A failed removal stops the run. Branches, tags, Reports, sessions and recovery material are never touched. The only other kind of item is a finished run's abandoned private Go cache under `projects/NAME/gocache/`. Each step is recorded in `~/.local/state/ducklab/maintenance/receipts.jsonl`. To undo a removal, run `git worktree add PATH BRANCH`; for a detached one, use the head from the receipt.
 
 Some things need a person before approval, because the tool can't see them:
 
 - **Provenance**: whether the assignment is closed, and whether someone means to resume a session there.
-- **References elsewhere**: handoffs, issues, PRs and records outside this guest, and copies of recovery trees, whose contents it doesn't read.
+- **References elsewhere**: handoffs, issues, PRs and records outside this guest, copies of recovery trees, whose contents it doesn't read, and compressed content such as archives and Git bundles.
+- **Last-moment writes**: a process that isn't in the worktree at the last check can still write there while Git removes it. Git refuses if it sees a changed or untracked file, but it deletes ignored files without asking. Make sure nothing outside Ducklab, such as a script or editor task, still writes to a worktree before you approve it.
 - **The approval itself**: `--approval` records a Report ID or issue, but the tool can't confirm who approved it. Approve the digest, not just the list. If a Report lists the plan's items, it must also quote the plan's SHA-256, and its ID must be the `--approval` reference. Otherwise its mention keeps them.
 
 To protect a worktree whatever happens, use Git's own `git worktree lock --reason WHY PATH`. Both commands start no further item after `--max-seconds` (default 600). An item `audit` didn't reach is kept.
@@ -263,6 +267,8 @@ It runs `go clean -cache` on `~/.cache/go-build` and nothing else, and only afte
 Logged runs share that lock and never wait for each other. A run that starts during a clean waits for it to finish, at most about five minutes. A standalone `go` command doesn't take the lock: one started in the middle of a clean can fail, and then just needs repeating.
 
 Don't run `gocache` through `ducklab-project log`, because it would defer to its own run. With `--apply`, each result goes to `~/.local/state/ducklab/maintenance/gocache.jsonl` (the newest 500) with its action, reason and sizes. Without `--apply` it only reports.
+
+The warning and the result are printed before the record is written. If the record can't be written, for example on a full disk, a `gocache-record` warning names the error and the command exits 2. The journal, if it can still write, is then the only trace of that run. [Health mail](#health-mail) measures the cache itself, so it reports a cache that is over 40 GiB now with or without a record. For one that has since been cleaned it relies on the last day's records, so if that record was lost, no mail mentions the limit. Deferrals that couldn't be recorded don't count towards `go-cache-uncleaned` either.
 
 The hourly timer is [installed separately](fresh-guest.md#agent-tooling). To stop it: `systemctl --user disable --now ducklab-maintain.timer`.
 
