@@ -335,8 +335,9 @@ def recorded_source(cwd, scratch):
 
 # How each known tool states its version, and what keeps that question from fetching anything: Go picks its
 # toolchain as the command would, but only from what is already installed, and every proxy is a closed port.
+# A custom shim that installs versions itself and ignores proxies is outside this.
 VERSION_PROBES = {"go": ["version"], "python": ["--version"], "node": ["--version"]}
-NO_FETCH = dict({"GOPROXY": "off", "GONOPROXY": "none"}, **dict.fromkeys(
+NO_FETCH = dict({"GOPROXY": "off", "GONOPROXY": "none", "NO_PROXY": "", "no_proxy": ""}, **dict.fromkeys(
     ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"), "http://127.0.0.1:9"))
 
 
@@ -355,6 +356,10 @@ def toolchain(command, cwd, environment):
     name = re.sub(r"^python[\d.]*$", "python", os.path.basename(words[0]))
     if name not in VERSION_PROBES:
         return f"NOT VERIFIED: {shlex.quote(words[0])} is not a tool this launcher can ask for its version"
+    # -C DIR and MODULE@VERSION make Go choose its toolchain for somewhere other than CWD. Any such word counts,
+    # even one meant for a test binary: a missed match costs a repeat, a false one costs the evidence.
+    if name == "go" and any(re.match(r"--?C(=|$)", word) or "@" in word for word in words[1:]):
+        return "NOT VERIFIED: go may choose another toolchain for a -C directory or a module@version"
     path = shutil.which(words[0], path=environment.get("PATH", os.defpath))
     if path is None:
         return f"NOT VERIFIED: {shlex.quote(words[0])} not found"
@@ -593,18 +598,23 @@ def run_build(issue, actor, command, *, scratch=False, isolated_gocache=False):
         (DATA / "gocache").mkdir(mode=0o700, exist_ok=True)
         gocache = Path(tempfile.mkdtemp(prefix=f"{identifier}-", dir=DATA / "gocache"))
         environment["GOCACHE"] = str(gocache)
-    source, tool = recorded_source(cwd, scratch), toolchain(command, cwd, environment)
-    adopting, survivors, closed, finished = adopt_orphans(), {}, True, threading.Event()
+    source, tool = "NOT RECORDED: interrupted", "NOT VERIFIED: interrupted"
+    adopting, survivors, closed, finished = False, {}, True, threading.Event()
     started = finish = time.monotonic()
     status = child = None
     try:
         marker(f"cwd {shlex.quote(str(cwd))}")
         if gocache:
             marker(f"GOCACHE {shlex.quote(str(gocache))} (isolated, fresh, removed after the run)")
-        marker(f"SOURCE start {source}")
-        marker(f"TOOLCHAIN {tool}")
         marker(f"$ {shlex.join(command)}")
         share_gocache(gocache_lock, interrupts, marker)
+        sampling = time.monotonic()
+        if not interrupts.signal:
+            source, tool = recorded_source(cwd, scratch), toolchain(command, cwd, environment)
+        marker(f"SOURCE start {source}")
+        marker(f"TOOLCHAIN {tool}")
+        started = finish = started + time.monotonic() - sampling  # the duration stays the command's, without this
+        adopting = adopt_orphans()
         try:
             if not interrupts.signal:
                 child = subprocess.Popen(command, cwd=cwd, env=environment,

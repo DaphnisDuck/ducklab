@@ -205,6 +205,29 @@ class GoCacheLockTest(unittest.TestCase):
                 self.fixture.probe.unlink(missing_ok=True)
 
 
+    def test_the_source_is_read_after_the_wait_and_the_command_is_logged_before_it(self):
+        self.lock.parent.mkdir(parents=True)
+        argv = [str(LAUNCHER), "--project", PROJECT, "log", "#1", "writer", "--", "ducklab-no-such-command"]
+        with self.lock.open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            process = subprocess.Popen(argv, cwd=self.fixture.worktree, env=self.fixture.env,
+                                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            self.addCleanup(process.stdout.close)
+            self.addCleanup(process.kill)
+            before = ""
+            while "WAITING" not in before:
+                line = process.stdout.readline()
+                self.assertTrue(line, "the run never said it was waiting")
+                before += line
+            (self.fixture.worktree / "edited").write_text("during the wait\n")
+            fcntl.flock(lock, fcntl.LOCK_UN)
+            output, _ = process.communicate(timeout=15)
+        self.assertIn(" $ ducklab-no-such-command\n", before)
+        self.assertRegex(output, r" SOURCE start HEAD \w+ modified ")
+        self.assertIn(" SOURCE end unchanged\n", output)
+        self.assertRegex(output.splitlines()[-1], r" FAIL · exit 127 · 0\.0s$")
+
+
 class ImplicitProjectDirectoryTest(unittest.TestCase):
     """Without --project, the default and the Herdr session's project get the same directory check."""
 
@@ -395,7 +418,7 @@ class ToolchainEvidenceTest(unittest.TestCase):
         path = directory / "go"
         path.write_text(f"""#!/bin/sh
 [ "$1" = version ] || exit 7
-echo "${{GOTOOLCHAIN-unset}} $GOPROXY $HTTPS_PROXY $https_proxy" > "$PROBE"
+echo "${{GOTOOLCHAIN-unset}} $GOPROXY $HTTPS_PROXY $https_proxy [$NO_PROXY$no_proxy]" > "$PROBE"
 echo "go version go{version} linux/amd64"
 """)
         path.chmod(0o755)
@@ -409,7 +432,6 @@ echo "go version go{version} linux/amd64"
         self.assertEqual(result.returncode, status, result.stdout + result.stderr)
         lines = [line for line in result.stdout.splitlines() if " TOOLCHAIN " in line]
         self.assertEqual(len(lines), 1, result.stdout)
-        self.assertLess(result.stdout.index(" TOOLCHAIN "), result.stdout.index(" $ "), "known before the command runs")
         return lines[0].partition(" TOOLCHAIN ")[2]
 
     def test_a_tool_other_than_the_pin_is_a_mismatch_and_the_result_is_still_the_commands(self):
@@ -423,9 +445,20 @@ echo "go version go{version} linux/amd64"
         self.assertEqual(self.toolchain(str(self.pinned), "test").partition(":")[0], str(self.pinned))
 
     def test_the_probe_keeps_the_commands_selection_but_can_fetch_nothing(self):
-        self.toolchain("env", "GOTOOLCHAIN=go1.99", "GOPROXY=https://proxy.example.invalid", "go", "test")
+        self.fixture.env["NO_PROXY"] = "*"
+        self.toolchain("env", "GOTOOLCHAIN=go1.99", "GOPROXY=https://proxy.example.invalid", "no_proxy=*", "go", "test")
         dead = "http://127.0.0.1:9"
-        self.assertEqual(self.fixture.probe.read_text(), f"go1.99 off {dead} {dead}\n")
+        self.assertEqual(self.fixture.probe.read_text(), f"go1.99 off {dead} {dead} []\n")
+
+    def test_go_choosing_its_toolchain_from_elsewhere_never_matches_the_pin(self):
+        # Go picks the toolchain for the -C directory's module, or for the module named with @, not for this one.
+        self.pin('go = "1.27.4"')
+        self.assertIn(" matches mise.toml", self.toolchain("go", "test", "-count=1", "-cover"))
+        for command in (("go", "-C", "nested", "test"), ("go", "test", "-C", "nested"), ("go", "-C=nested", "test"),
+                        ("go", "mod", "tidy", "--C=nested"), ("env", "GOTOOLCHAIN=auto", "go", "--C", "nested", "vet"),
+                        (str(self.default), "test", "-C=nested"), ("go", "run", "example.invalid/tool@v1.0.0")):
+            with self.subTest(command=command):
+                self.assertRegex(self.toolchain(*command), "^NOT VERIFIED: ")
 
     def test_a_pin_may_name_a_release_line_or_be_absent(self):
         for line, expected in (('go = "1.27"', "matches mise.toml go 1.27"), ('go = "1.2"', "MISMATCH"),
