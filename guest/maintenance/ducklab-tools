@@ -438,9 +438,6 @@ def activate_all(manifest):
     for entry in document["tools"]:
         try:
             outcome, reason = activate(entry)
-            if outcome in ("activated", "current"):
-                with contextlib.suppress(OSError):  # not there, out of reach or being copied: it can stay
-                    retire(entry)
         except Held as error:
             outcome, reason = "held", str(error)
         except FAILURES as error:

@@ -6,6 +6,7 @@ PATH. The feeds have the shape of the vendors' own. Nothing is downloaded.
 
 import contextlib
 import hashlib
+import http.client
 from importlib.machinery import SourceFileLoader
 from importlib.util import module_from_spec, spec_from_loader
 import io
@@ -13,10 +14,13 @@ import json
 import os
 from pathlib import Path
 import shutil
+import socket
 import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
+import time
 import unittest
 from unittest import mock
 from datetime import datetime
@@ -96,7 +100,7 @@ class StageTest(unittest.TestCase):
         self.github("openai/codex", "rust-v0.179.0", {})
         self.github("herdrdev/herdr", "v0.9.5", {})
         self.github("charmbracelet/glow", "v3.1.0", {})
-        self.github("mattpocock/skills", "v1.3.2", {})
+        self.github("mattpocock/skills", "v1.3.1", {})
         self.go("1.27.4")
 
     def at(self, *when):
@@ -475,9 +479,86 @@ class SkillsTest(StageTest):
         self.assertEqual(self.discover()["skills"], ("failed", "moved"))
         self.assertEqual(self.staged(), [])
 
-    def test_the_same_version_is_not_news(self):
-        self.installed(skills=[dict(version="1.3.3", commit=self.old)])
+    def test_the_installed_commit_of_the_newest_release_is_not_news(self):
+        self.installed(skills=[dict(version="1.3.3", commit=self.new)])
         self.assertEqual(self.discover()["skills"], ("current", "not-newer"))
+        self.installed(skills=[dict(version="1.3.4", commit=self.old)])
+        self.at(2027, 1, 3, 0, 30)
+        self.assertEqual(self.discover()["skills"], ("current", "not-newer"), "an older release")
+        self.assertEqual((self.staged(), self.status()["candidates"]), ([], []))
+
+    def test_the_installed_version_from_another_commit_is_staged_for_review(self):
+        self.installed(skills=[dict(version="1.3.3", commit=self.old)])
+        self.assertEqual(self.discover()["skills"], ("staged", ""))
+        self.assertIn(f"skills-1.3.3/changes-from-{self.old}.patch", self.staged())
+        self.assertEqual(len(self.status()["candidates"]), 1)
+        self.assertIn("skills 1.3.3", self.run_it("show"))
+        self.installed(skills=[dict(version="1.3.3", commit=self.new)])  # reviewed and installed
+        self.at(2027, 1, 3, 0, 30)
+        self.assertEqual(self.discover()["skills"], ("current", "not-newer"))
+        self.assertEqual(self.status()["candidates"], [])
+
+    def test_an_installed_commit_that_upstream_no_longer_has_leaves_the_source_to_review(self):
+        gone = "e" * 40
+        self.installed(skills=[dict(version="1.3.2", commit=gone), dict(version="1.3.1", commit=self.old)])
+        self.assertEqual(self.discover()["skills"], ("staged", ""))
+        self.assertEqual({path.name for path in (self.cache / "skills-1.3.3").iterdir()},
+                         {"source.tar", f"no-changes-from-{gone}.txt", f"changes-from-{self.old}.patch"})
+        self.assertEqual(len(self.status()["candidates"]), 1)
+
+    def test_a_source_that_fails_between_two_fetches_is_asked_again(self):
+        real = self.stage.git
+
+        def git(repo, *arguments, **more):
+            if self.old in arguments and "fetch" in arguments:
+                arguments = [str(self.root / "nowhere") if word.startswith("file://") else word for word in arguments]
+            return real(repo, *arguments, **more)
+        with mock.patch.object(self.stage, "git", git):
+            self.assertEqual(self.discover()["skills"], ("failed", "git"))
+        self.assertEqual(self.staged(), [])
+        self.at(2026, 12, 28, 0, 30)
+        self.assertEqual(self.discover()["skills"], ("staged", ""))
+
+
+class SlowServerTest(StageTest):
+    """A real answer over a real socket on this machine, from a server that never quite finishes."""
+
+    def serve(self, *parts, pause=0.0):
+        ours, theirs = socket.socketpair()
+        self.addCleanup(ours.close)
+
+        def send():
+            with theirs, contextlib.suppress(OSError):
+                for part in parts:
+                    theirs.sendall(part)
+                    time.sleep(pause)
+        thread = threading.Thread(target=send)
+        thread.start()
+        self.addCleanup(thread.join)
+        self.addCleanup(ours.shutdown, socket.SHUT_RDWR)
+        response = http.client.HTTPResponse(ours)
+        response.begin()
+        return response
+
+    def read(self, response, seconds):
+        with mock.patch.object(self.stage, "opened", lambda url, hosts: response):
+            return b"".join(self.stage.pieces("https://x", {"x"}, 1000, seconds))
+
+    def test_a_dripping_answer_is_cut_at_its_limit(self):
+        head = b"HTTP/1.1 200 OK\r\nContent-Length: 200\r\n\r\n"
+        began = time.monotonic()
+        with self.assertRaisesRegex(self.stage.Unusable, "too-slow"):
+            self.read(self.serve(head, *[b"x"] * 200, pause=0.05), 0.5)
+        self.assertLess(time.monotonic() - began, 3)
+
+    def test_an_answer_that_ends_early_is_a_failure_of_that_vendor_only(self):
+        for head, body in ((b"Content-Length: 9", b"2.1"), (b"Transfer-Encoding: chunked", b"9\r\n2.1")):
+            with self.subTest(head=head), self.assertRaises((self.stage.Unusable, *self.stage.FAILURES)):
+                self.read(self.serve(b"HTTP/1.1 200 OK\r\n" + head + b"\r\n\r\n" + body), 5)
+        self.assertEqual(self.read(self.serve(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\n2.1"), 5), b"2.1")
+        self.web[f"{CLAUDE}/stable"] = http.client.IncompleteRead(b"")
+        found = self.discover()
+        self.assertEqual((found["claude"][0], found["skills"][0]), ("failed", "current"))
 
 
 class HandOverTest(StageTest):

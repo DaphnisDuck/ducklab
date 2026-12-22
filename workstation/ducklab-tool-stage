@@ -21,6 +21,7 @@ from datetime import datetime, timedelta
 import fcntl
 import gzip
 import hashlib
+import http.client
 from importlib.machinery import SourceFileLoader
 from importlib.util import module_from_spec, spec_from_loader
 import json
@@ -60,6 +61,7 @@ MIB = 2 ** 20
 FREE_BYTES = 4 * 2 ** 30
 JSON_BYTES, UNPACKED_BYTES, MEMBERS, KEEP = 8 * MIB, 1024 * MIB, 20_000, 400
 FILE_SECONDS = 25 * 60       # for one download
+PAGE_SECONDS = 2 * 60        # for one of a vendor's small documents
 FAILING = 3 * 24 * 3600      # a night or two without a vendor, or without this timer, is not news
 VERSION = re.compile(r"\d{1,6}(?:\.\d{1,6}){1,3}")
 SHA256, COMMIT = re.compile(r"[0-9a-f]{64}"), re.compile(r"[0-9a-f]{40}")
@@ -85,7 +87,7 @@ DELIVERED = APPROVABLE | {"go"}            # the skills' difference is read on t
 GUEST_FREE_BYTES, DELIVER_SECONDS = 4 * 2 ** 30, 8 * 60
 FILE_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]*(?:/[A-Za-z0-9_][A-Za-z0-9._-]*)*")
 FAILURES = (ValueError, KeyError, TypeError, AttributeError, OSError, subprocess.SubprocessError, EOFError, zlib.error,
-            RecursionError)
+            RecursionError, http.client.HTTPException)
 
 
 class Unusable(Exception):
@@ -152,21 +154,23 @@ def opened(url, hosts):
     raise Unusable("redirects")
 
 
-def pieces(url, hosts, limit):
-    """The bytes at URL, at most LIMIT of them and not for longer than FILE_SECONDS."""
-    ends, left = time.monotonic() + FILE_SECONDS, limit
+def pieces(url, hosts, limit, seconds=None):
+    """The bytes at URL, at most LIMIT of them and not for longer than SECONDS (else FILE_SECONDS) and one wait for the network."""
+    ends, left = time.monotonic() + (seconds or FILE_SECONDS), limit
     with opened(url, hosts) as response:
-        while data := response.read(min(MIB, left + 1)):
+        while data := response.read1(min(MIB, left + 1)):  # what has arrived, so that a slow server cannot hold this up
             left -= len(data)
             if left < 0:
                 raise Unusable("too-large")
             if time.monotonic() > ends:
                 raise Unusable("too-slow")
             yield data
+        if getattr(response, "length", None):  # read1 does not mind an early end
+            raise Unusable("size")
 
 
 def small(url, hosts, limit=JSON_BYTES):
-    return b"".join(pieces(url, hosts, limit))
+    return b"".join(pieces(url, hosts, limit, PAGE_SECONDS))
 
 
 def document(url, hosts):
@@ -394,11 +398,18 @@ def git(repo, *arguments, output=subprocess.PIPE):
                        GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL="/dev/null", GIT_ALLOW_PROTOCOL=GIT_PROTOCOL,
                        **{name: value for name, value in os.environ.items() if name.lower() in ("https_proxy", "no_proxy")})
     done = subprocess.run(["git", "-c", "transfer.fsckObjects=true", "-c", "http.followRedirects=false", "-C", str(repo), *arguments],
-                          env=environment, stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.DEVNULL, timeout=300,
+                          env=environment, stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.PIPE, timeout=300,
                           preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_FSIZE, (64 * MIB, 64 * MIB)))
     if done.returncode:
-        raise Unusable("git")
+        raise Unusable("commit-gone" if b"not our ref" in done.stderr else "git")
     return done.stdout.decode().strip() if output is subprocess.PIPE else None
+
+
+def unlike(version, commit, installed):
+    """Whether a release of the skills is newer than what is INSTALLED, or the same version from another commit."""
+    latest = max(numbers(row["version"]) for row in installed)
+    return numbers(version) > latest or any(numbers(version) == latest == numbers(row["version"]) and commit != row["commit"]
+                                            for row in installed)
 
 
 def skills(installed, work):
@@ -414,8 +425,8 @@ def skills(installed, work):
         raise Unusable("not-stable")
     tag = need(re.compile(r"v\d{1,6}(?:\.\d{1,6}){1,3}"), row["tag_name"], "version")
     version = tag.removeprefix("v")
-    if not newer(version, max((row["version"] for row in installed), key=numbers)):
-        return None
+    if not unlike(version, None, installed):
+        return None  # older
     pinned = need(COMMIT, document(f"{API}/{SKILLS}/git/ref/tags/{tag}", API_HOSTS)["object"]["sha"], "no-digest")
     repo = work / "repo"
     repo.mkdir()
@@ -424,12 +435,22 @@ def skills(installed, work):
     if git(repo, "rev-parse", "refs/tags/new") != pinned:
         raise Unusable("moved")
     commit, tree = (git(repo, "rev-parse", f"refs/tags/new^{{{kind}}}") for kind in ("commit", "tree"))
+    if not unlike(version, commit, installed):
+        return None
 
     def fetch(folder):
         with (folder / "source.tar").open("xb") as file:
             git(repo, "archive", "--format=tar", commit, output=file)
         for old in sorted({row["commit"] for row in installed}):
-            git(repo, "fetch", "--quiet", "--depth", "1", "--no-tags", SKILLS_URL, old)
+            try:
+                git(repo, "fetch", "--quiet", "--depth", "1", "--no-tags", SKILLS_URL, old)
+            except Unusable as error:
+                if str(error) != "commit-gone":
+                    raise
+                (folder / f"no-changes-from-{old}.txt").write_text(
+                    f"The source no longer has the installed commit {old}, so there is no difference to read.\n"
+                    "Compare source.tar with the installed files. Until you have, what is installed stays.\n")
+                continue
             with (folder / f"changes-from-{old}.patch").open("xb") as file:
                 git(repo, "diff", "--no-color", "--no-ext-diff", "--no-textconv", old, commit, output=file)
     return version, {"commit": commit, "tree": tree}, fetch
@@ -636,9 +657,8 @@ def candidates(catalog):
     found = {}
     for name, entry in catalog["tools"].items():
         installed = catalog["installed"].get(name)
-        if name == "skills" and installed:
-            installed = max((row["version"] for row in installed), key=numbers)
-        if installed and newer(entry["version"], installed):
+        if installed and (unlike(entry["version"], entry["integrity"]["commit"], installed) if name == "skills"
+                          else newer(entry["version"], installed)):
             found[name] = entry
     return found
 

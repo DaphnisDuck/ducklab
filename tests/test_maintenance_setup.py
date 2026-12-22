@@ -109,6 +109,14 @@ esac
                 self.assertEqual((result.returncode, result.stdout), (2, ""))
                 self.assertIn("vm-copy.service", result.stderr)
 
+    def test_the_guests_command_in_a_second_unit_gets_no_draft(self):
+        unit = test_backup_lease.LeaseTest.unit
+        for argv in (VM, [WRAPPER, "backup", "host", "--not-guest", "--", *VM]):
+            self.units(host=dict(ExecStart=unit(argv=argv)["ExecStart"]))
+            result = self.draft()
+            self.assertEqual((result.returncode, result.stdout), (2, ""))
+            self.assertIn("host-copy.service", result.stderr)
+
     def check(self):
         result = self.run_it("check")
         return result.returncode, [line.split()[1].rstrip(":") for line in result.stdout.splitlines() if line.startswith("NO")]

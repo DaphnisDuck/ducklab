@@ -138,7 +138,9 @@ By the owner, in this order. `COMMIT` is the approved landed commit, `GUEST_ADMI
    ExecStart=/usr/local/libexec/ducklab/ducklab-backup-lease backup vm --wait 5400 -- COMMAND
    ```
 
-   Use another name for each backup. One that neither stops nor copies the guest, such as the workstation's own, adds `--not-guest`: it waits for a live run, but an unresolved one doesn't hold it up. The lease refuses that option for the backup that covers the guest. A backup of unrelated data needs nothing.
+   Use another name for each backup. One that neither stops nor copies the guest, such as the workstation's own, adds `--not-guest`: it waits for a live run, but an unresolved one doesn't hold it up. A backup of unrelated data needs nothing.
+
+   The lease refuses `--not-guest`, with exit 75 and before anything runs, for the backup that covers the guest and for its exact command under any other name. It also refuses it whenever `/etc/ducklab-lease.json` is missing, damaged or not root's own, because then nothing says which backup that is. So install that file before the drop-ins take effect, or the workstation's own backup doesn't start. No second unit may have the guest's command; `draft` and the lease both refuse that. They compare commands word by word and can't see that another script copies the same guest: never give such a unit `--not-guest`.
 
    Then describe them, as root with mode 0644, in `/etc/ducklab-lease.json`. `backup` is the one that covers the guest, `command` is `COMMAND` as a list of arguments, exactly as in the drop-in, and `target` what `virsh -c qemu:///system domuuid VM` prints. See [Recovery image](#recovery-image) for what the command must guarantee. Then `attest` a verified image; only with `verified_command` does the backup's next success do that by itself. The draft leaves the field out.
 
@@ -151,17 +153,16 @@ By the owner, in this order. `COMMIT` is the approved landed commit, `GUEST_ADMI
 
    `units` has every unit that takes the lease, at least the guest's backup and the workstation's own, each with all that follows `ducklab-backup-lease backup` in its drop-in. `ducklab-backup-lease status` then says `ok` for both `recovery` and `units`, or why not.
 
-6. **Prerequisite check.** As `OWNER`, `ducklab-maintenance-setup check` prints one line for each prerequisite and exits 0 only if all hold: host key checking, both SSH routes, no `sudo` for the ordinary account, the loaded backup units, the recovery image, nothing interrupted, and the programs that tool discovery needs. Its `sudo` test leaves one refused attempt in the guest's log.
+6. **Prerequisite check**, in the context that counts. A check from your terminal proves little: it can use your agent, your unlocked keyring and your session's environment. A transient system unit has none of them. This one runs as `OWNER`, with your `maintenance.json` and the restrictions of the discovery service:
 
    ```sh
-   /usr/local/libexec/ducklab/ducklab-maintenance-setup check
+   sudo systemd-run --wait --pipe --collect -p User=OWNER -p NoNewPrivileges=yes -p PrivateTmp=yes -p UMask=0077 \
+     /usr/bin/python3 -I /usr/local/libexec/ducklab/ducklab-maintenance-setup check </dev/null; echo "exit $?"
    ```
 
-   Then the timer's own path, from a system service without your login session. It must print one JSON line. If it asks for a password or a passphrase, stop here: maintenance stays inert until that route works unattended.
+   It prints one line for each prerequisite and exits 0 only if all hold: host key checking on both routes, both SSH routes themselves, no `sudo` for the ordinary account, the loaded backup units, the recovery image, nothing interrupted, and the programs that tool discovery needs. Both routes are taken exactly as maintenance takes them, `ssh_config` included. Its `sudo` test leaves one refused attempt in the guest's log.
 
-   ```sh
-   sudo runuser -u OWNER -- ssh -T -o BatchMode=yes GUEST_ADMIN 'sudo -n /usr/local/libexec/ducklab/ducklab-maintenance status'
-   ```
+   If a route fails here but works in your terminal, stop: maintenance stays inert until that route works unattended. The usual causes are a key that needs your agent, or an include that the service can't read; for the second, see `ssh_config` in step 4. Never answer it by relaxing host key checking.
 
 7. **Notification with nobody logged in.** After each run the unit itself runs `ducklab-health-mail check` as `OWNER`, with the same private settings, so it needs no login session. Prove that the relay command works that way. This sends one test message, so check that it arrives:
 
@@ -171,19 +172,36 @@ By the owner, in this order. `COMMIT` is the approved landed commit, `GUEST_ADMI
 
    If it only works while you are logged in, for example because it needs your keyring, or if a relay command from step 4 is a user unit, maintenance needs your user manager to be always up: `sudo loginctl enable-linger OWNER`. That is your decision. It also keeps the hourly health check running, which retries a message that the relay refused. Without lingering, a refused message is retried only at your next login or after the next night. Don't go on until one of the two works.
 
-8. **Preflight.** At any hour, with the guest parked. It takes the timer's whole path and makes every check, including the not yet active apt policy, but changes nothing and doesn't touch Debian's own updates. It must exit 0:
+8. **First discovery**, by hand and before its timer. This is the real unit, as `OWNER` without privileges. It asks the vendors, and downloads and verifies what is newer into `~/.cache/ducklab/tool-stage` on the workstation. It installs and activates nothing, copies nothing to the guest, and has nothing to do with Debian's packages. The command returns when it has finished, after two hours at the latest:
 
    ```sh
-   sudo /usr/local/libexec/ducklab/ducklab-backup-lease maintenance -- runuser -u OWNER -- \
-     /usr/bin/python3 -I /usr/local/libexec/ducklab/ducklab-maintenance-host preflight; echo "exit $?"
+   sudo systemctl start ducklab-tool-stage@OWNER.service; echo "exit $?"
+   systemctl show -p Result -p ExecMainStatus ducklab-tool-stage@OWNER.service    # success and 0
+   sudo journalctl -u ducklab-tool-stage@OWNER.service -o cat -n 20               # one line for each tool
+   /usr/local/libexec/ducklab/ducklab-tool-stage show                             # as OWNER: what is staged
    ```
+
+   Each tool must say `current` or `staged`. `failed` names the reason; `guest-unknown` means that the guest's ordinary route didn't answer from the service. Solve that, and start it again: only what failed is asked again. Then enable this timer alone. It still changes nothing in the guest:
+
+   ```sh
+   sudo systemctl enable --now ducklab-tool-stage@OWNER.timer
+   ```
+
+9. **Preflight.** At any hour, with the guest parked. A transient system unit runs what the timer's unit runs, with `preflight` in place of `scheduled`: root takes the real lease and starts the host program as `OWNER`. It makes every check, including the not yet active apt policy, but changes nothing and doesn't touch Debian's own updates. It must exit 0:
+
+   ```sh
+   sudo systemd-run --wait --pipe --collect /usr/local/libexec/ducklab/ducklab-backup-lease maintenance -- \
+     runuser -u OWNER -- /usr/bin/python3 -I /usr/local/libexec/ducklab/ducklab-maintenance-host preflight </dev/null; echo "exit $?"
+   ```
+
+   The same command without `systemd-run` proves less: it would inherit your session.
 
    `launcher` means that `~/.local/bin/ducklab-project` is not byte for byte the one on a clean canonical `main`, or that it starts commands while maintenance holds the launch lock. Repeat step 1 from the landed commit. Every later run checks this too, so install the launcher whenever it changes on `main`.
 
-9. **Activate**, within a day of that preflight. The timer comes first: until the policy file is active, a night is refused as `apt-policy`, and Debian's own updates still run. The second command hands over, and refuses without a recent preflight. The third ends the separate weekly retention audit, which is now part of the weekly work. Until the second command has succeeded, Debian's own updates keep running.
+10. **Activate** the package maintenance, within a day of that preflight. Only this step lets anything change the guest. The timer comes first: until the policy file is active, a night is refused as `apt-policy`, and Debian's own updates still run. The second command hands over, and refuses without a recent preflight. The third ends the separate weekly retention audit, which is now part of the weekly work. Until the second command has succeeded, Debian's own updates keep running.
 
    ```sh
-   sudo systemctl enable --now ducklab-maintenance@OWNER.timer ducklab-tool-stage@OWNER.timer
+   sudo systemctl enable --now ducklab-maintenance@OWNER.timer
    ssh GUEST_ADMIN 'sudo /usr/local/libexec/ducklab/ducklab-maintenance-install guest activate'
    ssh GUEST 'systemctl --user disable --now ducklab-retention.timer'
    systemctl list-timers ducklab-maintenance@OWNER.timer
@@ -280,7 +298,7 @@ New versions are found, downloaded and verified without you. What happens next d
 | Herdr | `herdrdev/herdr` releases | The SHA-256 that GitHub lists. |
 | Glow | `charmbracelet/glow` releases | The SHA-256 that GitHub lists. |
 | Go | `go.dev/dl` | The SHA-256 in Go's release list. The archive stays packed. |
-| Engineering skills | `mattpocock/skills` releases | Git's own object IDs. The release has no files and its tag can move, so the tag must be the object that GitHub's API names. Staged are that commit's tree and its difference from each installed commit. |
+| Engineering skills | `mattpocock/skills` releases | Git's own object IDs. The release has no files and its tag can move, so the tag must be the object that GitHub's API names. Staged are that commit's tree and its difference from each installed commit. The same version from another commit than the installed one is staged too, not called current. |
 
 Files that were changed here since are staged again the next night. Only HTTPS to the vendors' own hosts is followed. Sizes, times and unpacked sizes are limited, and an archive with a link, a special file, a path outside itself or a name twice is refused as a whole. One version of each tool is kept in `~/.cache/ducklab/tool-stage`, and nothing is downloaded with less than 4 GiB free. The catalog and the last 400 results are in `~/.local/state/ducklab/tool-stage`. The guest's own egress is unchanged.
 
@@ -295,7 +313,7 @@ Files that were changed here since are staged again the next night. Only HTTPS t
 | Claude Code, Codex | Your entry in `tools.json`, with `acceptance` naming the authorized check of that version with its login, model and effort. Starting proves none of that. |
 | Herdr | The same, with `acceptance` naming a managed-pane smoke test. Its version alone says nothing about panes and layout. |
 | Go | A reviewed change. The version is pinned in projects and in `ducklab-project`; nothing here changes a pin. |
-| Engineering skills | Your review of the difference. They change how agents work, so they are never activated here. Read `changes-from-*.patch` as text and don't let an agent follow it. |
+| Engineering skills | Your review of the difference. They change how agents work, so they are never activated here. Read `changes-from-*.patch` as text and don't let an agent follow it. If the source no longer has an installed commit, a `no-changes-from-*.txt` says so and you compare `source.tar` with the installed files. The installed commit stays pinned either way, and you are asked once for each commit. |
 
 **You never copy files.** Claude Code, Codex, Herdr and Go are copied into the guest's `~/incoming/ducklab-tools/NAME-VERSION/` after the night's run, and only then does the mail ask you about them. What you try there is what you approve. The guest gives the files a name only when every one has arrived and agrees with its digest, so a copy that was cut short leaves nothing and is simply repeated. A folder of that name that is already there is never changed: with the same files it counts as delivered, otherwise each attempt is recorded as `collision`, and you are told after three days. Move your folder aside, and the next night copies again. The guest needs 4 GiB free beyond the files, and keeps the two latest versions of each tool; of earlier ones only files that still are what was copied are removed. Comparing, copying, removing and activating never follow a link in `~/incoming` or below it: a link counts as yours, stays, and what it leads to is neither used nor changed. So keep `~/incoming` and `~/incoming/ducklab-tools` real folders; with a link in their place nothing is delivered, and you are told after three days.
 
@@ -311,7 +329,7 @@ An entry for Glow in that file pins it: then only that version is ever activated
 
 A tool is activated only if every digest matches, it is not older than the installed one, it is not running, and it starts and names the approved version (Glow also renders), both before and after the switch. Otherwise the installed version stays or comes back. After an interruption, the next use puts the earlier files back and compares them with what they were; if they differ, it fails and the recovery hold stays.
 
-One earlier version is kept, with a digest of every file. To go back to it, as `ducklab`: `/usr/bin/python3 -I /usr/local/libexec/ducklab/ducklab-tools rollback NAME`. It refuses while anything is running or a recovery hold is open, keeps launches out until it is done, and changes nothing if the kept version is missing or incomplete. A version that failed to activate does not use it up. Then take the entry out of the manifest, or the next weekly run tries it again. To stay on an earlier Glow, add an entry for that version, with its own digest (`sha256sum ~/.local/bin/glow`). Activated files are removed from `~/incoming`.
+One earlier version is kept, with a digest of every file. To go back to it, as `ducklab`: `/usr/bin/python3 -I /usr/local/libexec/ducklab/ducklab-tools rollback NAME`. It refuses while anything is running or a recovery hold is open, keeps launches out until it is done, and changes nothing if the kept version is missing or incomplete. A version that failed to activate does not use it up. Then take the entry out of the manifest, or the next weekly run tries it again. To stay on an earlier Glow, add an entry for that version, with its own digest (`sha256sum ~/.local/bin/glow`). Activation removes nothing from `~/incoming`; the copies there are limited as described above.
 
 ## Limits
 

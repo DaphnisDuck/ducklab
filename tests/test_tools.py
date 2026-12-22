@@ -123,16 +123,13 @@ class ToolsTest(HealthTest):
         self.assertIn("3.1.0", self.version())
         self.assertFalse((self.fixture.home / ".config/glow").exists(), "a trial leaves the account's settings alone")
 
-    def test_activated_files_do_not_stay_staged_but_nothing_else_is_removed(self):
+    def test_activation_removes_nothing_that_is_staged(self):
         entry = self.stage("glow", "3.2.0", {"glow": self.script("glow version 3.2.0")})
         folder = self.fixture.home / "incoming/ducklab-tools/glow-3.2.0"
         (folder / "mine.txt").write_text("notes")
-        self.activate(entry)
-        self.assertEqual([path.name for path in folder.iterdir()], ["mine.txt"])
-        (folder / "mine.txt").unlink()
-        self.stage("glow", "3.2.0", {"glow": self.script("glow version 3.2.0")})
-        self.assertEqual(self.activate(entry), [("glow", "current", "")])
-        self.assertFalse(folder.exists())
+        for outcome in ("activated", "current"):
+            self.assertEqual(self.activate(entry), [("glow", outcome, "")])
+            self.assertEqual({path.name for path in folder.iterdir()}, {"glow", "mine.txt"})
 
     def test_activation_neither_reads_nor_removes_through_a_link_or_removes_a_changed_file(self):
         text = self.script("glow version 3.2.0")

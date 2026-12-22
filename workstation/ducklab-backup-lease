@@ -124,6 +124,8 @@ def identity():
         raise ValueError("ducklab-lease.json must name the unit of the guest's backup, with its command, and the workstation's")
     if "--not-guest" in guest[0][:guest[0].index("--")]:
         raise ValueError("the backup that covers the guest cannot be --not-guest")
+    if sum(words[words.index("--") + 1:] == row["command"] for words in row["units"].values()) != 1:
+        raise ValueError("ducklab-lease.json gives a second unit the command of the guest's backup")
     return row
 
 
@@ -194,17 +196,16 @@ def refuse(name, reason, attention=False):
     return BUSY
 
 
-def covers_guest(name):
-    """Whether the owner named this backup as the guest's. A damaged identity cannot say, and allows no maintenance."""
+def touches_guest(name, command):
+    """Why this backup may not claim to leave the guest alone, or nothing. Only a sound identity can tell."""
     try:
-        return trusted(IDENTITY)["backup"] == name
-    except FAILURES:
-        return False
+        known = identity()
+    except FAILURES as error:
+        return f"without a sound ducklab-lease.json it cannot be --not-guest: {error}"
+    return f"{name} covers the guest, so it cannot be --not-guest" if name == known["backup"] or command == known["command"] else ""
 
 
 def hold(name, wait, command, not_guest=False):
-    if not_guest and covers_guest(name):
-        raise ValueError(f"{name} covers the guest, so it cannot be --not-guest")
     kind, deadline = fcntl.LOCK_EX if name == MAINTENANCE else fcntl.LOCK_SH, time.monotonic() + wait
     lock = os.open(STATE / "lock", os.O_RDONLY | os.O_CREAT, 0o600)
     while True:
@@ -215,6 +216,8 @@ def hold(name, wait, command, not_guest=False):
             if time.monotonic() >= deadline:
                 return refuse(name, "a backup is running" if name == MAINTENANCE else "guest maintenance is running")
             time.sleep(0.5)
+    if not_guest and (reason := touches_guest(name, command)):
+        return refuse(name, reason)
     # With the lock held, a marker of the other side is live only if backups overlap, and those never matter here.
     others = sorted(set(markers()) - {name}) if name == MAINTENANCE else [MAINTENANCE] * (MAINTENANCE in markers() and not not_guest)
     if others:
@@ -247,10 +250,12 @@ def hold(name, wait, command, not_guest=False):
     return status if status >= 0 else 128 - status
 
 
-def withdraw(name):
-    """End the recorded image before backup NAME, which made it, can replace it, even if the identity is unusable."""
+def withdraw(name, command):
+    """End the recorded image before the backup that made it, by NAME or COMMAND, can replace it, even if the identity
+    is unusable."""
     try:
-        if trusted(STATE / "recovery.json")["backup"] != name:
+        row = trusted(STATE / "recovery.json")
+        if row["backup"] != name and row.get("command") != digest(command):
             return
     except FAILURES:
         pass  # missing, or of no use to anyone
@@ -260,20 +265,20 @@ def withdraw(name):
 def start_covering(name, command):
     """The identity, if success of this backup is itself the proof of a new image of the guest. Whatever the record
     said about its last one ends here: after a failure, or without that promise, there is none until one is attested."""
-    withdraw(name)
+    withdraw(name, command)
     try:
         known = identity()
     except FAILURES as error:
         print(f"ducklab-backup-lease: {name} leaves no recovery receipt: {error}", file=sys.stderr, flush=True)
         return None
-    if name != known["backup"]:
+    if name != known["backup"] and command != known["command"]:
         return None
     (STATE / "recovery.json").unlink(missing_ok=True)
     if not known["verified_command"]:
         print(f"ducklab-backup-lease: {name} leaves no recovery receipt: verify its image, then attest it", file=sys.stderr, flush=True)
         return None
-    if command != known["command"]:
-        print(f"ducklab-backup-lease: {name} leaves no recovery receipt: another command", file=sys.stderr, flush=True)
+    if (name, command) != (known["backup"], known["command"]):
+        print(f"ducklab-backup-lease: {name} leaves no recovery receipt: another name or command", file=sys.stderr, flush=True)
         return None
     return known
 
@@ -288,7 +293,7 @@ def attest(taken, reference):
         raise ValueError("the reference is one short name, such as the generation")
     if known["backup"] in markers():
         raise ValueError("that backup is running or was interrupted")
-    record_recovery(known, "owner", moment.timestamp(), reference=reference)
+    record_recovery(known, "owner", moment.timestamp(), reference=reference, command=digest(known["command"]))
     return 0
 
 
@@ -312,8 +317,9 @@ def main():
     backup = commands.add_parser("backup")
     backup.add_argument("name")
     backup.add_argument("--wait", type=float, default=0, metavar="SECONDS", help="how long to wait for maintenance")
-    backup.add_argument("--not-guest", action="store_true", help="it neither stops nor copies the guest: only a live "
-                                                                 "run keeps it waiting, not an unresolved one")
+    backup.add_argument("--not-guest", action="store_true", help="it neither stops nor copies the guest: only a live run "
+                                                                 "keeps it waiting, not an unresolved one. Refused for "
+                                                                 "the guest's backup and without a sound ducklab-lease.json")
     commands.add_parser(MAINTENANCE)
     commands.add_parser("status")
     attesting = commands.add_parser("attest")

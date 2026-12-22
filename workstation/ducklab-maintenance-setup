@@ -79,6 +79,8 @@ def draft(guest_unit, target, wait, others):
             covering = command
             if not 0 <= wait < timeout:
                 raise ValueError(f"{unit} would be stopped after {timeout:.0f}s, so it cannot wait {wait}s first")
+        elif command == covering:
+            raise ValueError(f"{unit} runs the same command as {guest_unit}, so it covers the guest too; only one unit can")
         options = ["vm", "--wait", str(wait)] if number == 0 else [f"host{number if number > 1 else ''}", "--not-guest"]
         units[unit] = [*options, "--", *command]
         text += [f"# /etc/systemd/system/{unit}.d/ducklab-lease.conf", "[Service]", "ExecStart=",

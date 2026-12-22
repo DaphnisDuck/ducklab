@@ -210,7 +210,7 @@ class LeaseTest(unittest.TestCase):
         receipt = (self.state / "recovery.json").read_text()
         for command in (COPY, ["touch", str(self.root / "ran")]):
             output, status = self.run_it("backup", "vm", "--not-guest", "--", *command)
-            self.assertEqual((status, "covers the guest" in output), (2, True))
+            self.assertEqual((status, "covers the guest" in output), (75, True))
         self.assertFalse((self.root / "ran").exists())
         self.assertEqual((self.state / "recovery.json").read_text(), receipt)
         self.exit_of("maintenance", "--", "true")
@@ -218,6 +218,56 @@ class LeaseTest(unittest.TestCase):
         self.identify(units={"vm-copy.service": words, "host-copy.service": ["host", "--not-guest", "--", *HOST_COPY]})
         self.show_units(**{"vm-copy.service": self.unit(*words)})
         self.assertIsNone(self.told(), "nor as a reviewed unit")
+
+    def test_the_guests_backup_command_is_recognized_under_any_name(self):
+        ran = self.root / "ran"
+        copy = ["touch", str(ran)]
+        units = {"vm-copy.service": ["vm", "--", *copy], "host-copy.service": ["host", "--not-guest", "--", *HOST_COPY]}
+        self.identify(command=copy, units=units)
+        self.show_units(**{"vm-copy.service": self.unit("vm", "--", *copy)})
+        self.assertEqual(self.exit_of("maintenance", "--", "false"), 1)
+        receipt = (self.state / "recovery.json").read_text()
+        self.assertEqual(self.exit_of("backup", "host", "--not-guest", "--", *copy), 75)
+        self.assertEqual(self.exit_of("backup", "other", "--", *copy), 75, "held back by the unresolved run")
+        self.assertEqual((ran.exists(), (self.state / "recovery.json").read_text()), (False, receipt))
+        self.assertEqual(self.exit_of("backup", "host", "--not-guest", "--", "true"), 0, "the workstation's own still runs")
+        self.assertEqual((self.state / "recovery.json").read_text(), receipt)
+        self.exit_of("maintenance", "--", "true")
+        self.assertEqual(self.exit_of("backup", "other", "--", *copy), 0)
+        self.assertEqual((ran.exists(), (self.state / "recovery.json").exists()), (True, False), "it replaced that image")
+
+    def test_the_guests_command_ends_an_attested_image_even_with_a_damaged_identity(self):
+        self.identity.write_text("{torn")
+        self.assertEqual(self.exit_of("backup", "other", "--", "true"), 0)
+        self.assertTrue((self.state / "recovery.json").exists())
+        self.assertEqual(self.exit_of("backup", "other", "--", *COPY), 0)
+        self.assertFalse((self.state / "recovery.json").exists())
+
+    def test_without_a_sound_identity_no_backup_can_claim_not_to_touch_the_guest(self):
+        self.exit_of("maintenance", "--", "false")
+        receipt, ran = (self.state / "recovery.json").read_text(), self.root / "ran"
+        for case, damage in (("missing", self.identity.unlink), ("torn", lambda: self.identity.write_text("{torn")),
+                             ("writable by others", lambda: self.identity.chmod(0o666)),
+                             ("incomplete", lambda: self.identify(command=[])),
+                             ("a link", lambda: (self.identity.rename(self.root / "x"), self.identity.symlink_to(self.root / "x")))):
+            with self.subTest(case=case):
+                self.identify()
+                damage()
+                for name in ("vm", "host"):
+                    self.assertEqual(self.exit_of("backup", name, "--not-guest", "--", "touch", str(ran)), 75)
+                self.assertEqual((ran.exists(), (self.state / "recovery.json").read_text()), (False, receipt))
+        self.identity.unlink()
+        self.identify()
+        self.assertEqual(self.exit_of("backup", "host", "--not-guest", "--", *COPY[:2], "exit 7"), 7, "a distinct backup runs again")
+
+    def test_the_guests_command_cannot_be_reviewed_for_a_second_unit(self):
+        units = json.loads(self.identity.read_text())["units"]
+        for options in (["--not-guest"], []):
+            words = ["host", *options, "--", *COPY]
+            self.identify(units={**units, "host-copy.service": words})
+            self.show_units(**{"host-copy.service": self.unit(*words)})
+            self.assertIsNone(self.told())
+            self.assertIn("second unit", self.status()["units"])
 
     def test_the_command_may_have_its_own_double_dash(self):
         self.assertEqual(self.run_it("backup", "disk", "--", "printf", "%s ", "--", "a", "--", "b")[0], "-- a -- b ")
@@ -258,7 +308,7 @@ class LeaseTest(unittest.TestCase):
         refused("never identified")
 
     def test_only_a_success_of_exactly_that_command_counts_and_a_newer_failure_withdraws_the_last(self):
-        for name, command, recoverable in (("host", COPY, True), ("vm", ["true"], False), ("vm", COPY, True),
+        for name, command, recoverable in (("host", ["true"], True), ("host", COPY, False), ("vm", ["true"], False), ("vm", COPY, True),
                                            ("vm", ["sh", "-c", "exit 1"], False)):
             with self.subTest(name=name, command=command):
                 self.exit_of("backup", name, "--", *command)
