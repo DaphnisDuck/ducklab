@@ -5,7 +5,7 @@
 
 It builds a throwaway HOME, VM and approvals file, contacts nothing, and serves invented reports in the named
 folder through the real tool. The reader opens each printed path between the steps. Everything it wrote is removed
-at the end. Never name the live staging folder.
+at the end, and it fails if anything is left. Never name the live staging folder.
 """
 
 import hashlib
@@ -36,7 +36,7 @@ def main():
     def pause(text):
         print(f"\n{text}\nPress Enter when the reader has answered.", flush=True)
         if not sys.stdin.readline():
-            sys.exit("Stopped early; the folder was cleared.")
+            sys.exit("Stopped early.")
 
     active = False
     try:
@@ -52,7 +52,8 @@ def main():
             digests[project, identifier] = hashlib.sha256(raw).hexdigest()
         station.approve()
         active = True  # an activation that fails partway may already have written files
-        run("activate", "--reference", "00000000f001", "--root", root, "--no-ledger")
+        run("activate", "--reference", "00000000f001", "--root", root, "--no-ledger",
+            "--approvals-sha256", hashlib.sha256(station.approvals.read_bytes()).hexdigest())
         for (project, identifier), digest in digests.items():
             run("admit", "--project", project, "--report", identifier, "--report-sha256", digest)
         print("\nExpected canonical sha256 for each path:")
@@ -70,6 +71,8 @@ def main():
             subprocess.run([sys.executable, "-B", str(TOOL), "withhold", "--all"], env=station.env)
         station.cleanup()
         fixture.cleanup()
+        if left := os.listdir(root):
+            sys.exit(f"The proof failed: the folder still holds {len(left)} entries. Inspect and remove them by hand.")
     print("Done; the folder is empty and the throwaway stores are removed.")
 
 

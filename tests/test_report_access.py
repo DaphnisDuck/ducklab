@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import resource
+import shutil
 import signal
 import sqlite3
 import stat
@@ -69,6 +70,8 @@ class AccessTest(unittest.TestCase):
         return result
 
     def activate(self, reference=SCOPE, root=None, check=True, *args):
+        """The owner's command; the first one names the old files' digests unless ARGS say otherwise."""
+        args = args or (() if self.record().exists() else self.pins())
         return self.run_access("activate", "--reference", reference, "--root", root or self.root, *args, check=check)
 
     def refresh(self, *args, check=True):
@@ -97,10 +100,15 @@ class AccessTest(unittest.TestCase):
             self.legacy("admit", "--project", STANDING, "--report", identifier,
                         "--report-sha256", self.handoffs[identifier])
         self.legacy("revoke", "--report", withdrawn)
-        old = tree(self.station.config, self.station.state)
+        def old_files():
+            files = tree(self.station.approvals.parent, self.station.state)
+            return {path: files[path] for path in files if path in (str(self.station.approvals), str(self.ledger()))
+                    or path.startswith(str(self.station.state))}
+        old = old_files()
+        self.assertGreater(len(old), 3)
         fetched = self.fetches()
         self.activate()
-        self.assertEqual(old, tree(self.station.config, self.station.state))
+        self.assertEqual(old, old_files())
         self.assertEqual(self.fetches(), fetched)  # verified staged bytes were reused
         self.assertEqual(self.files(), sorted([f"{PROJECT}/{REPORT}.json", f"{STANDING}/{INDIVIDUAL}.json",
                                                f"{STANDING}/{active}.json"]))
@@ -281,11 +289,13 @@ class AccessTest(unittest.TestCase):
 
     def test_the_owner_can_pin_the_snapshot_and_confirm_that_there_was_no_ledger(self):
         self.seed_legacy(self.ids[0])
-        digests = [hashlib.sha256(path.read_bytes()).hexdigest() for path in (self.station.approvals, self.ledger())]
-        pins = ("--approvals-sha256", digests[0], "--ledger-sha256", digests[1])
-        for args, why in (((*pins[:3], "1" * 64), "approved snapshot"), (("--approvals-sha256", "1" * 64),
-                          "approved snapshot"), (("--ledger-sha256", ""), "approved snapshot"),
-                          (("--no-ledger",), "has records")):
+        pins = self.pins()
+        for args, why in (((*pins[:3], "1" * 64), "approved snapshot"), ((*pins[:1], "1" * 64, *pins[2:]),
+                          "approved snapshot"), (pins[:2], "needs both"), (pins[2:], "needs both"),
+                          (("--timeout", "30"), "needs both"), ((*pins[:3], ""), "needs both"),
+                          ((*pins[:3], pins[3].upper() + "0"), "needs both"), (("--no-ledger",), "needs both"),
+                          ((*pins, "--no-ledger"), "needs both"),
+                          ((*pins[:2], "--no-ledger"), "has records")):
             with self.subTest(args=args):
                 self.assertRefused(self.activate(SCOPE, None, False, *args), why)
                 self.assertRefused(self.refresh(check=False), "not activated")
@@ -303,7 +313,7 @@ class AccessTest(unittest.TestCase):
     def test_a_workstation_without_standing_admissions_activates_only_with_the_owners_confirmation(self):
         self.ledger().unlink()
         self.assertRefused(self.activate(check=False), "--no-ledger")
-        self.activate(SCOPE, None, True, "--no-ledger")
+        self.activate(SCOPE, None, True, *self.pins()[:2], "--no-ledger")
         self.assertFalse(self.ledger().exists())
         self.assertEqual(len(self.files()), 2)
 
@@ -356,7 +366,7 @@ class AccessTest(unittest.TestCase):
 
     def test_a_killed_activation_recovers_and_fetches_each_report_once(self):
         self.station.mode("hang")
-        job = subprocess.Popen(self.command("activate", "--reference", SCOPE, "--root", self.root),
+        job = subprocess.Popen(self.command("activate", "--reference", SCOPE, "--root", self.root, *self.pins()),
                                env=self.station.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         deadline = time.monotonic() + 20
         while not self.fetches() and time.monotonic() < deadline:
@@ -373,10 +383,11 @@ class AccessTest(unittest.TestCase):
         self.assertEqual((len(self.files()), self.fetches() - started), (2, 2))
 
     def test_bad_exports_are_bounded_and_one_failure_does_not_block_the_rest(self):
+        pins = self.pins()
         for mode, why in (("flood", "too large"), ("hang", "timed out"), ("tamper", "failed verification")):
             with self.subTest(mode=mode):
                 self.station.mode(mode)
-                command = ("activate", "--reference", SCOPE, "--root", self.root, "--timeout", "1")
+                command = ("activate", "--reference", SCOPE, "--root", self.root, "--timeout", "1", *pins)
                 started = time.monotonic()
                 self.assertRefused(self.run_access(*command, check=False), why)
                 self.assertLess(time.monotonic() - started, 15)
@@ -389,7 +400,7 @@ class AccessTest(unittest.TestCase):
     def test_a_refresh_stops_at_its_time_limit_and_the_next_one_continues(self):
         self.station.approve(*[(STANDING, *item) for item in self.handoffs.items()])
         self.station.mode("slow")  # two seconds a fetch
-        first = self.run_access("activate", "--reference", SCOPE, "--root", self.root, "--budget", "1", check=False)
+        first = self.activate(SCOPE, None, False, *self.pins(), "--budget", "1")
         self.assertRefused(first, "3 reports left for the next refresh")
         self.assertEqual(len(self.files()), 1)
         self.station.mode("")
@@ -420,6 +431,165 @@ class AccessTest(unittest.TestCase):
         store.write_bytes(b"not a database" * 100)
         self.assertRefused(self.refresh(check=False), "private store is unusable")
         self.assertEqual(self.files(), before)
+
+    def withdraw_then_withhold_all(self):
+        """A finished cutover, then one exact withdrawal and a full withholding. Returns the withdrawn key."""
+        gone = (STANDING, self.ids[0])
+        self.seed_legacy(*self.ids[:2])
+        self.activate(SCOPE, None, True, *self.pins())
+        self.assertIsNotNone(self.read(*gone))
+        self.withhold(*gone)
+        self.withhold()
+        self.assertEqual(self.files(), [])
+        return gone
+
+    def pins(self):
+        digests = [hashlib.sha256(path.read_bytes() if path.exists() else b"").hexdigest()
+                   for path in (self.station.approvals, self.ledger())]
+        return ("--approvals-sha256", digests[0], "--ledger-sha256", digests[1])
+
+    def test_a_lost_store_is_never_rebuilt_from_the_old_files(self):
+        self.withdraw_then_withhold_all()
+        store = self.store / "authority.sqlite3"
+        good, fetched = store.read_bytes(), self.fetches()
+        elsewhere = self.station.home / "elsewhere"
+        copies = self.station.home / "copies"
+        copies.mkdir(mode=0o700)
+        for path in (self.station.approvals, self.ledger()):
+            (copies / path.name).write_bytes(path.read_bytes())
+            (copies / path.name).chmod(0o600)
+        losses = {"empty": lambda: store.write_bytes(b""), "header only": lambda: store.write_bytes(good[:100]),
+                  "first page only": lambda: store.write_bytes(good[:4096]),
+                  "last page missing": lambda: store.write_bytes(good[:-4096]),
+                  "malformed": lambda: store.write_bytes(b"x" * len(good)), "deleted": store.unlink,
+                  "directory deleted": lambda: shutil.rmtree(self.store)}
+        for name, lose in losses.items():
+            lose()
+            for reference in (SCOPE, RESUME):  # the ended reference, and a fresh one
+                for extra in ((), ("--state", elsewhere), ("--approvals", copies / self.station.approvals.name)):
+                    with self.subTest(loss=name, reference=reference, extra=extra[:1]):
+                        result = self.activate(reference, None, False, *self.pins(), *extra)
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertNotIn("imported", result.stdout)
+                        self.assertNotEqual(self.refresh(check=False).returncode, 0)
+                        self.assertEqual((self.files(), self.fetches()), ([], fetched))
+        self.assertFalse(elsewhere.exists())
+
+    def record(self):
+        return self.station.config / "report-access.cutover.json"
+
+    def test_no_report_is_served_before_the_cutover_record_and_an_interrupted_import_can_be_retried(self):
+        for name, lose in (("store kept", lambda: None), ("store lost", lambda: shutil.rmtree(self.store)),
+                           ("nothing committed", lambda: (self.store / "authority.sqlite3").write_bytes(b""))):
+            with self.subTest(after=name):
+                self.station.config.chmod(0o500)  # the import commits, but its record can't be written
+                try:
+                    stopped = self.activate(SCOPE, None, False, *self.pins())
+                    self.assertNotEqual(stopped.returncode, 0)
+                    self.assertTrue((self.store / "authority.sqlite3").exists())
+                    self.assertEqual((self.files(), self.fetches(), self.record().exists()), ([], 0, False))
+                    self.assertNotEqual(self.refresh(check=False).returncode, 0)
+                    if name == "store kept":  # a withdrawal that can't be recorded yet must not strand the retry
+                        self.assertRefused(self.withhold(STANDING, INDIVIDUAL, check=False), "nothing is served until")
+                    self.assertEqual(self.files(), [])
+                finally:
+                    self.station.config.chmod(0o700)
+                lose()
+        self.activate(SCOPE, None, True, *self.pins())  # the same command again
+        self.assertEqual(len(self.files()), 2)
+        self.assertEqual(stat.S_IMODE(self.record().stat().st_mode), 0o600)
+        text = self.record().read_text()
+        for private in (str(self.station.home), SCOPE, REPORT, "PILOT"):
+            self.assertNotIn(private, text)
+
+    def test_an_older_copy_of_the_store_serves_nothing_until_every_later_withdrawal_is_in_it(self):
+        self.activate(SCOPE, None, True, *self.pins())
+        for identifier in self.ids:
+            self.admit(STANDING, identifier, self.handoffs[identifier])
+        store = self.store / "authority.sqlite3"
+        older = store.read_bytes()
+        first, second, _ = self.ids
+        self.withhold(STANDING, first)
+        self.withhold(STANDING, second)
+        self.withhold()
+        self.activate(RESUME)
+        served = self.files()
+        shutil.rmtree(self.root)
+        self.root.mkdir(mode=0o700)
+        store.write_bytes(older)
+
+        def nothing_served(result):
+            self.assertRefused(result, "different copy")
+            self.assertEqual(self.files(), [])
+        nothing_served(self.refresh(check=False))
+        nothing_served(self.admit("other", OTHER_REPORT, self.other_digest, check=False))
+        nothing_served(self.activate(SCOPE, None, False))
+        nothing_served(self.withhold(STANDING, first, check=False))
+        nothing_served(self.withhold(check=False))
+        nothing_served(self.activate(RESUME, None, False))
+        nothing_served(self.activate("dddddddddddd", None, False))
+        nothing_served(self.withhold(STANDING, second, check=False))
+        self.activate(RESUME)  # the last thing the copy lacked
+        self.assertEqual(self.files(), served)
+        self.assertRefused(self.admit(STANDING, first, self.handoffs[first], check=False), "was withdrawn")
+
+    def test_a_restored_store_serves_again_once_its_later_withdrawals_are_repeated(self):
+        self.activate(SCOPE, None, True, *self.pins())
+        for identifier in self.ids:
+            self.admit(STANDING, identifier, self.handoffs[identifier])
+        store = self.store / "authority.sqlite3"
+        older = store.read_bytes()
+        self.withhold(STANDING, self.ids[0])
+        self.withhold(STANDING, self.ids[1])
+        served, fetched = self.files(), self.fetches()
+        self.withhold()
+        store.write_bytes(older)
+        self.assertRefused(self.withhold(check=False), "different copy")
+        self.assertRefused(self.withhold(STANDING, self.ids[1], check=False), "different copy")
+        self.withhold(STANDING, self.ids[0])  # nothing is missing any more
+        self.refresh()
+        self.assertEqual(self.files(), [])
+        self.activate(RESUME)
+        self.assertEqual((self.files(), self.fetches()), (served, fetched))
+        exact = store.read_bytes()
+        store.unlink()
+        self.assertRefused(self.refresh(check=False), "restore it")
+        store.write_bytes(exact)
+        store.chmod(0o600)
+        self.refresh()  # an exact copy needs nothing more
+        self.assertEqual(self.files(), served)
+
+    def test_a_damaged_or_unsafe_cutover_record_stops_serving_but_never_a_withdrawal(self):
+        self.activate(SCOPE, None, True, *self.pins())
+        self.withhold(STANDING, INDIVIDUAL)
+        good, outside = self.record().read_bytes(), self.station.home / "outside.json"
+        other = json.dumps(dict(json.loads(good), binding="1" * 64)).encode()
+        outside.write_bytes(good)
+        outside.chmod(0o600)
+        damage = {"empty": lambda: self.record().write_bytes(b""), "cut": lambda: self.record().write_bytes(good[:-9]),
+                  "another store's": lambda: self.record().write_bytes(other), "missing": self.record().unlink,
+                  "shared": lambda: self.record().chmod(0o660), "linked": lambda: (
+                      self.record().unlink(), self.record().symlink_to(outside))}
+        for name, change in damage.items():
+            with self.subTest(record=name):
+                change()
+                before = self.files()
+                for command in (("refresh",), ("activate", "--reference", SCOPE, "--root", self.root),
+                                ("activate", "--reference", RESUME, "--root", self.root),
+                                ("admit", "--project", "other", "--report", OTHER_REPORT, "--report-sha256",
+                                 self.other_digest)):
+                    self.assertNotEqual(self.run_access(*command, check=False).returncode, 0, command)
+                    self.assertEqual(self.files(), before)
+                self.record().unlink(missing_ok=True)
+                self.record().write_bytes(good)
+                self.record().chmod(0o600)
+                self.refresh()
+        self.record().write_bytes(b"")
+        self.assertRefused(self.withhold(PROJECT, REPORT, check=False), "nothing is served until this is fixed")
+        self.assertIsNone(self.read(PROJECT, REPORT))
+        self.record().write_bytes(good)
+        self.refresh()  # the recorded withdrawal is finished
+        self.assertIsNone(self.read(PROJECT, REPORT))
 
     def test_lookup_reads_only_the_exact_file(self):
         self.activate()
@@ -513,7 +683,8 @@ class AccessTest(unittest.TestCase):
         self.station.approve((PROJECT, REPORT, self.digest), *[(STANDING, *item) for item in handoffs.items()])
         retired, active, later = self.ids
         self.seed_legacy(retired, active)  # one spare slot, so the second admission retires the first
-        self.activate()
+        self.assertIn("1 of the approved reports had been retired by the old tool only for capacity",
+                      self.activate().stdout)
         for identifier in (retired, active):
             self.assertEqual(self.read(STANDING, identifier)["sha256"], self.handoffs[identifier])
         self.legacy("admit", "--project", STANDING, "--report", later, "--report-sha256", self.handoffs[later])
@@ -544,6 +715,22 @@ class AccessTest(unittest.TestCase):
                                  text=True, timeout=120)
         self.assertNotEqual(refused.returncode, 0)
         self.assertEqual(self.files(), ["mine.txt"])
+        (self.root / "mine.txt").unlink()
+
+    def test_the_reader_proof_reports_what_it_could_not_remove(self):
+        proof = Path(__file__).with_name("report_access_reader_proof.py")
+        job = subprocess.Popen([sys.executable, "-B", str(proof), str(self.root)], stdin=subprocess.PIPE,
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        for line in job.stdout:
+            if line.startswith("Press Enter"):
+                break
+        (self.root / "synthetic-a/stranger.txt").write_text("not the tool's")
+        output, errors = job.communicate(timeout=60)  # and the reader stops early
+        self.assertNotEqual(job.returncode, 0)
+        self.assertIn("still holds", errors)
+        self.assertNotIn("cleared", output + errors)
+        self.assertNotIn("Done", output)
+        self.assertEqual(self.files(), ["synthetic-a/stranger.txt"])
 
 
 if __name__ == "__main__":
