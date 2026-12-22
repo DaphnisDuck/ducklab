@@ -28,6 +28,7 @@ HELPER = "sudo -n /usr/local/libexec/ducklab/ducklab-maintenance"
 STAGE = Path(__file__).resolve().parent / "ducklab-tool-stage"
 # The guest's root program checks this again. Here it only keeps an odd answer from costing the night.
 OFFER = re.compile(r"(glow) (\d{1,6}(?:\.\d{1,6}){1,3}) ([0-9a-f]{64})\n")
+CHECKED = re.compile(r"none (\d{4}-\d\d-\d\d)\n")
 RECOVERY = re.compile(r"([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}) (\d{1,12})")
 ALIAS = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
 DONE, UNSETTLED, OWNER, DEFERRED = 0, 1, 3, 75
@@ -56,27 +57,41 @@ def settings():
         if not stat.S_ISREG(status.st_mode) or status.st_uid != os.getuid() or status.st_mode & 0o077:
             raise ValueError("maintenance.json must be your own regular file with mode 0600")
         document = json.loads(file.read(16 * 1024))
-    if not isinstance(document, dict) or set(document) != {"schema", "admin_alias", "guest_alias", "relay_ensure", "relay_restart"} \
+    if not isinstance(document, dict) or set(document) - {"ssh_config"} != {"schema", "admin_alias", "guest_alias", "relay_ensure", "relay_restart"} \
             or document["schema"] != SCHEMA or not all(isinstance(document[name], str) and ALIAS.fullmatch(document[name])
                                                        for name in ("admin_alias", "guest_alias")) \
             or document["admin_alias"] == document["guest_alias"]:
         raise ValueError(f"maintenance.json must be a {SCHEMA} document with admin_alias, guest_alias (another one), "
-                         "relay_ensure and relay_restart")
+                         "relay_ensure and relay_restart; ssh_config is optional")
     for name in ("relay_ensure", "relay_restart"):
         if not isinstance(document[name], list) or not all(isinstance(part, str) for part in document[name]):
             raise ValueError(f"{name} must be a command as a list of strings, or empty")
-    return document
+    options = own_ssh_config(document["ssh_config"]) if "ssh_config" in document else []
+    return dict(document, **{f"{name}_route": [*options, "--", document[f"{name}_alias"]] for name in ("admin", "guest")})
 
 
-def ssh_command(alias, command):
-    """OpenSSH as the owner configured it, host key check included, and never a question."""
+def own_ssh_config(path):
+    """The options that make ssh read this file instead of the account's and the system's own, whose includes may not
+    load everywhere. It decides about keys and host keys, so nobody else may be able to change it."""
+    if not isinstance(path, str) or not os.path.isabs(path):
+        raise ValueError("ssh_config must be an absolute path")
+    file = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    status = os.fstat(file)
+    os.close(file)
+    if not stat.S_ISREG(status.st_mode) or status.st_uid != os.getuid() or status.st_mode & 0o022:
+        raise ValueError("ssh_config must be your own regular file that nobody else can write")
+    return ["-F", path]
+
+
+def ssh_command(route, command):
+    """OpenSSH as the owner configured it, host key check included, and never a question. ROUTE is from settings()."""
     return ["ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=15",
-            "-o", "ServerAliveCountMax=4", "--", alias, command]
+            "-o", "ServerAliveCountMax=4", *route, command]
 
 
-def ssh(alias, arguments, timeout):
+def ssh(route, arguments, timeout):
     """(exit status, last line of output) of one fixed guest command; 255 when there was no answer."""
-    command = ssh_command(alias, " ".join([HELPER, *arguments]))
+    command = ssh_command(route, " ".join([HELPER, *arguments]))
     try:
         result = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                 text=True, errors="replace", timeout=timeout)
@@ -102,27 +117,36 @@ def relay(command):
         say(f"relay command did not succeed ({status})")
 
 
-def offered():
-    """The start's arguments for a tool that the stager has verified and handed to the guest's ordinary account.
-
-    Only this names what may be activated, over the owner's own route; the copied file cannot.
-    """
+def stager(action, seconds):
+    """What the tool stager answers, or nothing: it can neither fail a run nor hold it up for long."""
     try:
-        shown = subprocess.run([sys.executable, "-I", str(STAGE), "offer"], env=dict(os.environ, HOME=str(HOME)),
+        shown = subprocess.run([sys.executable, "-I", str(STAGE), action], env=dict(os.environ, HOME=str(HOME)),
                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
-                               errors="replace", timeout=90)
+                               errors="replace", timeout=seconds)
     except (OSError, subprocess.TimeoutExpired):
-        return []
-    found = OFFER.fullmatch(shown.stdout) if shown.returncode == 0 else None
-    return ["--tool", *found.groups()] if found else []
+        return ""
+    return shown.stdout if shown.returncode == 0 else ""
+
+
+def offered():
+    """The start's arguments for the tool that needs no owner: the version that the stager has verified and handed to
+    the guest's ordinary account, or that this week's check found no update. Without either, the guest keeps it due.
+
+    Only this says so, over the owner's own route; nothing that the ordinary account can write does.
+    """
+    answer = stager("offer", 90)
+    if found := OFFER.fullmatch(answer):
+        return ["--tool", *found.groups()]
+    checked = CHECKED.fullmatch(answer)
+    return ["--no-tool", checked[1]] if checked else []
 
 
 class Guest:
-    def __init__(self, alias):
-        self.alias = alias
+    def __init__(self, route):
+        self.route = route
 
     def ask(self, *arguments, timeout=60):
-        status, line = ssh(self.alias, list(arguments), timeout)
+        status, line = ssh(self.route, list(arguments), timeout)
         return status, line
 
     def status(self):
@@ -179,14 +203,14 @@ def verify(guest, run, patience):
 
 
 def maintain(mode, config):
-    guest, run = Guest(config["admin_alias"]), uuid.uuid4().hex[:12]
+    guest, run = Guest(config["admin_route"]), uuid.uuid4().hex[:12]
     before = guest.status()
     if before is None:
         say("the guest or its maintenance service is not available")
         return DEFERRED
     relay(config["relay_ensure"])
     image = RECOVERY.fullmatch(os.environ.get("DUCKLAB_RECOVERY", ""))  # from the lease; without it the guest refuses
-    tool = offered() if mode != "preflight" and "tools" in (before.get("weekly_due") or []) else []
+    tool = offered() if mode != "preflight" and "automatic" in (before.get("weekly_due") or []) else []
     code, line = guest.ask("start", mode, "--run", run, "--host-time", str(int(clock())),
                            *(["--recovery-target", image[1], "--recovery-at", image[2]] if image else []), *tool)
     if code not in (0, 255):
@@ -249,7 +273,11 @@ def main(arguments):
     except (ValueError, OSError) as error:
         say(f"not started: {error}")
         return OWNER
-    return maintain(arguments[0], config)
+    result = maintain(arguments[0], config)
+    if arguments[0] != "preflight" and result != UNSETTLED:
+        # Last, so it takes nothing from the window; under the lease, so no backup of the guest is running.
+        stager("deliver", 10 * 60)
+    return result
 
 
 if __name__ == "__main__":

@@ -25,7 +25,7 @@ class HostTest(MaintenanceTest):
         loader.exec_module(self.host)
         self.config = self.root / "maintenance.json"
         self.settings()
-        self.up, self.asked, self.relayed = True, [], []
+        self.up, self.asked, self.words, self.relayed = True, [], [], []
         self.stager = self.root / "ducklab-tool-stage"
         self.staged("exit 9")
         for name, value in dict(CONFIG=self.config, STAGE=self.stager, ssh=self.ssh, sleep=self.sleep, clock=lambda: self.guest.clock,
@@ -54,6 +54,7 @@ class HostTest(MaintenanceTest):
 
     def ssh(self, alias, arguments, timeout):
         self.asked.append(arguments[0])
+        self.words.append(arguments)
         if not self.up:
             return 255, ""
         output = io.StringIO()
@@ -215,13 +216,50 @@ class OutcomeTest(HostTest):
 
     def test_a_failed_tool_asks_for_the_owner(self):
         self.guest.at(4, 0, SUNDAY)
-        (self.root / "etc/tools.json").write_text("{}")
+        self.approve()
         self.guest.tools = {"tools": [dict(name="glow", outcome="rolled-back")]}
         self.assertEqual(self.go(), OWNER)
 
 
 class ToolOfferTest(HostTest):
     LINE = f"glow 3.2.0 {'a' * 64}"
+
+    def tool_words(self):
+        """The part of the last start that speaks about the automatic tool."""
+        words = next(argv for argv in reversed(self.words) if argv[0] == "start")
+        return [word for word in words if word in ("--tool", "--no-tool")]
+
+    def test_a_missed_sunday_check_is_made_up_on_monday_and_activated_exactly_once(self):
+        activated = {"tools": [dict(name="glow", outcome="activated", reason="")]}
+        self.guest.tools = activated
+        for day, answer, ran, word in (((2026, 12, 27), "exit 1", 0, []), ((2026, 12, 28), f"echo {self.LINE}", 1, ["--tool"]),
+                                       ((2026, 12, 29), f"echo {self.LINE}", 0, [])):
+            with self.subTest(day=day):
+                self.staged(f'[ "$1" = offer ] && {answer}')
+                self.guest.at(4, 0, day)
+                self.guest.calls.clear()
+                self.assertEqual(self.go(), DONE)
+                self.assertEqual((len(self.offered()), self.tool_words()), (ran, word))
+                self.assertFalse(self.hold())
+
+    def test_a_checked_week_without_an_update_is_passed_on_and_quiet(self):
+        self.guest.at(4, 0, SUNDAY)
+        self.staged('[ "$1" = offer ] && echo none 2026-12-27')
+        self.assertEqual(self.go(), DONE)
+        self.assertEqual((self.tool_words(), self.offered(), self.status()["tools"]), (["--no-tool"], [], []))
+        self.assertIsNone(json.loads((self.state / "weekly.json").read_text())["waiting"])
+
+    def test_candidates_are_delivered_after_a_settled_run_and_never_change_its_result(self):
+        self.staged(f'echo "$1" >> "{self.root}/asked"; exit 1')
+        asked = self.root / "asked"
+        self.assertEqual(self.go(), DONE)
+        self.assertEqual(asked.read_text().split(), ["deliver"])
+        self.guest.busy = ["agent-session"]
+        self.assertEqual(self.go(), DEFERRED)
+        self.assertEqual(asked.read_text().split(), ["deliver"] * 2, "copying a file disturbs nobody")
+        self.guest.busy, self.guest.updates, self.guest.upgrade_status = [], {"sudo": "2"}, 100
+        self.assertEqual(self.go(), UNSETTLED)
+        self.assertEqual(asked.read_text().split(), ["deliver"] * 2, "an unsettled guest is left alone")
 
     def offered(self):
         return [argv[-1] for name, argv, _ in self.guest.calls if name == "tools"]
@@ -230,6 +268,7 @@ class ToolOfferTest(HostTest):
         self.staged(f'[ "$1" = offer ] && echo "$1" >> "{self.root}/offers" && echo "{self.LINE}"')
         self.assertEqual(self.go(), DONE)
         self.assertFalse((self.root / "offers").exists(), "nothing weekly is due, so nothing is copied")
+        self.assertEqual(self.tool_words(), [])
         self.guest.at(4, 0, SUNDAY)
         self.assertEqual(self.go(), DONE)
         manifest = json.loads((self.state / "tools.json").read_text())["tools"]
@@ -239,7 +278,8 @@ class ToolOfferTest(HostTest):
     def test_no_stager_or_a_strange_answer_never_costs_the_night(self):
         self.guest.updates = {"sudo": "2"}
         for number, script in enumerate(("exit 1", "echo glow; echo", f"echo '{self.LINE} --run x'", f"echo 'claude 2.1.360 {'a' * 64}'",
-                                         f"echo '{self.LINE}'; exit 1"), 3):
+                                         f"echo '{self.LINE}'; exit 1", "echo none today",
+                                         "echo 'none 2026-12-20 x'"), 3):
             with self.subTest(script=script):
                 self.weekly()
                 self.guest.updates = {"sudo": str(number)}
@@ -269,10 +309,52 @@ class InterfaceTest(HostTest):
 
     def test_the_ssh_call_is_noninteractive_and_names_one_fixed_program(self):
         with mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "{}", "")) as called:
-            self.real_ssh("guest-admin", ["reboot", "--run", "0" * 12], 5)
+            self.real_ssh(["--", "guest-admin"], ["reboot", "--run", "0" * 12], 5)
         argv = called.call_args.args[0]
         self.assertEqual(argv[-3:], ["--", "guest-admin", "sudo -n /usr/local/libexec/ducklab/ducklab-maintenance reboot --run " + "0" * 12])
         self.assertIn("BatchMode=yes", argv)
+
+    def test_an_ssh_configuration_must_be_the_owners_own_private_file(self):
+        config = self.root / "ssh_config"
+        config.write_text("Host guest-admin\n")
+        for mode, target, good in ((0o600, config, True), (0o644, config, True), (0o666, config, False), (0o620, config, False),
+                                   (0o600, "ssh_config", False), (0o600, "/etc/passwd", False), (0o600, self.root / "missing", False)):
+            with self.subTest(mode=oct(mode), target=str(target)):
+                config.chmod(mode)
+                self.settings(ssh_config=str(target))
+                if good:
+                    self.assertEqual(self.host.settings()["admin_route"], ["-F", str(config), "--", "guest-admin"])
+                    self.assertEqual(self.host.settings()["guest_route"], ["-F", str(config), "--", "guest"])
+                else:
+                    with self.assertRaises((ValueError, OSError)):
+                        self.host.settings()
+        link = self.root / "link"
+        link.symlink_to(config)
+        config.chmod(0o600)
+        self.settings(ssh_config=str(link))
+        with self.assertRaises(OSError):
+            self.host.settings()
+
+    def test_the_documented_grammar_admits_every_command_that_is_sent_and_nothing_longer(self):
+        guide = (ROOT / "docs/scheduled-maintenance.md").read_text()
+        grammar = re.search(r"^ *(\^sudo -n /usr/local/libexec/ducklab/ducklab-maintenance .+\$)$", guide, re.M)[1]
+        self.guest.updates = {"linux-image-cloud-amd64": "2"}
+        self.guest.on["install"] = lambda: setattr(self.guest, "kernels", ("6.12.1", "6.12.2"))
+        for mode, answer in (("scheduled", f"echo glow 3.2.0 {'a' * 64}"), ("manual", "echo none 2026-12-20"), ("preflight", "exit 1")):
+            self.weekly()
+            self.guest.at(4)
+            self.staged(answer)
+            self.go(mode)
+        sent = {" ".join([self.host.HELPER, *words]) for words in self.words}
+        self.assertEqual({command.split()[3] for command in sent}, {"status", "start", "reboot", "verify"})
+        for flag in ("--tool", "--no-tool", "--recovery-target"):
+            self.assertTrue(any(flag in command for command in sent), flag)
+        for command in sent:
+            self.assertRegex(command, grammar)
+            for more in (" --accept", ";id", " --repaired", "\nid"):
+                self.assertNotRegex(command + more, grammar)
+        for other in ("pause 1", "run", "verify", "resume", "volatile", "start scheduled"):
+            self.assertNotRegex(f"{self.host.HELPER} {other}", grammar)
 
     def real_ssh(self, *arguments):
         loader = SourceFileLoader("ducklab_maintenance_host_real", str(HOST))

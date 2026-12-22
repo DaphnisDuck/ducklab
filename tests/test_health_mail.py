@@ -222,6 +222,20 @@ class HealthMailTest(unittest.TestCase):
                          ["-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "--", "guest",
                           'exec "$HOME/.local/bin/ducklab-maintain" summary'])
 
+    def test_the_owners_own_ssh_configuration_is_used_when_named_and_only_if_nobody_else_can_change_it(self):
+        config = self.root / "ssh_config"
+        config.write_text("Host guest\n")
+        config.chmod(0o600)
+        self.settings(ssh_config=str(config))
+        self.assertEqual(self.run_mail().returncode, 0)
+        self.assertEqual((self.root / "ssh.args").read_text().splitlines()[5:9], ["-F", str(config), "--", "guest"])
+        (self.root / "ssh.args").unlink()
+        for path, mode in ((config, 0o666), ("ssh_config", 0o600), (self.root / "missing", 0o600)):
+            config.chmod(mode)
+            self.settings(ssh_config=str(path))
+            self.assertEqual(self.run_mail().returncode, 2)
+        self.assertFalse((self.root / "ssh.args").exists())
+
     def test_settings_must_be_private_and_exact(self):
         for change in (dict(mode=0o644), dict(to="a@example.invalid\nBcc: b@example.invalid"), dict(ssh_alias="-oProxyCommand=x"),
                        dict(sendmail="relay"), dict(extra=1)):

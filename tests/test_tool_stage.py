@@ -211,6 +211,7 @@ class DiscoverTest(StageTest):
         tools = self.catalog()["tools"]
         self.assertEqual(tools["codex"]["files"], {"codex": sha(b"codex"), "codex-code-mode-host": sha(b"host"),
                                                    "codex-resources/bwrap": sha(b"bwrap")})
+        self.run_it("deliver")
         self.assertEqual(len(self.status()["candidates"]), 4, "Glow needs nobody")
         shown = self.run_it("show")
         for text in ("claude 2.1.360", sha(b"claude"), "glow 3.2.0"):
@@ -237,17 +238,21 @@ class DiscoverTest(StageTest):
     def test_the_same_candidate_keeps_its_identity_and_replaced_or_withdrawn_files_do_not(self):
         self.github("herdrdev/herdr", "v0.9.6", {"herdr-linux-x86_64": b"herdr"})
         self.discover()
+        self.run_it("deliver")
         first = self.status()["candidates"]
         self.at(2027, 1, 3, 0, 30)
         self.discover()
+        self.run_it("deliver")
         self.assertEqual(self.status()["candidates"], first)
         self.github("herdrdev/herdr", "v0.9.6", {"herdr-linux-x86_64": b"other"})
         self.at(2027, 1, 10, 0, 30)
         self.discover()
+        self.run_it("deliver")
         self.assertEqual((len(first), len(set(first + self.status()["candidates"]))), (1, 2))
         self.github("herdrdev/herdr", "v0.9.5", {})
         self.at(2027, 1, 17, 0, 30)
         self.discover()
+        self.run_it("deliver")
         self.assertEqual((self.status()["candidates"], self.staged()), ([], []))
 
     def test_only_the_latest_version_of_a_tool_stays_and_damaged_files_are_staged_again(self):
@@ -347,6 +352,12 @@ class IntegrityTest(StageTest):
                 self.glow("3.2.0", members)
                 self.refused("glow", reason)
         self.assertFalse((self.root / "glow").exists())
+
+    def test_a_file_name_that_a_shell_could_misread_is_refused(self):
+        for name in ("codex-resources/a b", "codex-resources/$(x)", "codex-resources/'", "codex-resources/-r"):
+            with self.subTest(name=name):
+                self.codex("0.180.0", extra=[(name, b"x")])
+                self.refused("codex", "archive-files")
 
     def test_an_archive_that_unpacks_to_too_much_or_is_damaged_is_refused(self):
         with mock.patch.object(self.stage, "UNPACKED_BYTES", 10 ** 5):
@@ -464,35 +475,99 @@ class SkillsTest(StageTest):
 
 
 class HandOverTest(StageTest):
-    def pushed(self):
-        folder = self.home / "incoming/ducklab-tools"
-        return {str(path.relative_to(folder)): path.read_bytes() for path in folder.rglob("*") if path.is_file()}
+    def setUp(self):
+        super().setUp()
+        self.incoming = self.home / "incoming/ducklab-tools"
+
+    def held(self):
+        """What lies in the guest account's folder, without the stager's own lock file."""
+        return {str(path.relative_to(self.incoming)): path.read_bytes() for path in self.incoming.rglob("*")
+                if path.is_file() and path.name != ".ducklab-tool-stage.lock"}
+
+    def last(self):
+        row = json.loads((self.state / "receipts.jsonl").read_text().splitlines()[-1])
+        return row["tool"], row["version"], row["outcome"]
 
     def test_glow_is_handed_over_and_offered_by_digest(self):
         self.glow("3.2.0")
         self.discover()
-        for _ in range(2):  # again, when it is there already
-            self.assertEqual(self.run_it("offer").split(), ["glow", "3.2.0", sha(b"glow 3.2.0")])
-            self.assertEqual(self.pushed(), {"glow-3.2.0/glow": b"glow 3.2.0"})
-        self.assertTrue(os.access(self.home / "incoming/ducklab-tools/glow-3.2.0/glow", os.X_OK))
+        for outcome in ("handed-over", "present"):
+            self.assertEqual(self.run_it("offer"), f"glow 3.2.0 {sha(b'glow 3.2.0')}\n")
+            self.assertEqual(self.held(), {"glow-3.2.0/glow": b"glow 3.2.0"})
+            self.assertEqual(self.last(), ("glow", "3.2.0", outcome))
+        self.assertTrue(os.access(self.incoming / "glow-3.2.0/glow", os.X_OK))
 
-    def test_nothing_that_needs_the_owner_or_is_not_what_was_verified_is_offered(self):
-        self.assertEqual(self.run_it("offer"), "", "nothing was ever discovered")
-        self.github("herdrdev/herdr", "v0.9.6", {"herdr-linux-x86_64": b"herdr"})
+    def test_only_a_check_of_this_week_can_say_that_there_is_nothing_or_offer_something(self):
+        self.assertEqual(self.run_it("offer"), "", "never checked")
+        self.discover()
+        self.assertEqual(self.run_it("offer"), "none 2026-12-27\n")
+        self.at(2027, 1, 2, 4, 0)
+        self.assertEqual(self.run_it("offer"), "none 2026-12-27\n", "still the same week")
+        self.at(2027, 1, 3, 4, 0)
+        self.assertEqual(self.run_it("offer"), "", "the timer has not run this week")
+        self.web["https://api.github.com/repos/charmbracelet/glow/releases/latest"] = OSError()
+        self.discover()
+        self.assertEqual(self.run_it("offer"), "", "the vendor could not be reached")
+        self.glow("3.2.0")
+        self.at(2027, 1, 4, 0, 30)
+        self.discover()
+        self.assertEqual(self.run_it("offer").split()[0], "glow")
+        self.at(2027, 1, 10, 4, 0)
+        self.assertEqual(self.run_it("offer"), "", "last week's version is not this week's answer")
+
+    def test_without_an_answer_from_the_guest_there_is_no_statement(self):
+        self.guest_says("", 255)
         self.discover()
         self.assertEqual(self.run_it("offer"), "")
+
+    def test_files_that_changed_here_are_not_offered_and_are_staged_again_the_next_night(self):
         self.glow("3.2.0")
-        self.at(2027, 1, 3, 0, 30)
         self.discover()
         (self.cache / "glow-3.2.0/glow").write_bytes(b"changed")
         self.assertEqual(self.run_it("offer"), "")
-        self.assertFalse((self.home / "incoming").exists())
+        self.assertFalse(self.incoming.exists())
+        self.at(2026, 12, 28, 0, 30)
+        self.discover()
+        self.assertEqual(self.run_it("offer").split()[0], "glow")
 
     def test_a_failed_hand_over_is_still_offered_so_that_the_guest_waits_for_it(self):
         self.glow("3.2.0")
         self.discover()
         self.guest_says("", 255)
         self.assertEqual(self.run_it("offer").split()[0], "glow")
+        self.assertEqual(self.last(), ("glow", "3.2.0", "failed"))
+
+    def test_a_folder_with_other_content_is_reported_every_time_and_never_touched(self):
+        self.codex("0.180.0")
+        self.discover()
+        good = {"codex": b"codex", "codex-code-mode-host": b"host", "codex-resources/bwrap": b"bwrap"}
+        folder = self.incoming / "codex-0.180.0"
+
+        def lay(files, mode=0o755):
+            shutil.rmtree(folder, ignore_errors=True)
+            for name, data in files.items():
+                (folder / name).parent.mkdir(parents=True, exist_ok=True)
+                (folder / name).write_bytes(data)
+                (folder / name).chmod(mode)
+        for case, files, mode in (("empty", {}, 0o755), ("one file missing", {"codex": b"codex"}, 0o755),
+                                  ("one file different", dict(good, codex=b"mine"), 0o755), ("not executable", good, 0o644)):
+            with self.subTest(case=case):
+                lay(files, mode)
+                folder.mkdir(parents=True, exist_ok=True)
+                before = self.held()
+                for _ in range(2):
+                    self.run_it("deliver")
+                    self.assertEqual(self.last(), ("codex", "0.180.0", "collision"))
+                self.assertEqual(self.held(), before)
+        shutil.rmtree(folder)
+        folder.symlink_to(self.root / "elsewhere")
+        self.run_it("deliver")
+        self.assertEqual((self.last()[2], folder.is_symlink()), ("collision", True))
+        folder.unlink()
+        lay(dict(good, **{"mine.txt": b"notes"}))
+        self.run_it("deliver")
+        self.assertEqual(self.last()[2], "present", "the same files, whoever put them there")
+        self.assertIn("codex-0.180.0/mine.txt", self.held())
 
     def test_a_copy_cut_between_two_files_is_not_kept_and_the_next_one_succeeds(self):
         self.codex("0.180.0")
@@ -500,27 +575,109 @@ class HandOverTest(StageTest):
         ssh = (self.stubs / "ssh").read_text()
         # The guest sees the stream end after the first file: its header and one block of content.
         self.stub("ssh", ssh.replace('exec sh -c "$last"', 'sh -c "head -c 1024 | (cat; cat >/dev/null) | ( $last )"'))
-        with self.assertRaises(ValueError):
-            self.run_it("push", "codex")
-        self.assertFalse((self.home / "incoming/ducklab-tools/codex-0.180.0").exists())
+        for _ in range(3):
+            self.run_it("deliver")
+        self.assertEqual((self.last()[2], self.held()), ("failed", {}), "and what was cut short does not pile up")
         self.stub("ssh", ssh)
-        self.run_it("push", "codex")
-        self.assertEqual(len(self.pushed()), 3)
+        (self.incoming / ".ducklab-tool-stage.codex").mkdir()  # left by a copy whose guest lost power
+        (self.incoming / ".ducklab-tool-stage.codex/codex").write_text("half")
+        self.run_it("deliver")
+        self.assertEqual((self.last()[2], len(self.held())), ("handed-over", 3))
 
-    def test_the_owner_hands_over_a_candidate_by_name(self):
+    def test_a_guest_with_little_space_gets_nothing(self):
         self.codex("0.180.0")
         self.discover()
-        shown = self.run_it("push", "codex")
-        self.assertEqual(self.code, 0)
-        self.assertEqual(set(self.pushed()), {"codex-0.180.0/codex", "codex-0.180.0/codex-code-mode-host", "codex-0.180.0/codex-resources/bwrap"})
-        entry = json.loads(shown[shown.index("{"):])
+        with mock.patch.object(self.stage, "GUEST_FREE_BYTES", 2 ** 60):
+            self.run_it("deliver")
+        self.assertEqual((self.last()[2], self.held()), ("no-space", {}))
+
+    def test_a_candidate_is_in_the_guest_before_the_owner_is_asked_about_it(self):
+        self.codex("0.180.0")
+        self.github("herdrdev/herdr", "v0.9.6", {"herdr-linux-x86_64": b"herdr"})
+        self.discover()
+        self.assertEqual(self.status()["candidates"], [], "there is nothing to try yet")
+        self.run_it("deliver")
+        self.assertEqual(set(self.held()), {"codex-0.180.0/codex", "codex-0.180.0/codex-code-mode-host",
+                                            "codex-0.180.0/codex-resources/bwrap", "herdr-0.9.6/herdr"})
+        self.assertEqual(len(self.status()["candidates"]), 2)
+        shown = self.run_it("show")
+        entry = json.loads(next(line for line in shown.splitlines() if '"codex"' in line).split("tools.json: ")[1])
         self.assertEqual((entry["approval"], entry["acceptance"], entry["version"]), ("", "", "0.180.0"), "the owner fills these in")
-        last = json.loads((self.state / "receipts.jsonl").read_text().splitlines()[-1])
-        self.assertEqual((last["tool"], last["version"], last["outcome"]), ("codex", "0.180.0", "handed-over"))
-        self.assertIn("-- guest ", (self.root / "ssh.log").read_text())
-        self.assertNotIn("guest-admin", (self.root / "ssh.log").read_text())
+        receipts = (self.state / "receipts.jsonl").read_text()
+        self.run_it("deliver")
+        self.assertEqual((self.state / "receipts.jsonl").read_text(), receipts, "once is enough")
+
+    def test_a_candidate_that_cannot_be_handed_over_for_days_is_reported(self):
+        self.codex("0.180.0")
+        self.discover()
+        (self.incoming / "codex-0.180.0").mkdir(parents=True)
+        for day, failing in ((27, 0), (29, 0), (30, 1)):
+            self.at(2026, 12, day, 4, 10)
+            self.discover()
+            self.run_it("deliver")
+            self.assertEqual((self.status()["failing"], self.status()["candidates"]), (failing, []))
+        (self.incoming / "codex-0.180.0").rmdir()
+        self.run_it("deliver")
+        self.assertEqual((self.status()["failing"], len(self.status()["candidates"])), (0, 1))
+
+    def test_the_guest_keeps_two_versions_of_a_tool_and_only_the_stagers_own_files_are_removed(self):
+        for day, version in ((27, "0.180.0"), (34, "0.181.0"), (41, "0.182.0")):
+            self.at(*(2026, 12, day) if day < 32 else (2027, 1, day - 31), 0, 30)
+            self.codex(version)
+            self.discover()
+            self.run_it("deliver")
+            if version == "0.180.0":
+                (self.incoming / "codex-0.180.0/codex").write_text("the owner's own build")
+        self.assertEqual({name.split("/")[0] for name in self.held()}, {"codex-0.180.0", "codex-0.181.0", "codex-0.182.0"})
+        self.assertEqual([name for name in self.held() if "0.180.0" in name], ["codex-0.180.0/codex"])
+
+    def test_a_replaced_release_replaces_only_the_stagers_own_copy(self):
+        self.github("herdrdev/herdr", "v0.9.6", {"herdr-linux-x86_64": b"herdr"})
+        self.discover()
+        self.run_it("deliver")
+        self.github("herdrdev/herdr", "v0.9.6", {"herdr-linux-x86_64": b"again"})
+        self.at(2027, 1, 3, 0, 30)
+        self.discover()
+        self.run_it("deliver")
+        self.assertEqual((self.last()[2], self.held()), ("handed-over", {"herdr-0.9.6/herdr": b"again"}))
+
+    def test_skills_are_reviewed_here_and_only_copied_on_request(self):
+        entry = dict(version="1.3.3", integrity={"commit": "b" * 40}, files={"source.tar": sha(b"x")}, id="d" * 64, at=0)
+        self.discover()
+        catalog = self.catalog()
+        catalog["tools"]["skills"] = entry
+        (self.state / "catalog.json").write_text(json.dumps(catalog))
+        (self.cache / "skills-1.3.3").mkdir()
+        (self.cache / "skills-1.3.3/source.tar").write_bytes(b"x")
+        self.run_it("deliver")
+        self.assertFalse(self.incoming.exists())
+        self.assertEqual(self.status()["candidates"], ["d" * 64])
+        self.run_it("push", "skills")
+        self.assertEqual(self.held(), {"skills-1.3.3/source.tar": b"x"})
+
+    def test_a_push_by_hand_says_plainly_why_it_failed(self):
+        self.codex("0.180.0")
+        self.discover()
+        (self.incoming / "codex-0.180.0").mkdir(parents=True)
+        with self.assertRaisesRegex(ValueError, "collision"):
+            self.run_it("push", "codex")
         with self.assertRaises(ValueError):
             self.run_it("push", "herdr")
+
+    def test_every_connection_takes_the_owners_configured_route(self):
+        self.glow("3.2.0")
+        config = self.root / "ssh_config"
+        config.write_text("Host guest\n")
+        config.chmod(0o600)
+        settings = json.loads((self.root / "maintenance.json").read_text())
+        (self.root / "maintenance.json").write_text(json.dumps(dict(settings, ssh_config=str(config))))
+        self.discover()
+        self.run_it("offer")
+        calls = [line for line in (self.root / "ssh.log").read_text().splitlines() if line.startswith("-T")]
+        self.assertGreaterEqual(len(calls), 2)
+        for call in calls:
+            self.assertIn(f" -F {config} -- guest ", call)
+            self.assertIn("BatchMode=yes", call)
 
 
 if __name__ == "__main__":

@@ -58,7 +58,7 @@ class LeaseTest(unittest.TestCase):
         self.identity.write_text(json.dumps({**dict(schema="ducklab.recovery.v1", backup="vm", target=TARGET,
                                                     max_age_hours=180, command=COPY, units={
                                                         "vm-copy.service": ["vm", "--wait", "5400", "--", *COPY],
-                                                        "host-copy.service": ["host", "--not-guest", "--", *HOST_COPY]}),
+                                                        "host-copy.service": ["host", "--not-guest", "--", *HOST_COPY]}, verified_command=True),
                                              **changes}))
         self.identity.chmod(0o644)
 
@@ -270,6 +270,40 @@ class LeaseTest(unittest.TestCase):
         self.assertEqual(self.exit_of("backup", "vm", "--", *COPY), 0)
         self.identity.write_text("damaged")
         self.assertEqual(self.exit_of("backup", "vm", "--", *COPY), 0, "a backup never depends on this")
+
+    def test_a_backups_success_is_no_receipt_unless_the_owner_vouched_for_what_it_means(self):
+        self.assertIsNotNone(self.told(), "attested")
+        for vouched in (None, False, 1, "yes"):
+            with self.subTest(vouched=vouched):
+                self.identify(verified_command=vouched)
+                document = json.loads(self.identity.read_text())
+                if vouched is None:
+                    del document["verified_command"]  # as `draft` writes it
+                    self.identity.write_text(json.dumps(document))
+                    self.assertEqual(self.exit_of("attest", self.ago(1), "generation-1"), 0)
+                    self.assertIsNotNone(self.told(), "the owner's own receipt needs no such promise")
+                self.assertEqual(self.exit_of("backup", "vm", "--", *COPY), 0)
+                self.assertFalse((self.state / "recovery.json").exists(), "that run may have replaced the attested image")
+                self.assertIsNone(self.told())
+                self.assertTrue(self.status()["owner_action"], "and the owner is told")
+        self.identify()
+        self.assertEqual(self.exit_of("backup", "vm", "--", *COPY), 0)
+        self.assertIsNotNone(self.told())
+        self.identify(verified_command=False)
+        self.assertIsNone(self.told(), "a receipt from before the promise was withdrawn")
+
+    def test_an_attested_image_ends_when_its_backup_starts_whatever_becomes_of_the_identity(self):
+        for case, damage in (("unreadable", lambda: self.identity.write_text("{torn")), ("missing", self.identity.unlink),
+                             ("another backup named", lambda: self.identify(backup="host"))):
+            with self.subTest(case=case):
+                self.identify()
+                self.assertEqual(self.exit_of("attest", self.ago(1), "generation-1"), 0)
+                damage()
+                self.assertEqual(self.exit_of("backup", "disk", "--", "true"), 0)
+                self.assertTrue((self.state / "recovery.json").exists(), "another backup does not touch that image")
+                self.assertEqual(self.exit_of("backup", "vm", "--", *COPY), 0, "and a backup never depends on this")
+                self.identify()
+                self.assertIsNone(self.told())
 
     def test_an_owner_receipt_is_bounded_and_dated(self):
         for taken in (self.ago(200), self.ago(-2), "2026-12-22T10:00:00", "yesterday"):

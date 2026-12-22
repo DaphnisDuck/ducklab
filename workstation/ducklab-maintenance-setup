@@ -88,23 +88,23 @@ def draft(guest_unit, target, wait, others):
     return 0
 
 
-def answer(alias, command):
+def answer(route, command):
     """(exit status, lines) of a fixed command in the guest, exactly as maintenance will connect."""
-    done = subprocess.run(host.ssh_command(alias, command), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+    done = subprocess.run(host.ssh_command(route, command), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                           stderr=subprocess.DEVNULL, text=True, errors="replace", timeout=60)
     return done.returncode, done.stdout.split("\n")
 
 
-def strict_keys(alias):
-    """Whether ssh, as configured for ALIAS, refuses a guest whose host key it does not know."""
-    shown = subprocess.run(["ssh", "-G", "--", alias], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30, check=True)
+def strict_keys(route):
+    """Whether ssh, as configured for this ROUTE, refuses a guest whose host key it does not know."""
+    shown = subprocess.run(["ssh", *route[:-2], "-G", *route[-2:]], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30, check=True)
     values = dict(line.split(" ", 1) for line in shown.stdout.lower().splitlines() if " " in line)
     return values["stricthostkeychecking"] in ("true", "yes", "ask") and "/dev/null" not in values["userknownhostsfile"]
 
 
 def check():
     config = host.settings()
-    admin, guest = config["admin_alias"], config["guest_alias"]
+    admin, guest = config["admin_route"], config["guest_route"]
     ready = json.loads(subprocess.run([sys.executable, "-I", str(Path(lease.__file__)), "status"], stdin=subprocess.DEVNULL,
                                       capture_output=True, text=True, timeout=60, check=True).stdout)
 
@@ -123,7 +123,7 @@ def check():
             ("guest-account", plain_account, f"guest_alias must log in unattended as {GUEST_ACCOUNT}, which must not have sudo"),
             ("guest-admin", admin_route, "admin_alias must reach the installed guest helper unattended, through sudo -n"),
             ("backup-units", lambda: ready["units"] == "ok", f"{ready.get('units')}; see draft"),
-            ("recovery-image", lambda: ready["recovery"] == "ok", f"{ready.get('recovery')}; let the guest's backup run, or attest"),
+            ("recovery-image", lambda: ready["recovery"] == "ok", f"{ready.get('recovery')}; verify an image, then attest it"),
             ("interrupted", lambda: not ready["interrupted"], "a backup or maintenance run was interrupted; see Recovery"),
             ("programs", lambda: all(map(shutil.which, ("gpg", "git", "tar"))), "tool discovery needs gpg, git and tar")):
         try:

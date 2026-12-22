@@ -4,9 +4,9 @@
 Backups share the lease; maintenance holds it alone. Whoever cannot have it does not start and exits 75. The lock
 goes to the command as well, so it lasts until both have ended. A marker written before the command starts stays
 behind when the holder is killed or the machine stops, and keeps the other side out until that is resolved.
-Maintenance also needs a recent recovery image: the last success of the one backup that /etc/ducklab-lease.json
-names for the guest, or the owner's own dated receipt. And every backup unit named there must really run its backup
-through this program, as systemd has it loaded at that moment. Anything missing, old or unclear refuses.
+Maintenance also needs a recent recovery image of the guest: the owner's own dated receipt or, only where the owner
+vouches in /etc/ducklab-lease.json that the named backup's success proves its image, that success. And every
+backup unit named there must really run its backup through this program, as systemd has it loaded at that moment. Anything missing, old or unclear refuses.
 
     ducklab-backup-lease backup NAME [--wait SECONDS] [--not-guest] -- COMMAND...
     ducklab-backup-lease maintenance -- COMMAND...     (exit 0: the guest is settled. 75 or 3: this run changed
@@ -108,7 +108,8 @@ def trusted(path):
 
 def identity():
     row = trusted(IDENTITY)
-    if set(row) != {"schema", "backup", "target", "max_age_hours", "command", "units"} or not NAME.fullmatch(row["backup"]) \
+    if set(row) - {"verified_command"} != {"schema", "backup", "target", "max_age_hours", "command", "units"} \
+            or not NAME.fullmatch(row["backup"]) \
             or not UUID.fullmatch(row["target"]) or type(row["max_age_hours"]) is not int \
             or not 0 < row["max_age_hours"] <= MOST_HOURS or not isinstance(row["command"], list) or not row["command"]:
         raise ValueError("ducklab-lease.json does not identify one backup, guest, age and command")
@@ -116,6 +117,8 @@ def identity():
             UNIT.fullmatch(unit) and isinstance(words, list) and all(isinstance(word, str) for word in words)
             and "--" in words[1:-1] and NAME.fullmatch(words[0]) for unit, words in row["units"].items()):
         raise ValueError("ducklab-lease.json does not give each backup unit its name, options, -- and command")
+    if type(row.setdefault("verified_command", False)) is not bool:
+        raise ValueError("verified_command in ducklab-lease.json must be true or false")
     guest = [words for words in row["units"].values() if words[0] == row["backup"]]
     if len(guest) != 1 or guest[0][guest[0].index("--") + 1:] != row["command"] or len(row["units"]) < 2:
         raise ValueError("ducklab-lease.json must name the unit of the guest's backup, with its command, and the workstation's")
@@ -161,9 +164,9 @@ def recovery():
     try:
         row = trusted(STATE / "recovery.json")
     except FileNotFoundError:
-        raise ValueError("no verified backup of the guest is recorded") from None
+        raise ValueError("no verified backup of the guest is recorded; attest one") from None
     if (row["backup"], row["target"]) != (known["backup"], known["target"]) \
-            or row["kind"] != "owner" and row["command"] != digest(known["command"]):
+            or row["kind"] != "owner" and (not known["verified_command"] or row["command"] != digest(known["command"])):
         raise ValueError("the recorded backup is not the one identified for the guest")
     if not 0 <= time.time() - row["taken"] <= known["max_age_hours"] * 3600:
         raise ValueError("the recorded backup is too old")
@@ -244,8 +247,20 @@ def hold(name, wait, command, not_guest=False):
     return status if status >= 0 else 128 - status
 
 
+def withdraw(name):
+    """End the recorded image before backup NAME, which made it, can replace it, even if the identity is unusable."""
+    try:
+        if trusted(STATE / "recovery.json")["backup"] != name:
+            return
+    except FAILURES:
+        pass  # missing, or of no use to anyone
+    (STATE / "recovery.json").unlink(missing_ok=True)
+
+
 def start_covering(name, command):
-    """The identity if this is the backup that covers the guest. The last receipt ends here: a failure leaves none."""
+    """The identity, if success of this backup is itself the proof of a new image of the guest. Whatever the record
+    said about its last one ends here: after a failure, or without that promise, there is none until one is attested."""
+    withdraw(name)
     try:
         known = identity()
     except FAILURES as error:
@@ -254,6 +269,9 @@ def start_covering(name, command):
     if name != known["backup"]:
         return None
     (STATE / "recovery.json").unlink(missing_ok=True)
+    if not known["verified_command"]:
+        print(f"ducklab-backup-lease: {name} leaves no recovery receipt: verify its image, then attest it", file=sys.stderr, flush=True)
+        return None
     if command != known["command"]:
         print(f"ducklab-backup-lease: {name} leaves no recovery receipt: another command", file=sys.stderr, flush=True)
         return None

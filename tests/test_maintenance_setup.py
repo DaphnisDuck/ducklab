@@ -50,7 +50,7 @@ class SetupTest(unittest.TestCase):
     def ssh(self, keys="true", known="~/.ssh/known_hosts", user="ducklab", sudo="", admin='{"active": false}', status=0):
         self.stub("ssh", f"""#!/bin/sh
 case "$*" in
-    "-G -- "*) printf '%s\\n' 'stricthostkeychecking {keys}' 'userknownhostsfile {known}';;
+    *-G*" -- "*) echo "$*" >> "{self.root}/routes"; printf '%s\\n' 'stricthostkeychecking {keys}' 'userknownhostsfile {known}';;
     *" -- guest "*) echo "{user}"; echo "{sudo}"; exit {status};;
     *" -- guest-admin "*) echo '{admin}'; exit {status};;
     *) exit 9;;
@@ -112,6 +112,15 @@ esac
     def check(self):
         result = self.run_it("check")
         return result.returncode, [line.split()[1].rstrip(":") for line in result.stdout.splitlines() if line.startswith("NO")]
+
+    def test_the_check_looks_at_the_ssh_configuration_that_will_be_used(self):
+        config = self.home / ".config/ducklab/maintenance.json"
+        own = self.root / "ssh_config"
+        own.write_text("")
+        own.chmod(0o600)
+        config.write_text(json.dumps(dict(json.loads(config.read_text()), ssh_config=str(own))))
+        self.run_it("check")
+        self.assertEqual((self.root / "routes").read_text().splitlines(), [f"-F {own} -G -- guest-admin", f"-F {own} -G -- guest"])
 
     def test_the_check_passes_only_with_strict_keys_the_two_accounts_and_a_ready_lease(self):
         self.stub("ducklab-backup-lease", (self.root / "ducklab-backup-lease").read_text().replace(

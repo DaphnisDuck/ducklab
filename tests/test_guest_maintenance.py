@@ -3,7 +3,7 @@
 Only the outside is replaced: the clock, the paths and the one function that runs other programs.
 """
 
-from datetime import datetime
+from datetime import date, datetime, timedelta
 import fcntl
 import hashlib
 from importlib.machinery import SourceFileLoader
@@ -33,6 +33,11 @@ GUEST_ID = "11111111-2222-3333-4444-555555555555"
 INST = "Inst {} [{}] ({} Debian-Security:13/stable-security [amd64])"
 
 
+# What `retention audit --json --totals` prints when it assessed everything.
+AUDIT = [dict(level="INFO", kind="retention-project", project="sample", candidates=1, keep=2, reasons="active:1,recent:1"),
+         dict(level="INFO", kind="retention-total", candidates=1, keep=2, planned=0, unassessed=0)]
+
+
 class Killed(BaseException):
     """The helper is gone at this instant, as after SIGKILL or a power loss."""
 
@@ -50,6 +55,7 @@ class Guest:
         self.tools, self.clock = {"tools": []}, 0
         self.archives, self.kept, self.planned = root / "state/archives", {}, ""
         self.download_status, self.undo_status, self.broken = 0, 0, ""
+        self.retention, self.retention_status = list(AUDIT), 0
         (root / "etc").mkdir()
         (root / "reboot-required").unlink(missing_ok=True)
 
@@ -115,6 +121,8 @@ class Guest:
             self.problems[:] = [problem for problem in self.problems if problem != "tool:claude"]
         elif name == "tools":
             out = json.dumps(self.tools)
+        elif name == "retention":
+            out, status = "\n".join(row if isinstance(row, str) else json.dumps(row) for row in self.retention), self.retention_status
         return subprocess.CompletedProcess(argv, status, out, "")
 
     def files(self):
@@ -180,7 +188,7 @@ class MaintenanceTest(unittest.TestCase):
             self.addCleanup(patch.stop)
         self.guest.at(4)
         self.runs = 0
-        self.weekly(tools="2026-12-20", retention="2026-12-20", waiting=None)  # last Sunday's work is done
+        self.weekly(**self.DONE)  # last Sunday's work is done
 
     def rest(self, seconds):
         self.guest.clock += seconds
@@ -190,11 +198,11 @@ class MaintenanceTest(unittest.TestCase):
         with mock.patch("sys.stdout"):
             return self.module.main(list(arguments))
 
-    def run_it(self, mode="scheduled"):
+    def run_it(self, mode="scheduled", *offer):
         self.runs += 1
         self.id = f"{self.runs:012x}"
         self.assertEqual(self.command("start", mode, "--run", self.id, "--host-time", str(int(self.guest.clock)),
-                                      *self.image()), 0)
+                                      *self.image(), *offer), 0)
         self.guest.calls.clear()
         self.command("run")
         return self.status()
@@ -205,6 +213,12 @@ class MaintenanceTest(unittest.TestCase):
             return []
         target, hours = self.recovery
         return ["--recovery-target", target, "--recovery-at", str(int(self.guest.clock - hours * 3600))]
+
+    def approve(self, *tools):
+        """The owner's manifest."""
+        (self.root / "etc/tools.json").write_text(json.dumps(dict(schema="ducklab.tools.v1", tools=tools)))
+
+    DONE = dict(tools="2026-12-20", automatic="2026-12-20", retention="2026-12-20", waiting=None)
 
     def weekly(self, **record):
         (self.state / "weekly.json").write_text(json.dumps(record))
@@ -226,10 +240,11 @@ class WeeklyTest(MaintenanceTest):
         super().setUp()
         (self.root / "etc/tools.json").write_text(json.dumps(dict(schema="ducklab.tools.v1", tools=[])))
 
-    def night(self, day, hour=4, minute=0, verify=True):
-        """The weekly stages one night ran."""
+    def night(self, day, hour=4, minute=0, verify=True, offer=None):
+        """The weekly stages one night ran. Without another OFFER the workstation has checked and found nothing new."""
         self.guest.at(hour, minute, day)
-        self.run_it()
+        sunday = date(*day) - timedelta(days=date(*day).isoweekday() % 7)
+        self.run_it("scheduled", *(["--no-tool", str(sunday)] if offer is None else offer))
         ran = [name for name in ("tools", "retention") if name in self.guest.names()]
         if verify:
             self.assertEqual(self.command("verify"), 0)
@@ -298,14 +313,87 @@ class WeeklyTest(MaintenanceTest):
         self.assertFalse(self.hold())
 
     def test_a_tool_that_could_not_be_tried_is_tried_again_but_a_failed_one_waits_a_week(self):
-        for reason in ("in-use", "not-staged"):
-            self.weekly(tools="2026-12-20", retention="2026-12-20", waiting=None)
+        for reason in ("in-use", "not-staged", "digest"):
+            self.weekly(**self.DONE)
             self.guest.tools = {"tools": [dict(name="glow", outcome="held", reason=reason)]}
             self.assertEqual(self.night(SUNDAY), ["tools", "retention"])
             self.assertEqual(self.night((2026, 12, 28)), ["tools"])
         self.guest.tools = {"tools": [dict(name="glow", outcome="failed", reason="does-not-start")]}
         self.assertEqual(self.night((2026, 12, 29)), ["tools"])
         self.assertEqual(self.night((2026, 12, 30)), [])
+
+    GLOW = ("--tool", "glow", "3.2.0", "a" * 64)
+
+    def activated(self):
+        return [tool["name"] for tool in json.loads((self.state / "tools.json").read_text())["tools"]]
+
+    def test_an_automatic_tool_stays_due_until_the_workstation_has_checked_this_week(self):
+        (self.root / "etc/tools.json").unlink()
+        self.assertEqual(self.night(SUNDAY, offer=()), ["retention"], "the workstation could not say, so nothing is settled")
+        self.assertTrue(self.waiting())
+        self.guest.tools = {"tools": [dict(name="glow", outcome="activated", reason="")]}
+        self.assertEqual(self.night((2026, 12, 28), offer=self.GLOW), ["tools"])
+        self.assertEqual(self.activated(), ["glow"])
+        self.assertIsNone(self.waiting())
+        self.assertEqual(self.night((2026, 12, 29), offer=self.GLOW), [], "exactly once")
+
+    def test_a_checked_week_without_an_update_is_quiet_and_done(self):
+        (self.root / "etc/tools.json").unlink()
+        self.assertEqual(self.night(SUNDAY), ["retention"])
+        self.assertIsNone(self.waiting())
+        self.assertEqual(self.status()["tools"], [])
+
+    def test_only_a_statement_about_this_very_week_counts(self):
+        for stale in ("2026-12-20", "2027-01-03"):
+            self.night(SUNDAY, offer=("--no-tool", stale))
+            self.assertTrue(self.waiting())
+        for wrong in (("--no-tool", "today"), ("--no-tool", "2026-12-27;x"), ("--no-tool", "2026-12-27", *self.GLOW)):
+            with self.subTest(wrong=wrong), self.assertRaises((ValueError, SystemExit)), mock.patch("sys.stderr"):
+                self.command("start", "scheduled", "--run", "0" * 12, "--host-time", str(int(self.guest.clock)), *wrong)
+
+    def test_approved_tools_do_not_wait_for_the_automatic_one_nor_run_again_with_it(self):
+        self.guest.tools = {"tools": [dict(name="herdr", outcome="failed", reason="does-not-start")]}
+        self.assertEqual(self.night(SUNDAY, offer=()), ["tools", "retention"])
+        self.assertEqual(self.night((2026, 12, 28), offer=()), [], "the owner's entries are done")
+        self.guest.tools = {"tools": [dict(name="glow", outcome="held", reason="not-staged")]}
+        self.assertEqual(self.night((2026, 12, 29), offer=self.GLOW), ["tools"])
+        self.assertEqual(self.activated(), ["glow"])
+        self.guest.tools = {"tools": [dict(name="glow", outcome="activated", reason="")]}
+        self.assertEqual(self.night((2026, 12, 30), offer=self.GLOW), ["tools"])
+        self.assertIsNone(self.waiting())
+
+    def test_a_pinned_glow_waits_for_no_discovery(self):
+        (self.root / "etc/tools.json").write_text(json.dumps(dict(schema="ducklab.tools.v1", tools=[
+            dict(name="glow", version="3.1.0", approval="#1", acceptance="", files={"glow": "c" * 64})])))
+        self.assertEqual(self.night(SUNDAY, offer=()), ["tools", "retention"])
+        self.assertIsNone(self.waiting())
+
+    def test_an_audit_counts_only_when_it_says_that_it_assessed_everything(self):
+        project, total = AUDIT
+        for case, rows, status in (
+                ("no output", [], 0), ("nonzero", AUDIT, 2), ("cut short", [project], 0), ("not JSON", ["retention-total unassessed=0"], 0),
+                ("torn", [project, json.dumps(total)[:-5]], 0), ("partial", [project, dict(total, unassessed=1)], 0),
+                ("no count", [project, {key: value for key, value in total.items() if key != "unassessed"}], 0),
+                ("not a number", [project, dict(total, unassessed=False)], 0), ("two totals", [total, total], 0),
+                ("something after it", [total, project], 0),
+                ("unreadable records", [dict(level="WARN", kind="retention-unsearched", records=1), *AUDIT], 0),
+                ("a check failed", [dict(project, reasons="active:1,check-failed:1"), total], 0)):
+            with self.subTest(case=case):
+                self.weekly(**self.DONE)
+                self.guest.retention, self.guest.retention_status = rows, status
+                self.assertEqual(self.night(SUNDAY), ["tools", "retention"])
+                self.assertEqual(self.night((2026, 12, 28)), ["retention"], "still due, and only that")
+        self.guest.retention, self.guest.retention_status = list(AUDIT), 0
+        self.assertEqual(self.night((2026, 12, 29)), ["retention"])
+        self.assertEqual(self.night((2026, 12, 30)), [])
+
+    def test_what_the_audit_said_stays_in_the_journal(self):
+        self.guest.retention = ["not JSON", *AUDIT]
+        self.guest.at(4, 0, SUNDAY)
+        with mock.patch.object(self.module, "print", create=True) as printed:
+            self.run_it()
+        shown = "\n".join(str(call.args[0]) for call in printed.call_args_list if call.args)
+        self.assertIn("not JSON\n" + json.dumps(AUDIT[0]), shown)
 
     def test_damaged_missing_or_future_records_mean_due_and_never_stop_debian_updates(self):
         for record in ("{torn", "[]", '{"tools": "2030-01-06", "retention": 7}', None):
@@ -651,7 +739,7 @@ class TransactionTest(MaintenanceTest):
                 self.not_started("apt-plan", outcome="failed")
 
     def test_a_failed_transaction_stays_held_and_starts_nothing_else(self):
-        (self.root / "etc/tools.json").write_text("{}")
+        self.approve()
         self.guest.at(4, 0, SUNDAY)
         self.guest.packages["libc6"] = "1"
         self.guest.upgrade_status = 100
@@ -687,7 +775,7 @@ class TransactionTest(MaintenanceTest):
         self.assertEqual(self.command("verify", "--repaired"), 0)
 
     def test_a_shutdown_waits_for_the_transaction_and_nothing_follows_it(self):
-        (self.root / "etc/tools.json").write_text("{}")
+        self.approve()
         self.guest.at(4, 0, SUNDAY)
         self.addCleanup(signal.signal, signal.SIGTERM, signal.getsignal(signal.SIGTERM))
         signal.signal(signal.SIGTERM, lambda *_: self.fail("the run would have ended here"))
@@ -902,7 +990,7 @@ class RebootTest(MaintenanceTest):
 class SundayTest(MaintenanceTest):
     def setUp(self):
         super().setUp()
-        (self.root / "etc/tools.json").write_text("{}")
+        self.approve()
 
     def test_debian_first_then_tools_then_the_read_only_audit(self):
         self.guest.at(4, 0, SUNDAY)

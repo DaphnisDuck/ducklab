@@ -2,13 +2,17 @@
 
 import fcntl
 import hashlib
+from importlib.machinery import SourceFileLoader
+from importlib.util import module_from_spec, spec_from_loader
 import json
 import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import time
 import unittest
+from unittest import mock
 
 from test_health import HEALTH, HealthTest
 from test_project_log import LAUNCHER, PROJECT, git
@@ -565,6 +569,16 @@ class RetentionTest(MaintainTest):
         self.assertEqual(result.stdout.splitlines(), [
             f"INFO retention-project project={PROJECT} candidates=1 keep=2 reasons=not-clean:2",
             "INFO retention-total candidates=1 keep=2 planned=0 unassessed=0"])
+
+    def test_scheduled_maintenance_accepts_only_a_complete_audit(self):
+        """The guest's root program judges what this command really prints."""
+        loader = SourceFileLoader("ducklab_maintenance", str(MAINTAIN.parent.parent / "guest/maintenance/ducklab-maintenance"))
+        module = module_from_spec(spec_from_loader(loader.name, loader))
+        with mock.patch.object(sys, "dont_write_bytecode", True):
+            loader.exec_module(module)
+        for extra, complete in (((), True), (("--max-seconds", "0"), False)):
+            result = self.maintain("retention", "audit", "--json", "--totals", *extra)
+            self.assertEqual((result.returncode, module.assessed_all(result.stdout)), (0, complete), result.stdout)
 
     def test_audit_is_bounded_and_unassessed_means_keep(self):
         self.assertIn("not-assessed", self.audit("--max-seconds", "0")["sample-work"]["reasons"])

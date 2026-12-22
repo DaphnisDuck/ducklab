@@ -44,7 +44,7 @@ MEANING = {
     "maintenance-blocked": "interrupted backups or maintenance runs that block the other side",
     "maintenance-attention": "the workstation's last maintenance run or its lease needs you",
     "tools-candidate": "verified new tool versions staged on the workstation that wait for your decision",
-    "tools-discovery": "tool vendors that could not be checked for days",
+    "tools-discovery": "tool versions that could not be checked, or not copied to the guest, for days",
     UNREACHABLE: "checks in a row could not get a valid summary from the guest",
 }
 # What only the workstation can know; a guest summary naming one is refused.
@@ -72,7 +72,7 @@ def say(level, text):
 
 
 def settings():
-    """The owner's private settings, exactly the four expected ones. Errors never quote a value."""
+    """The owner's private settings, exactly the four expected ones and perhaps ssh_config. Errors never quote a value."""
     with open(os.open(CONFIG, os.O_RDONLY | os.O_NOFOLLOW), "rb") as file:
         status = os.fstat(file.fileno())
         if not stat.S_ISREG(status.st_mode) or status.st_uid != os.getuid() or status.st_mode & 0o077:
@@ -81,7 +81,7 @@ def settings():
             document = json.loads(file.read(16 * 1024))
         except ValueError:
             raise ValueError(f"{CONFIG.name} is not valid JSON") from None
-    if not isinstance(document, dict) or set(document) != {"schema", "ssh_alias", "to", "sendmail"} \
+    if not isinstance(document, dict) or set(document) - {"ssh_config"} != {"schema", "ssh_alias", "to", "sendmail"} \
             or document["schema"] != CONFIG_SCHEMA or not all(isinstance(value, str) for value in document.values()):
         raise ValueError(f"{CONFIG.name} must be a {CONFIG_SCHEMA} document with ssh_alias, to and sendmail")
     if not ALIAS.fullmatch(document["ssh_alias"]):
@@ -90,12 +90,18 @@ def settings():
         raise ValueError("to must be one plain email address")
     if not os.path.isabs(document["sendmail"]) or not os.access(document["sendmail"], os.X_OK):
         raise ValueError("sendmail must be the absolute path of the relay's sendmail-compatible command")
+    if "ssh_config" in document:  # read instead of the account's and the system's own ssh configuration
+        path = document["ssh_config"]
+        status = os.stat(path, follow_symlinks=False) if os.path.isabs(path) else None
+        if not status or not stat.S_ISREG(status.st_mode) or status.st_uid != os.getuid() or status.st_mode & 0o022:
+            raise ValueError("ssh_config must be the absolute path of your own regular file that nobody else can write")
     return document
 
 
-def pull(alias):
+def pull(config):
     """The guest's conditions as {name: number}, or None for anything but one valid summary."""
-    command = ["ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "--", alias,
+    command = ["ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
+               *(["-F", config["ssh_config"]] if "ssh_config" in config else []), "--", config["ssh_alias"],
                'exec "$HOME/.local/bin/ducklab-maintain" summary']
     with subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as child:
         timer = threading.Timer(SUMMARY_SECONDS, child.kill)
@@ -195,7 +201,7 @@ def check(config):
     with (STATE / "lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         state, now = load_state(), time.time()
-        rows, pulled = state["conditions"], pull(config["ssh_alias"])
+        rows, pulled = state["conditions"], pull(config)
         if pulled is None:
             state["failures"] += 1
             say("WARN", f"summary unavailable or invalid, {state['failures']} in a row")

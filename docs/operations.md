@@ -296,6 +296,8 @@ install -d -m 0700 ~/.config/ducklab
 JSON
 ```
 
+An optional `"ssh_config"` names a private ssh configuration to use instead of the account's and the system's, as in [scheduled maintenance](scheduled-maintenance.md#install).
+
 Then verify real delivery once, by hand, before enabling anything. The first command sends one labelled test message through a transient unit, without contacting the guest. Exit 0 means only that the relay accepted it, so confirm that it arrived. The second runs one real check, which mails only if there is a condition:
 
 ```sh

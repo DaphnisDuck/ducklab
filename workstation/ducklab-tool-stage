@@ -3,8 +3,10 @@
 
     discover        what a night does: each vendor's stable version, once a week; what is newer is staged here
     show            the staged versions, their digests, and what each still needs
-    push NAME       hand a staged version to the guest's ordinary account; nothing is activated by that
-    offer           hand over the one tool that needs no owner, and name its digest for ducklab-maintenance-host
+    offer           for ducklab-maintenance-host: hand over the one tool that needs no owner and name its digest,
+                    or say that this week's check found no update
+    deliver         for ducklab-maintenance-host: copy what the owner has to try into the guest's ordinary account
+    push NAME       the same for one tool, now; nothing is activated by any of these
     status          what the health mail may report, as JSON
 
 It never runs a downloaded file, uses no login and no root. A version is staged only when every byte agrees with what
@@ -76,8 +78,11 @@ NEEDS = {
     "herdr": "your managed-pane smoke test of this version",
     "skills": "your review of the changed instructions",
 }
-WHOLE = ".whole"  # the last thing sent: tar itself accepts a stream that was cut between two files
+AUTOMATIC = "glow"
 APPROVABLE = {"claude", "codex", "herdr"}  # by an entry in the guest's tools.json
+DELIVERED = APPROVABLE | {"go"}            # the skills' difference is read on the workstation
+GUEST_FREE_BYTES, DELIVER_SECONDS = 4 * 2 ** 30, 8 * 60
+FILE_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]*(?:/[A-Za-z0-9_][A-Za-z0-9._-]*)*")  # safe in any shell
 FAILURES = (ValueError, KeyError, TypeError, AttributeError, OSError, subprocess.SubprocessError, EOFError, zlib.error,
             RecursionError)
 
@@ -434,9 +439,9 @@ VENDORS = dict(claude=claude, codex=codex, glow=glow, go=go, herdr=herdr, skills
 
 # --- The guest
 
-def ask_guest(alias, command, limit, seconds):
+def ask_guest(route, command, limit, seconds):
     """What a fixed COMMAND of the guest's ordinary account prints, or None."""
-    with subprocess.Popen(host.ssh_command(alias, command), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+    with subprocess.Popen(host.ssh_command(route, command), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                           stderr=subprocess.DEVNULL) as child:
         timer = threading.Timer(seconds, child.kill)
         timer.start()
@@ -449,9 +454,9 @@ def ask_guest(alias, command, limit, seconds):
             timer.cancel()
 
 
-def installed_versions(alias):
+def installed_versions(route):
     """{tool: version, or None if the guest lacks it}, exactly in the expected form, or None. Reads only."""
-    data = ask_guest(alias, "/usr/bin/python3 -I /usr/local/libexec/ducklab/ducklab-tools installed", 16 * 1024, 300)
+    data = ask_guest(route, "/usr/bin/python3 -I /usr/local/libexec/ducklab/ducklab-tools installed", 16 * 1024, 300)
     try:
         row = json.loads(data)
         versions, plugins = row["versions"], row["skills"]
@@ -465,32 +470,64 @@ def installed_versions(alias):
     return dict(versions, skills=plugins or None)
 
 
-def hand_over(alias, name, entry, seconds):
-    """Copy a staged version into the guest account's ~/incoming/ducklab-tools, whole or not at all."""
-    place, new = f"{name}-{entry['version']}", f".new-{name}"
-    # A folder that is there already is complete, or somebody's own. Its digests are checked before any use.
-    script = (f'set -e; umask 022; mkdir -p "$HOME/incoming/ducklab-tools"; cd "$HOME/incoming/ducklab-tools"; '
-              f'if [ -e {place} ]; then cat > /dev/null; exit 0; fi; '
-              f'rm -rf {new}; mkdir {new}; tar -x --no-same-owner -C {new}; rm {new}/{WHOLE}; mv -T {new} {place}')
-    with subprocess.Popen(host.ssh_command(alias, script), stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+# In the guest's shell: whether folder $1 has exactly these files, whatever else is in it, and the staging lock.
+SAME = """same() {{ [ -d "$1" ] && [ ! -L "$1" ] && ( cd "$1" && for f in {files}; do [ -f "$f" ] && [ ! -L "$f" ] || exit 1; done
+for f in {programs}; do [ -x "$f" ] || exit 1; done; sha256sum --check --strict --status <<'END'
+{sums}
+END
+) }}
+"""
+ENTER = 'set -eu; umask 022; cd; mkdir -p incoming/ducklab-tools; cd incoming/ducklab-tools; ' \
+        'exec 9>>.ducklab-tool-stage.lock; flock -n 9\n'
+OUTCOMES = {0: "handed-over", 3: "collision", 4: "present", 6: "no-space"}
+
+
+def hand_over(route, name, entry, seconds):
+    """Copy a staged version into the guest account's ~/incoming/ducklab-tools, whole and verified there, or not at all.
+
+    A folder of that name is compared, and never changed: it is `present`, or somebody's own and a `collision`. What an
+    interrupted copy leaves is one hidden folder for each tool, which the next copy replaces.
+    """
+    files, place, new = sorted(entry["files"]), f"{name}-{entry['version']}", f".ducklab-tool-stage.{name}"
+    programs = [path for path in files if os.access(CACHE / place / path, os.X_OK)]
+    room = (sum((CACHE / place / path).stat().st_size for path in files) + GUEST_FREE_BYTES) // 1024
+    same = SAME.format(files=" ".join(files), programs=" ".join(programs),
+                       sums="\n".join(f"{entry['files'][path]}  {path}" for path in files))
+    script = (f'{ENTER}{same}if [ -e {place} ] || [ -L {place} ]; then if same {place}; then exit 4; fi; exit 3; fi\n'
+              f'[ "$(df -Pk . | awk \'NR == 2 {{print $4}}\')" -ge {room} ] || exit 6\n'
+              f'rm -rf {new}; mkdir {new}; tar -x --no-same-owner -C {new} || :\n'
+              f'if same {new}; then mv -T {new} {place}; else rm -rf {new}; exit 1; fi')
+    with subprocess.Popen(host.ssh_command(route, script), stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
                           stderr=subprocess.DEVNULL) as child:
         timer = threading.Timer(seconds, child.kill)
         timer.start()
         try:
-            with tarfile.open(fileobj=child.stdin, mode="w|") as tar:
-                for path in sorted(entry["files"]):
-                    tar.add(CACHE / place / path, arcname=path,
-                            filter=lambda info: info.replace(uid=0, gid=0, uname="", gname="", deep=False))
-                tar.addfile(tarfile.TarInfo(WHOLE))
-            child.stdin.close()
-            return child.wait() == 0
+            with contextlib.suppress(BrokenPipeError):  # the guest needs no more; its status says why
+                with tarfile.open(fileobj=child.stdin, mode="w|") as tar:
+                    for path in files:
+                        tar.add(CACHE / place / path, arcname=path,
+                                filter=lambda info: info.replace(uid=0, gid=0, uname="", gname="", deep=False))
+            with contextlib.suppress(BrokenPipeError):
+                child.stdin.close()
+            return OUTCOMES.get(child.wait(), "failed")
         except OSError:
-            return False  # a file here, or the guest stopped reading
+            return "failed"  # a file here
         finally:
-            child.kill()  # a copy cut short must not look like a whole one; without effect once it has ended
+            child.kill()  # without effect once it has ended; the guest drops what was cut short
             timer.cancel()
             with contextlib.suppress(OSError):
                 child.stdin.close()
+
+
+def retire(route, name, copy):
+    """Remove an earlier copy from the guest: only files that still are what was put there, and folders left empty."""
+    place = f"{name}-{copy['version']}"
+    folders = sorted({str(parent) for path in copy["files"] for parent in PurePosixPath(path).parents if str(parent) != "."}, reverse=True)
+    script = f"{ENTER}[ -d {place} ] && [ ! -L {place} ] || exit 0\ncd {place}\n" + "".join(
+        f"if echo '{digest}  {path}' | sha256sum --check --strict --status 2>/dev/null; then rm -f {path}; fi\n"
+        for path, digest in sorted(copy["files"].items())) + "".join(
+        f"rmdir {folder} 2>/dev/null || :\n" for folder in folders) + f"cd ..; rmdir {place} 2>/dev/null || :"
+    return ask_guest(route, script, 1024, 60) is not None
 
 
 # --- The catalog
@@ -547,6 +584,8 @@ def stage(name, version, fetch, work):
     folder.mkdir()
     fetch(folder)
     files = {str(path.relative_to(folder)): digest(path) for path in sorted(folder.rglob("*")) if not path.is_dir()}
+    if not 0 < len(files) <= 200 or not all(map(FILE_NAME.fullmatch, files)):
+        raise Unusable("archive-files")
     if place.exists():
         shutil.rmtree(place)
     folder.rename(place)
@@ -582,13 +621,14 @@ def check(name, catalog):
     return "staged", ""
 
 
-def discover(alias):
+def discover(route):
     catalog, failed = load(), False
     catalog["ran_at"] = now()
-    catalog["installed"] = installed_versions(alias) or catalog["installed"]
+    catalog["installed"] = installed_versions(route) or catalog["installed"]
     for name in VENDORS:
         row = catalog["checked"].get(name, {})
-        if row.get("week") == week():
+        entry = catalog["tools"].get(name)
+        if row.get("week") == week() and (not entry or intact(name, entry)):
             continue
         try:
             if not catalog["installed"]:
@@ -620,9 +660,12 @@ def candidates(catalog):
 
 def status(catalog):
     rows, silent = catalog["checked"].values(), catalog["ran_at"] and now() - catalog["ran_at"] > FAILING
-    failing = len(VENDORS) if silent else sum(bool(row.get("failing_since")) and now() - row["failing_since"] >= FAILING for row in rows)
-    return dict(schema="ducklab.tool-stage.v1", failing=failing,
-                candidates=sorted(entry["id"] for name, entry in candidates(catalog).items() if NEEDS[name]))
+    found = candidates(catalog)
+    since = [row.get("failing_since") for row in rows] + [entry.get("undelivered_since") for entry in found.values()]
+    failing = len(VENDORS) if silent else sum(bool(start) and now() - start >= FAILING for start in since)
+    # The owner is asked only about what is already where it can be tried.
+    ready = [entry["id"] for name, entry in found.items() if NEEDS[name] and (name not in DELIVERED or entry.get("delivered"))]
+    return dict(schema="ducklab.tool-stage.v1", failing=failing, candidates=sorted(ready))
 
 
 def approval(name, entry):
@@ -639,36 +682,67 @@ def show(catalog):
             for what, value in values.items():
                 print(f"  {kind} {value} {what}")
         if name in APPROVABLE:
-            print(f"  after `push {name}`, for tools.json: {approval(name, entry)}")
+            print(f"  {'in the guest' if entry.get('delivered') else 'not in the guest yet'}; "
+                  f"with approval and acceptance filled in, for tools.json: {approval(name, entry)}")
 
 
-def push(alias, catalog, name):
+def give(route, catalog, name, seconds):
+    """Hand over the staged version of a tool and record how that went. The guest keeps two versions of each."""
+    entry = catalog["tools"][name]
+    copies = catalog.setdefault("copies", {}).setdefault(name, [])  # what this program itself has put there
+    this = dict(version=entry["version"], files=entry["files"])
+    for old in [copy for copy in copies if copy["version"] == this["version"] and copy != this]:
+        if retire(route, name, old):  # the vendor has replaced the files of this release
+            copies.remove(old)
+    outcome = hand_over(route, name, entry, seconds)
+    if outcome == "handed-over" and this not in copies:
+        copies.append(this)
+    entry["delivered"] = outcome in ("handed-over", "present")
+    entry["undelivered_since"] = None if entry["delivered"] else entry.get("undelivered_since") or now()
+    while entry["delivered"] and len(copies) > 2 and retire(route, name, copies[0]):
+        copies.pop(0)
+    save(catalog)
+    receipt(tool=name, outcome=outcome, reason="", version=entry["version"])
+    return outcome
+
+
+def push(route, catalog, name):
     entry = candidates(catalog).get(name)
     if not entry or not intact(name, entry):
         raise ValueError(f"no newer version of {name} is staged and intact")
-    if not hand_over(alias, name, entry, 30 * 60):
-        raise ValueError("the guest did not take the files")
-    receipt(tool=name, outcome="handed-over", reason="requested", version=entry["version"])
-    print(f"handed over to ~/incoming/ducklab-tools/{name}-{entry['version']}; it still needs {NEEDS[name] or 'nobody'}")
-    if name in APPROVABLE:
-        print(f"with approval and acceptance filled in, this is its entry in tools.json:\n{approval(name, entry)}")
+    outcome = give(route, catalog, name, 30 * 60)
+    if not entry["delivered"]:
+        raise ValueError(f"the guest did not take the files: {outcome}")
+    print(f"{outcome}: ~/incoming/ducklab-tools/{name}-{entry['version']}; it still needs {NEEDS[name] or 'nobody'}")
 
 
-def offer(alias, catalog):
-    """Name what may be tried without the owner. When the copy fails it is still named: the guest then finds it
-    missing and leaves its weekly work due."""
-    for name, entry in candidates(catalog).items():
-        if NEEDS[name] is None and set(entry["files"]) == {name} and intact(name, entry):
-            done = hand_over(alias, name, entry, 60)
-            receipt(tool=name, outcome="handed-over" if done else "failed", reason="offered", version=entry["version"])
-            print(name, entry["version"], entry["files"][name])
+def deliver(route, catalog):
+    """Put every candidate that the owner has to try into the guest, once, so that it is there before anyone is asked."""
+    ends = time.monotonic() + DELIVER_SECONDS
+    for name, entry in sorted(candidates(catalog).items()):
+        if name in DELIVERED and not entry.get("delivered") and time.monotonic() < ends and intact(name, entry):
+            print(f"{name}: {give(route, catalog, name, ends - time.monotonic())}", flush=True)
+
+
+def offer(route, catalog):
+    """Name the version that may be tried without the owner, or say that this week's check found none. Neither without
+    a check of this week. When the copy fails the version is still named: the guest then finds nothing usable and
+    leaves it due."""
+    if catalog["checked"].get(AUTOMATIC, {}).get("week") != week():
+        return
+    entry = candidates(catalog).get(AUTOMATIC)
+    if not entry:
+        print("none", week())
+    elif set(entry["files"]) == {AUTOMATIC} and intact(AUTOMATIC, entry):
+        give(route, catalog, AUTOMATIC, 60)
+        print(AUTOMATIC, entry["version"], entry["files"][AUTOMATIC])
 
 
 def main(arguments):
     os.umask(0o077)
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="action", required=True)
-    for name in ("discover", "show", "status", "offer"):
+    for name in ("discover", "show", "status", "offer", "deliver"):
         commands.add_parser(name)
     commands.add_parser("push").add_argument("name", choices=sorted(VENDORS))
     args = parser.parse_args(arguments)
@@ -680,15 +754,16 @@ def main(arguments):
         return 0
     for folder in (CACHE, STATE):
         folder.mkdir(parents=True, exist_ok=True)
-    alias = host.settings()["guest_alias"]
+    route = host.settings()["guest_route"]
     with (STATE / "lock").open("a") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise ValueError("another ducklab-tool-stage is at work") from None
         if args.action == "discover":
-            return discover(alias)
-        push(alias, load(), args.name) if args.action == "push" else offer(alias, load())
+            return discover(route)
+        catalog = load()
+        push(route, catalog, args.name) if args.action == "push" else dict(offer=offer, deliver=deliver)[args.action](route, catalog)
     return 0
 
 
