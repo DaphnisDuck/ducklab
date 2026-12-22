@@ -56,20 +56,46 @@ These variables would point the command's Git at a different repository or a dif
 
 ## Child environment and exit status
 
-The command inherits the launcher's environment, which is your environment plus the launcher's additions to `PATH` and its proxy defaults. Its standard output and standard error are merged into one stream. The launcher exits with the command's status: 127 if the command is not found, 126 if it can't be executed, and 128 + N if signal N killed it. The final marker line is `PASS · exit 0` or `FAIL · exit STATUS`.
+The command inherits the launcher's environment, which is your environment plus the launcher's additions to `PATH` and its proxy defaults. Its standard output and standard error are merged into one stream. The launcher exits with the command's status: 127 if the command is not found, 126 if it can't be executed, and 128 + N if signal N killed it or [interrupted the launcher](#interrupted-and-unclosed-runs). The final marker line is `PASS · exit 0` or `FAIL · exit STATUS`.
 
 ## Processes that outlive the command
 
-When the command ends, the launcher waits up to a second for its descendants to finish. If any are still running, even in their own session, it names them just before the result line:
+The launcher's result follows the command itself, not its output. Once the command ends, anything it left running has up to two seconds to finish and close the output. Output written by then is kept. Any descendant still running, even in its own session or another directory, is named just before the result line:
 
 ```text
 [2026-01-01 12:00:00 CST] #12 writer 0123456789ab LEFTOVER 1 process still running: 4242 ffmpeg
 [2026-01-01 12:00:00 CST] #12 writer 0123456789ab PASS · exit 0 · 8.1s
 ```
 
-The launcher doesn't stop them, and the exit status is still the command's own. It records them in the project's `leftovers.jsonl`, and the [parking check](operations.md#parking-check) blocks until they are gone. Stop the ones you own, and fix the test that left them behind.
+The launcher doesn't stop these processes, and the exit status is still the command's own. It records them in the project's `leftovers.jsonl`, and the [parking check](operations.md#parking-check) blocks until they are gone. Stop the ones you own, and fix the test that left them behind. If a survivor still had the output open, the line says so: nothing it writes later is captured, and its next write to that output fails.
 
-To see these processes, the launcher becomes the parent of any descendant whose own parent exits while the command runs, in place of PID 1 or the user's service manager. Two cases are not caught: a launcher that is itself killed or interrupted with Ctrl+C records nothing, and a leftover that still holds the command's output open keeps the launcher waiting, as before.
+**Changed behavior:** Earlier versions waited for as long as anything held the output open. A command that ends while a background helper is still producing output you need must now wait for that helper itself.
+
+To see these processes, the launcher becomes the parent of any descendant whose own parent exits while the command runs, in place of PID 1 or the user's service manager.
+
+### Interrupted and unclosed runs
+
+Ctrl+C, `SIGTERM` and a closed terminal (`SIGHUP`) end the run early. The launcher doesn't pass the signal on. It allows the same two seconds, records whatever is still running, including the command itself, and exits with 128 + N:
+
+```text
+[2026-01-01 12:00:00 CST] #12 writer 0123456789ab INTERRUPTED by SIGTERM
+[2026-01-01 12:00:00 CST] #12 writer 0123456789ab LEFTOVER 1 process still running: 4243 go
+[2026-01-01 12:00:00 CST] #12 writer 0123456789ab FAIL · exit 143 · 3.2s
+```
+
+Nothing can record a result for a launcher stopped by `SIGKILL`, a crash or a power loss. So each run has a small file in the project's `open-runs/` directory from before its command starts until its result is recorded. A file left behind blocks parking. The launcher also leaves one, with an `UNRESOLVED` line, when something held the output open but could not be identified.
+
+To clear an unclosed run, first find out what it left:
+
+1. Read what it did: `ducklab-project --project NAME build-log RUN_ID`.
+2. Look for its processes. The parking check shows whether the command itself is still running, and `ducklab-health park NAME` lists orphans outside the project. Stop only what you can identify as that run's.
+3. Record the decision under the run's own issue:
+
+   ```sh
+   ducklab-project --project example adjudicate '#12' writer 0123456789ab 'launcher killed by the runtime limit; no processes left'
+   ```
+
+This refuses while the launcher or its command is still running. It appends an `ADJUDICATED` line to the original log, moves the run's file to `adjudicated-runs/`, and changes nothing else. An adjudicated run has no result and never counts as a pass: repeat the check, and link the replacement as [Capture recovery](../engineering.md#capture-recovery) requires. Don't delete files from `open-runs/` by hand.
 
 ## `--isolated-gocache`
 
@@ -85,9 +111,9 @@ The cache reaches only processes that inherit the environment. A child that buil
 
 ### Cleanup scope
 
-The launcher removes the private cache when the command finishes, whether the command succeeds, fails, can't start, or is interrupted with Ctrl+C. Removal covers only that run's directory. Some cases are out of scope:
+The launcher removes the private cache when the command finishes, whether the command succeeds, fails, can't start, or is interrupted by one of the signals above. Removal covers only that run's directory. Some cases are out of scope:
 
-- If the launcher itself is killed, for example with `SIGKILL`, `SIGTERM`, or a closed terminal, its directory stays behind.
+- If the launcher itself is killed, for example with `SIGKILL`, its directory stays behind.
 - A background process that outlives the command can still write to the directory while it is being removed, or recreate files in it after the removal.
 
 When no isolated run is active, any directory left under `gocache/` is safe to delete:

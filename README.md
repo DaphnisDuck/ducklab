@@ -68,12 +68,24 @@ claude --model claude-opus-5-6 --effort medium --setting-sources user,project
 
 `claude-opus-5-6` at medium effort is the owner-authorized exact model for every Claude role. Use the full model name, not the `opus` alias, which follows the latest release. Never add `--fallback-model`: when the model is unavailable, stop and report it. The launcher's Claude tab and the detached [Workflow](docs/fresh-guest.md#clean-guest-acceptance) command already pass both flags.
 
-Where the pin stops:
+Set the same values as the user defaults, in `~/.claude/settings.json`, so that a launch without the flags still matches. Merge these keys into the existing file:
 
-- **Subagents.** `CLAUDE_CODE_SUBAGENT_MODEL=claude-opus-5-6`, set by the guest environment, the Claude tab and the detached command, is only a default. A model named in one delegation or in an agent definition can still replace it, so do not name another one. Its effect has not been verified live.
-- **Inside a session.** `/model` and `/effort` change a running session, and Claude Code may have fallback behavior of its own. Confirm the model actually used from the session's original transcript (`message.model`).
-- **Other settings.** An `ANTHROPIC_MODEL` or `CLAUDE_CODE_EFFORT_LEVEL` variable, or `model`, `effortLevel` or `fallbackModel` in a settings file, affects a launch that lacks the flags; the effort variable can override the flag too. An audit of the development guest on 2026-12-22 found none of these in the user, project and managed settings or the guest environment, and no managed settings file.
-- **Existing guests.** A guest set up before this default lacks the subagent variable, and `ducklab-guest-setup sanity` reports it missing, until `ducklab-guest-setup user` runs again.
+```json
+{
+  "model": "claude-opus-5-6",
+  "effortLevel": "medium",
+  "env": {
+    "CLAUDE_CODE_SUBAGENT_MODEL": "claude-opus-5-6",
+    "CLAUDE_CODE_SUBAGENT_MODEL_FORCE": "1",
+    "CLAUDE_CODE_SUBAGENT_EFFORT": "medium"
+  }
+}
+```
+
+- **Subagents.** The three [environment variables](https://code.claude.com/docs/en/env-vars) hold every subagent to the same model and effort. `CLAUDE_CODE_SUBAGENT_MODEL` names the model, `CLAUDE_CODE_SUBAGENT_MODEL_FORCE=1` applies it even where a delegation or an agent definition names another, and `CLAUDE_CODE_SUBAGENT_EFFORT` sets the effort. The guest environment, the Claude tab and the detached command set them too. With Claude Code 2.1.355, a bounded probe on the development guest showed `claude-opus-5-6` for both the parent and an Explore subagent.
+- **No overrides.** No role runs at a higher effort. Do not use `/model` or `/effort` to change a running session, name another model for a delegation, or set `ANTHROPIC_MODEL`, `CLAUDE_CODE_EFFORT_LEVEL` or `fallbackModel`. Any of these needs the owner's prior written exception.
+- **What actually ran.** `--effort medium` sets the session's effort, but a `CLAUDE_CODE_EFFORT_LEVEL` variable takes precedence over the saved setting, so check that it is unset. The original transcript records the model of each response (`message.model`).
+- **Existing guests.** Rerun `ducklab-guest-setup user` to add the variables to the guest environment. Until then `ducklab-guest-setup sanity` reports them missing, even where the user settings already have them.
 
 Keep `--strict-mcp-config` and the existing proxy and default permission settings where they apply.
 

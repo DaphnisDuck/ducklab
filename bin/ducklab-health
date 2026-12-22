@@ -34,7 +34,7 @@ DAEMONS = {"systemd", "(sd-pam)", "herdr", "tmux: server", "dbus-daemon", "ssh-a
 LOGIN = {"systemd", "(sd-pam)", "sshd", "sshd-session"}  # never readable, never project work
 SHELLS = {"bash", "sh", "dash", "zsh", "fish"}
 
-Process = namedtuple("Process", "pid ppid sid tty ticks start name argv unit cwd")
+Process = namedtuple("Process", "pid ppid sid tty ticks start name argv cgroup cwd")
 
 
 def tilde(path):
@@ -75,7 +75,7 @@ def processes():
             if fields[0] in "ZX":
                 continue
             argv = (folder / "cmdline").read_bytes().decode(errors="replace").split("\0")[:-1]
-            unit = (folder / "cgroup").read_text().strip().rpartition("/")[2]
+            cgroup = (folder / "cgroup").read_text().strip()
         except (OSError, IndexError):
             continue
         try:
@@ -84,7 +84,7 @@ def processes():
             cwd = None
         pid = int(folder.name)
         found[pid] = Process(pid, int(fields[1]), int(fields[3]), int(fields[4]), int(fields[11]) + int(fields[12]),
-                             int(fields[19]), head.partition("(")[2], argv, unit, cwd)
+                             int(fields[19]), head.partition("(")[2], argv, cgroup, cwd)
     return found
 
 
@@ -95,12 +95,41 @@ def script(process):
     return process.name
 
 
+MAIN_PIDS = {}  # one answer per unit; None when systemd could not say
+
+
+def main_pid(cgroup):
+    """The main PID of the service a control group belongs to, 0 outside any service, None if unknown."""
+    owner, _, below = cgroup.rpartition("/user@")
+    path = below.partition("/")[2] if owner else cgroup
+    unit = next((part for part in reversed(path.split("/")) if part.endswith(".service")), None)
+    if unit is None:
+        return 0
+    key = bool(owner), unit
+    if key not in MAIN_PIDS:
+        MAIN_PIDS[key] = None
+        # A manager that has once failed to answer in time is not asked again.
+        if "timeout" not in MAIN_PIDS:
+            try:
+                shown = subprocess.run(["systemctl", *(["--user"] if owner else []), "show", "-p", "MainPID", "--value",
+                                        "--", unit], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=3)
+                if shown.returncode == 0 and shown.stdout.strip().isdigit():
+                    MAIN_PIDS[key] = int(shown.stdout)
+            except subprocess.TimeoutExpired:
+                MAIN_PIDS["timeout"] = None
+            except OSError:
+                pass
+    return MAIN_PIDS[key]
+
+
 def orphaned(process, table):
-    """Its parent is gone: init or the user manager adopted it, and it is not a service's own main process."""
+    """Its parent is gone: init or the user manager adopted it, and it is not a service's own main process.
+
+    When systemd cannot name the main process, the answer is yes: better a needless look than a hidden orphan.
+    """
     parent = table.get(process.ppid)
     adopted = process.ppid == 1 or (parent is not None and parent.name == "systemd")
-    main = process.pid == process.sid and process.unit.endswith(".service")
-    return adopted and not main and process.name not in DAEMONS
+    return adopted and process.name not in DAEMONS and main_pid(process.cgroup) != process.pid
 
 
 def viewer_project(process):
@@ -296,38 +325,83 @@ def worktrees(output, names):
                    commit_age_days=days, reasons=",".join(reasons) or "merged,clean,unused")
 
 
-def callers(table):
-    """This process, its ancestors and its pipeline: the caller, not something left behind."""
+def descriptor(pid, number):
+    try:
+        return os.readlink(PROC / str(pid) / "fd" / str(number))
+    except OSError:
+        return None
+
+
+def ancestors(table):
+    """This process and those above it: the caller, not something left behind."""
     pid, found = os.getpid(), set()
-    if own := table.get(pid):
-        # The other ends of `park NAME | tee ...` share its parent and started with it.
-        found = {other.pid for other in table.values() if (other.ppid, other.sid) == (own.ppid, own.sid)
-                 and abs(other.start - own.start) <= HZ and other.pid != pid}
     while pid in table and pid not in found:
         found.add(pid)
         pid = table[pid].ppid
     return found
 
 
+def readers(table):
+    """The rest of the caller's pipeline: siblings that read this output, as in `park NAME | tee LOG`."""
+    own, found = table.get(os.getpid()), set()
+    pipes = {link for link in (descriptor(os.getpid(), 1), descriptor(os.getpid(), 2)) if link and "pipe:" in link}
+    siblings = [process.pid for process in table.values() if own and process.ppid == own.ppid]
+    while more := {pid for pid in siblings if pid not in found and descriptor(pid, 0) in pipes}:
+        found |= more
+        pipes |= {link for pid in more if (link := descriptor(pid, 1)) and "pipe:" in link}
+    return found
+
+
 def quiet_pane(process, table):
-    """An idle interactive shell or a lightweight Ducklab pane, which may stay open in a parked project."""
-    if process.name in DAEMONS or script(process) == "herdr":
+    """An idle interactive shell or a lightweight Ducklab pane, which may stay open in a parked project.
+
+    Decided from the shape of the arguments, never their content. A logged command is never a quiet pane.
+    """
+    if process.name in DAEMONS:
         return True
-    return process.tty != 0 and not orphaned(process, table) and \
-        (process.name in SHELLS or script(process) in ("ducklab-project", "tail"))
+    if process.tty == 0 or orphaned(process, table):
+        return False
+    arguments = process.argv[1:]
+    if process.name in SHELLS:
+        # A script, `-c` or redirected input means the shell is running something.
+        stdin = descriptor(process.pid, 0) or ""
+        return stdin.startswith(("/dev/pts/", "/dev/tty")) and \
+            all(argument in ("-i", "-l", "-il", "-li", "--login") for argument in arguments)
+    if process.name == "tail":
+        return bool(arguments) and arguments[-1].startswith(f"{STATE}/") and arguments[-1].endswith("/build.log")
+    if script(process) != "ducklab-project":
+        return False
+    verbs = arguments[1:]
+    if verbs[:1] == ["--project"]:
+        verbs = verbs[2:]
+    elif verbs and verbs[0].startswith("--project="):
+        verbs = verbs[1:]
+    return verbs in ([], ["activity-view"], ["build-view"], ["reports-view"])
 
 
-def surviving_leftovers(name, issue, table):
+def same_process(table, pid, start):
+    return pid in table and table[pid].start == start
+
+
+def surviving_leftovers(name, boot, table):
     """Processes the log launcher recorded as outliving their command that are still the same live process."""
-    path = STATE / "projects" / name / "leftovers.jsonl"
     try:
-        rows = [json.loads(line) for line in path.read_text().splitlines()]
+        text = (STATE / "projects" / name / "leftovers.jsonl").read_text()
     except FileNotFoundError:
-        return {}
-    boot = (PROC / "sys/kernel/random/boot_id").read_text().strip()
-    return {row["pid"]: row for row in rows
-            if row["boot"] == boot and issue in (None, row["issue"])
-            and row["pid"] in table and table[row["pid"]].start == row["start"]}
+        return []
+    return [row for row in map(json.loads, text.splitlines())
+            if row["boot"] == boot and same_process(table, row["pid"], row["start"])]
+
+
+def open_runs(name):
+    """Logged runs with no recorded result: still going, or their launcher was killed."""
+    runs = []
+    for path in sorted((STATE / "projects" / name / "open-runs").glob("*.json")):
+        try:
+            runs.append(json.loads(path.read_text()))
+        except FileNotFoundError:
+            continue  # it closed while this was looking
+    return runs
 
 
 def park(output, name, issue, worktree):
@@ -339,9 +413,28 @@ def park(output, name, issue, worktree):
         if Path(worktree).resolve() not in linked:
             raise ValueError(f"{worktree} is not a linked worktree of {name}")
         roots = [Path(worktree).resolve()]
+
+    def concerns(row):
+        return whole or row["issue"] == issue or any(Path(row["cwd"]).is_relative_to(root) for root in roots)
+
+    # Runs before processes before leftovers: a run that closes meanwhile has already recorded its leftovers.
+    runs = [row for row in open_runs(name) if concerns(row)]
+    boot = (PROC / "sys/kernel/random/boot_id").read_text().strip()
     table = processes()
-    caller, blocked = callers(table), 0
-    recorded = surviving_leftovers(name, issue, table)
+    above, blocked = ancestors(table), 0
+    caller = above | readers(table)
+    recorded = {row["pid"]: row for row in surviving_leftovers(name, boot, table) if concerns(row)}
+    launchers = set()
+    for row in runs:
+        active = row["boot"] == boot and same_process(table, row["pid"], row["start"])
+        if active:
+            launchers.add(row["pid"])
+            if row["pid"] in above:
+                continue  # this check is itself being logged
+        child = row["child"] if row["boot"] == boot and row["child"] and same_process(table, *row["child"]) else None
+        blocked += 1
+        output("WARN", "run", run=row["run"], issue=row["issue"], state="active" if active else "unclosed",
+               launcher=row["pid"] if active else "ended", command=child[0] if child else "ended")
     for process in sorted(table.values()):
         project = viewer_project(process)
         if process.pid in recorded:
@@ -350,12 +443,12 @@ def park(output, name, issue, worktree):
         elif project in (name, "?"):
             blocked += whole
             output("WARN" if whole else "INFO", "viewer", pid=process.pid, project=project)
-        elif project is None and within(process, roots) and process.pid not in caller \
+        elif project is None and within(process, roots) and process.pid not in caller | launchers \
                 and not quiet_pane(process, table):
             blocked += 1
             output("WARN", "process", **described(process))
         elif whole and orphaned(process, table) and process.pid not in caller:
-            output("INFO", "orphan", **described(process), note="outside this project's worktrees; review it")
+            output("INFO", "orphan", **described(process), note="outside the worktrees of this project; review it")
     hidden = sum(process.cwd is None and process.name not in LOGIN for process in table.values())
     if hidden:
         output("INFO", "unreadable", processes=hidden, note="working directory not readable; check them by hand")
@@ -376,8 +469,8 @@ def main():
     trees.add_argument("project", nargs="*")
     parking = commands.add_parser("park", help="exit 1 while the project or assignment still has something running")
     parking.add_argument("project")
-    parking.add_argument("--issue", help="only this assignment's recorded leftovers")
-    parking.add_argument("--worktree", help="only this linked worktree's processes")
+    parking.add_argument("--issue", help="only this assignment's logged runs and leftovers")
+    parking.add_argument("--worktree", help="only this linked worktree's runs and processes")
     for command in (health, trees, parking):
         command.add_argument("--json", action="store_true", help="one JSON object per line")
     args = parser.parse_args()

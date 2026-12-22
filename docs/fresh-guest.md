@@ -347,7 +347,7 @@ Both roles run as detached user services with the same Claude command:
 - `--strict-mcp-config` with no `--mcp-config` loads no MCP servers.
 - `--settings '{"enabledPlugins":{"mattpocock-skills@mattpocock":true}}'` enables the approved project skills explicitly, since `local` settings are not loaded.
 - `--setenv CLAUDE_CODE_DISABLE_AUTO_MEMORY=1` turns off auto memory for that unit only.
-- `--model claude-opus-5-6 --effort medium` is the owner-authorized exact model and effort for every Claude role, and `--setenv CLAUDE_CODE_SUBAGENT_MODEL=claude-opus-5-6` gives subagents the same default. Never add `--fallback-model`. The limits are in [Agent settings](../README.md#agent-settings).
+- `--model claude-opus-5-6 --effort medium` is the owner-authorized exact model and effort for every Claude role, and the three `CLAUDE_CODE_SUBAGENT_*` variables hold subagents to the same. Every Writer and Reviewer keeps the exact flags on its own command line. Never add `--fallback-model` or raise the effort for a role. Details are in [Agent settings](../README.md#agent-settings).
 
 1. **Writer.** Scotty writes `$HANDOFFS/writer.md`, then:
 
@@ -355,6 +355,8 @@ Both roles run as detached user services with the same Claude command:
    systemd-run --user --unit ducklab-writer-ISSUE --working-directory "$WRITER_WT" \
      --setenv CLAUDE_CODE_DISABLE_AUTO_MEMORY=1 \
      --setenv CLAUDE_CODE_SUBAGENT_MODEL=claude-opus-5-6 \
+     --setenv CLAUDE_CODE_SUBAGENT_MODEL_FORCE=1 \
+     --setenv CLAUDE_CODE_SUBAGENT_EFFORT=medium \
      -p StandardInput=file:"$HANDOFFS/writer.md" \
      claude -p --output-format json --model claude-opus-5-6 --effort medium --setting-sources user,project \
        --permission-mode auto --strict-mcp-config \

@@ -169,12 +169,20 @@ Exit 0 with `result=clear` means parked. Exit 1 means something is still running
 | Finding | Meaning | What to do |
 | --- | --- | --- |
 | `leftover` | A process that outlived its [logged command](build-and-test.md#processes-that-outlive-the-command) and is still running. | Confirm it belongs to your assignment, then stop that PID. |
+| `run` | A [logged run](build-and-test.md#interrupted-and-unclosed-runs) with no recorded result. `state=active`: it is still going. `state=unclosed`: its launcher was killed, or could not identify what it left. | Wait for an active run. For an unclosed one, find what it left, then adjudicate it. |
 | `process` | A process working inside the project's checkout or worktrees. | Finish or stop it if it is yours; otherwise ask its owner. |
 | `viewer` | An open Agent Output view of the project. It keeps polling every enrolled session. | Close the pane, or press Ctrl+C in it. Transcripts and enrollments stay. |
 
-Idle shells, Herdr itself and the launcher's other panes do not block. An open viewer does not block a single assignment, because other work may be using it.
+`--issue` covers the runs and leftovers logged under that issue, and `--worktree` those started in that worktree plus every process working in it. Give both.
 
-Stop only processes you can identify as your assignment's own, by PID, with a plain `kill`. Never match by name: other projects run the same tools. The check cannot attribute a process that moved its working directory out of the project and was not started through `ducklab-project log`; the whole-project check lists such orphans as `INFO orphan`, and they need a person's judgment.
+Idle interactive shells, Herdr itself and the launcher's other panes do not block. A shell running a script, `-c` or redirected input does, and so does any logged run. An open viewer does not block a single assignment, because other work may be using it.
+
+Stop only processes you can identify as your assignment's own, by PID, with a plain `kill`. Never match by name: other projects run the same tools. Some things the check cannot see, and they need a person's judgment:
+
+- A process that moved out of the project and was not started through `ducklab-project log`. The whole-project check lists it as `INFO orphan` once its parent has ended.
+- What a killed launcher's command had started, beyond the command itself. Its unclosed run blocks until someone has looked.
+- A loop typed at a prompt, or a script loaded with `source`, looks like an idle shell. The programs it starts are still seen while they run.
+- Runs started by a launcher from before this check existed have no `open-runs/` file. Let them finish before relying on the check.
 
 ### Health report
 
@@ -182,7 +190,7 @@ Stop only processes you can identify as your assignment's own, by PID, with a pl
 
 - `disk`: at least 85% used, or at least 10 GiB of growth since the oldest sample in the last day
 - `cache`: a directory of `~/.cache`, or a project's leftover per-run Go caches, of at least 20 GiB
-- `orphan`: a process whose parent has ended, except known daemons and a service's own main process
+- `orphan`: a process whose parent has ended, except known daemons and a service's own main process; if systemd cannot name that main process, it is listed too
 - `busy`: a process at least an hour old that is still using 5% of a core
 
 `viewer`, `cpu` and `worktrees` lines are context. `--json` prints the same findings as one JSON object per line.

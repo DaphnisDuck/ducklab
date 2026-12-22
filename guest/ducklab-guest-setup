@@ -31,7 +31,9 @@ agent_environment() {
     for name in HTTPS_PROXY HTTP_PROXY https_proxy http_proxy; do printf '%s=%s\n' "$name" "$PROXY"; done
     printf 'NO_PROXY=localhost,127.0.0.1,::1\nno_proxy=localhost,127.0.0.1,::1\n'
     printf 'CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1\nENABLE_CLAUDEAI_MCP_SERVERS=false\n'
-    printf 'CLAUDE_CODE_SUBAGENT_MODEL=claude-opus-5-6\n' # README, Agent settings
+    # README, Agent settings
+    printf 'CLAUDE_CODE_SUBAGENT_MODEL=claude-opus-5-6\nCLAUDE_CODE_SUBAGENT_MODEL_FORCE=1\n'
+    printf 'CLAUDE_CODE_SUBAGENT_EFFORT=medium\n'
     printf 'PATH=%s/.local/bin:/usr/local/bin:/usr/bin:/bin\n' "$HOME"
 }
 
