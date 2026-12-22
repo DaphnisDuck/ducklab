@@ -87,7 +87,7 @@ Convenience, execution speed, resource consumption, context limits, subscription
 If compliance is impossible, instructions conflict, or a required mechanism is unavailable, the agent must:
 
 1. Stop the affected assignment.
-2. Explain the blocker to the owner. A delegated agent reports it to Scotty, who escalates it.
+2. Explain the blocker to the owner. A delegated agent states it plainly in its own owner-visible output and reports it to Scotty, who immediately escalates it to the owner as `Waiting on owner`. Only the owner can authorize an exception; Scotty's relay is not authorization.
 3. Describe any proposed exception, its justification, scope and consequences.
 4. Obtain explicit written owner approval before proceeding.
 

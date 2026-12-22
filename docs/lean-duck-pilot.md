@@ -54,7 +54,13 @@ Stop when the scoped behavior and your checks pass, or on a blocker, a scope cha
 
 ### Reviewer
 
-Every round is a fresh top-level session. The brief carries the spec, the exact SHA, the candidate record and, after round one, prior independent review records. For pilot assignments, logged run IDs and their Build & Test output count as evidence the Reviewer may read; this is the one addition to the inputs in the [launch guide](fresh-guest.md#clean-guest-acceptance). The Writer's conversation, transcript, summary and memory stay out.
+Every round is a fresh top-level session. The brief carries the assignment or spec and the exact SHA. For pilot assignments, Workflow step 3 of the [launch guide](fresh-guest.md#clean-guest-acceptance) also permits these inputs, and only these:
+
+- the facts-only [candidate record](#candidate-record)
+- prior independent review records, after round one
+- logged verified evidence: run IDs and their Build & Test output
+
+The Writer's conversation, transcript, reasoning, summary and memory stay excluded. The rest of step 3 and [Live enrollment](fresh-guest.md#live-enrollment) apply unchanged.
 
 ```markdown
 Lean Duck pilot: ASSIGNMENT, owner approval REFERENCE.
