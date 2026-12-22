@@ -144,7 +144,7 @@ Always keep the following:
 - unpublished commits and uncommitted or untracked work
 - active checkpoints
 - unique test, review and acceptance evidence
-- Reports and meaningful handoffs
+- Reports, meaningful handoffs and review packets
 - required recovery assets
 - credentials
 - original agent session state

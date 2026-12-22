@@ -54,6 +54,50 @@ The launcher refuses to run any logged command, with or without `--scratch`, if 
 
 These variables would point the command's Git at a different repository or a different state than the directory the launcher checked. Even an empty value matters: with `GIT_INDEX_FILE=` set, `git status` compares the work tree against an empty index. Unset these variables and run from the checkout itself. Other Git settings pass through unchanged, such as `GIT_AUTHOR_NAME` or `GIT_CONFIG_COUNT` with its keys and values.
 
+## Source and toolchain evidence
+
+Every run records what it tested and with what, around the command line:
+
+```text
+[...] #12 writer 0123456789ab SOURCE start HEAD <commit> clean · files <tree> · worktree /home/user/example
+[...] #12 writer 0123456789ab TOOLCHAIN /opt/go/bin/go: go version go1.27.5 linux/amd64 · matches mise.toml go 1.27.5
+[...] #12 writer 0123456789ab $ go test ./...
+[...] #12 writer 0123456789ab SOURCE end unchanged
+```
+
+- **`HEAD`** is the full commit. **`files`** is the Git tree of the worktree's actual content: tracked files, staged or not, plus new files that Git doesn't ignore.
+- **`modified`** replaces `clean` when that content or the index differs from the commit, and adds **`index`**, the tree of what is staged (`unmerged` during a conflict). `HEAD` and `files` together identify the exact uncommitted diff. If that work is then committed whole, `git rev-parse COMMIT^{tree}` prints the same `files` ID.
+- **`SOURCE end`** is `unchanged`, or `CHANGED` with the new identity.
+- **`TOOLCHAIN`** is the tool that the command will run, asked for its version in the command's own directory and environment, and compared with the root `mise.toml` pin when there is one. It is asked with downloads turned off, so a toolchain that isn't installed is reported, not fetched.
+- **`NOT RECORDED`** and **`NOT VERIFIED`** give the reason that a fact is missing.
+
+These lines never stop a command or change its result, exit status or duration. A `PASS` with a `MISMATCH` is still a `PASS`, and doesn't qualify a candidate that needs the pin.
+
+### Qualifying runs
+
+A run is evidence for candidate `SHA` when all of these hold:
+
+1. `SOURCE start` names `HEAD SHA clean`, or its `files` equals `git rev-parse SHA^{tree}`. For a check that reads Git history or the index, only `HEAD SHA clean` will do.
+2. `SOURCE end` is `unchanged`.
+3. `TOOLCHAIN` shows the version the check requires, with no `MISMATCH` against a pin that applies.
+4. It ended in the result the check needs.
+
+Before the first qualifying run, log the tool's own version command with the same prefix, such as `env PATH=... GOTOOLCHAIN=local go version`, and correct the environment until `TOOLCHAIN` is right. The launcher puts its default tools first on `PATH`, so select another toolchain after `--`.
+
+The launcher can name `go`, `python` and `node`, run directly or behind plain `env NAME=VALUE ...`. Anything else, such as `sh -c`, `timeout` or `env -i`, is `NOT VERIFIED`: run the tool directly, or have the script print the versions it uses into the log.
+
+A run that misses a condition keeps its record and result. Cite it as excluded, with the reason and its replacement's run ID. Runs from before these lines existed need their source and toolchain established another way, or a repeat.
+
+### What the record can't show
+
+Judge these against the check in question:
+
+- **Ignored files**, including generated code, build output and local configuration that Git ignores, aren't in `files`, and neither are empty directories.
+- **Submodules and nested repositories** count by their commit, not by uncommitted work inside them.
+- **External inputs**: module and build caches, system libraries, services, environment variables and data outside the worktree. The record is of the checkout the run started in, so a command that changes directory (`cd`, `go -C`) may test another one.
+- **Concurrent edits**: the source is read just before and after the run. A file changed and restored in between goes unseen, as does what a leftover process writes later. Use a worktree that nothing else is editing.
+- **Tools behind the tool**, such as a C compiler, and a tool replaced during the run.
+
 ## Child environment and exit status
 
 The command inherits the launcher's environment, which is your environment plus the launcher's additions to `PATH` and its proxy defaults. Its standard output and standard error are merged into one stream. The launcher exits with the command's status: 127 if the command is not found, 126 if it can't be executed (no permission, or not an executable format), and 128 + N if signal N killed it or [interrupted the launcher](#interrupted-and-unclosed-runs). The final marker line is `PASS · exit 0` or `FAIL · exit STATUS`.
