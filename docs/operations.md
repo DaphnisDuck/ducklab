@@ -51,12 +51,11 @@ For disposable guests, the assignment evidence records the class, the location, 
 
 ### Startup and shutdown
 
-Each persistent guest's autostart setting follows the owner's recorded disposition. Ducklab and Ducknest are public service labels. The private inventory maps each label to its actual deployment identity, including the domain name, host and connection, and that identity takes the place of `VM` in the commands below.
+Each persistent guest's autostart setting follows the owner's recorded disposition. Ducklab is a public service label. The private inventory maps it to its actual deployment identity, including the domain name, host and connection, and that identity takes the place of `VM` in the commands below.
 
 | Guest | Disposition |
 | --- | --- |
 | Ducklab | Starts with its host. Autostart stays enabled. |
-| Ducknest | Starts on demand. Autostart stays disabled, and the owner starts it manually. |
 
 Check the setting with `virsh dominfo VM` (`Autostart:`). Changing a disposition requires the owner's decision. Disposable guests never autostart.
 
@@ -89,6 +88,12 @@ Recovery status: offline backup and checksum readback have been verified. A fres
 
 - **Disposable guest.** The owning assignment retires the guest when its evidence is recorded, or hands it on explicitly in the handoff. Retiring it covers four things. First apply [Before removing anything](#before-removing-anything) to every item to be removed: the definition, firmware variables, disks, overlays, seeds, media and keys. Then stop and undefine the guest, including its firmware variables (`virsh undefine --nvram`), remove its overlays, seeds, media and per-guest keys, and close any port forwards and proxy configuration that the assignment opened. Keep the evidence that the assignment needs, and keep any item whose checks fail or are uncertain.
 - **Persistent guest.** The owner decides whether and when to retire it. First take a final verified backup generation. Then update the inventory and remove the guest's dependencies only once nothing else references them.
+
+### Workstation qualification
+
+By default, qualify a workstation change directly on the registered workstation it targets. Follow the workstation policy that the project's `AGENTS.md` links to, and scale protection and acceptance to the risk of the change. Independent review of the exact head and the owner's merge authority apply as everywhere else. A disposable guest stays available to any assignment that needs one.
+
+**History.** Ducknest was the persistent test guest for workstation changes. The owner manually decommissioned it, and its retirement is complete. Its last disposition here was "Starts on demand. Autostart stays disabled, and the owner starts it manually."
 
 ## Workspace retention
 
