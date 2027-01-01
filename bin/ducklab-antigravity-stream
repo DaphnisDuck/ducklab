@@ -50,8 +50,8 @@ class AntigravityStream:
         self.steps = {}
 
     def feed(self, line, claim=None):
-        """The normalized record for one complete line. CLAIM gets each identity the init record reports, even one
-        that is then rejected."""
+        """The normalized record for one complete line. CLAIM gets each valid identity the init record
+        reports, even one that is then rejected or stands beside an invalid one."""
         try:
             record = json.loads(line, object_pairs_hook=unique)
             event = record["event"]
@@ -68,11 +68,12 @@ class AntigravityStream:
             raise Rejected("repeated init" if self.session else "first record is not init")
         home = record if event == "init" else body
         claimed = [place["conversation_id"] for place in (record, body) if "conversation_id" in place]
-        if "conversation_id" not in home or not all(isinstance(value, str) and UUID.fullmatch(value) for value in claimed):
-            raise Rejected("missing or invalid conversation ID")
+        valid = [value for value in claimed if isinstance(value, str) and UUID.fullmatch(value)]
         if event == "init" and claim:
-            for session in dict.fromkeys(claimed):
+            for session in dict.fromkeys(valid):
                 claim(session)
+        if "conversation_id" not in home or valid != claimed:
+            raise Rejected("missing or invalid conversation ID")
         if set(claimed) != {self.session or claimed[0]}:
             raise Rejected("conflicting conversation IDs")
         return getattr(self, event)(body, claimed[0])

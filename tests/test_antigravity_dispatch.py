@@ -465,3 +465,26 @@ time.sleep(30)
         process.send_signal(signal.SIGTERM)
         self.assertEqual(process.wait(timeout=2.5), 128 + signal.SIGTERM)
         self.nothing_enrolled("stopped")
+
+    def test_a_valid_identity_beside_an_invalid_one_is_refused_and_not_reusable(self):
+        self.run_it("profiles", "select", "Writer", "agy-one")
+        for number, (name, report) in enumerate((("body-invalid", "init(id, model=model, conversation_id='SECRET')"),
+                                                 ("record-invalid", "init('SECRET', model=model, conversation_id=id)"),
+                                                 ("not-text", "init([7], model=model, conversation_id=id)")), 21):
+            with self.subTest(name):
+                session = f"0123abcd-0000-4000-8000-0000000000{number}"
+                self.turn(f"id = {session!r}; {report}; time.sleep(30)")
+                self.assertIn("rejected: missing or invalid conversation ID", self.write(f"#{name}", ok=False))
+                text, enrolled = self.elsewhere(session)
+                self.assertIn("already belongs to another launch", text)
+                self.assertEqual(enrolled, "")
+
+    def test_a_mixed_record_during_a_continuation_leaves_the_conversation_to_its_writer(self):
+        self.run_it("profiles", "select", "Writer", "agy-one")
+        self.write()
+        self.finish()
+        self.turn("init(resumed, model=model, conversation_id='SECRET'); time.sleep(30)")
+        self.assertIn("rejected: missing or invalid conversation ID", self.resume(ok=False))
+        self.turn("begin(); finish()")
+        self.resume()
+        self.assertEqual(self.enrolled(), [f"{ID[:8]}  #1  Writer"])
