@@ -488,3 +488,20 @@ time.sleep(30)
         self.turn("begin(); finish()")
         self.resume()
         self.assertEqual(self.enrolled(), [f"{ID[:8]}  #1  Writer"])
+
+    def test_a_new_identity_beside_another_launchs_is_not_reusable_and_the_owner_keeps_its_own(self):
+        self.run_it("profiles", "select", "Writer", "agy-one")
+        self.write()
+        self.finish()
+        for number, (name, report) in enumerate((("duplicate-first", f"init({ID!r}, model=model, conversation_id=id)"),
+                                                 ("duplicate-last", f"init(id, model=model, conversation_id={ID!r})")), 31):
+            with self.subTest(name):
+                session = f"0123abcd-0000-4000-8000-0000000000{number}"
+                self.turn(f"id = {session!r}; {report}; time.sleep(30)")
+                self.assertIn("rejected: conversation already belongs to another launch", self.write(f"#{name}", ok=False))
+                text, enrolled = self.elsewhere(session)
+                self.assertIn("already belongs to another launch", text)
+                self.assertEqual(enrolled, "")
+        self.turn("begin(); finish()")
+        self.resume()
+        self.assertEqual(self.enrolled(), [f"{ID[:8]}  #1  Writer"])

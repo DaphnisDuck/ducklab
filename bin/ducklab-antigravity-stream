@@ -50,8 +50,8 @@ class AntigravityStream:
         self.steps = {}
 
     def feed(self, line, claim=None):
-        """The normalized record for one complete line. CLAIM gets each valid identity the init record
-        reports, even one that is then rejected or stands beside an invalid one."""
+        """The normalized record for one complete line. CLAIM gets every valid identity the init record
+        reports, even if the record is then rejected or also holds an invalid one."""
         try:
             record = json.loads(line, object_pairs_hook=unique)
             event = record["event"]
@@ -69,9 +69,8 @@ class AntigravityStream:
         home = record if event == "init" else body
         claimed = [place["conversation_id"] for place in (record, body) if "conversation_id" in place]
         valid = [value for value in claimed if isinstance(value, str) and UUID.fullmatch(value)]
-        if event == "init" and claim:
-            for session in dict.fromkeys(valid):
-                claim(session)
+        if event == "init" and claim and valid:
+            claim(dict.fromkeys(valid))
         if "conversation_id" not in home or valid != claimed:
             raise Rejected("missing or invalid conversation ID")
         if set(claimed) != {self.session or claimed[0]}:
@@ -123,20 +122,23 @@ class Claims:
     def __init__(self, folder, launch, continues):
         self.folder, self.launch, self.continues = Path(folder), launch, continues
 
-    def take(self, session, wake, deadline):
-        """Claim SESSION for this launch, or refuse it. The one to continue keeps its first claim; enrollment checks it."""
+    def take(self, sessions, wake, deadline):
+        """Claim all SESSIONS that are free for this launch, then refuse if any was another's.
+
+        The one to continue keeps its first claim; enrollment checks it.
+        """
         lock = None
         try:
             lock = os.open(self.folder / "lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
             self.acquire(lock, wake, deadline)
-            claim = self.folder / session
-            if claim.exists():
-                if session != self.continues:
-                    raise Rejected("conversation already belongs to another launch")
-            elif session != self.continues:
+            new = [session for session in sessions if session != self.continues]
+            free = [session for session in new if not (self.folder / session).exists()]
+            for session in free:
                 temporary = self.folder / f".{session}.tmp"
                 temporary.write_text(self.launch)
-                temporary.replace(claim)
+                temporary.replace(self.folder / session)
+            if free != new:
+                raise Rejected("conversation already belongs to another launch")
         except OSError:
             raise Rejected("conversation could not be claimed") from None
         finally:
@@ -238,7 +240,7 @@ def follow(workload, stream, seconds, wake, claims=None):
         poller.register(descriptor, select.POLLIN)
     pending, bound, open_ends = bytearray(), False, {workload.output, ended}
     deadline = time.monotonic() + seconds
-    claim = claims and (lambda session: claims.take(session, wake, deadline))
+    claim = claims and (lambda sessions: claims.take(sessions, wake, deadline))
     while open_ends:
         wait = None if deadline is None else max(0, deadline - time.monotonic()) * 1000
         events = {descriptor for descriptor, _ in poller.poll(wait)}
