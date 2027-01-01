@@ -262,10 +262,12 @@ class AntigravityDispatchTest(DispatchCase):
 
     def test_a_session_is_enrolled_only_from_the_units_own_child(self):
         self.run_it("profiles", "select", "Writer", "agy-one")
+        stranger = subprocess.Popen(["sleep", "60"], cwd=self.fixture.worktree)  # live and in the worktree, but not its own
+        self.addCleanup(lambda: (stranger.kill(), stranger.wait()))
         (self.launcher.parent / "ducklab-antigravity-stream").write_text(f'''#!{sys.executable}
 import json, os, sys, time
 with open(sys.argv[sys.argv.index("--record") + 1], "w") as file:
-    for record in (dict(kind="session", session={ID!r}), dict(kind="bound", session={ID!r}, process={os.getpid()})):
+    for record in (dict(kind="session", session={ID!r}), dict(kind="bound", session={ID!r}, process={stranger.pid})):
         file.write(json.dumps(record) + "\\n")
 time.sleep(30)
 ''')
