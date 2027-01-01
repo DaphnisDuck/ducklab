@@ -14,7 +14,7 @@ Ducklab is an experimental setup for owner-directed software work with Claude an
 
 [`docs/role-profiles.md`](docs/role-profiles.md) describes how the owner chooses the provider, model and effort for the Writer and the Reviewer, and the detached launch that uses them.
 
-[`docs/operations.md`](docs/operations.md) covers running VMs, cleaning up workspaces across hosts, and [Guest housekeeping](docs/operations.md#guest-housekeeping): the health report, the parking check, worktree and cache maintenance, and health mail. Read it before you provision, start, back up, restore or retire a guest, and before you clean up at the end of an assignment or a release.
+[`docs/operations.md`](docs/operations.md) covers [Guest administration](docs/operations.md#guest-administration) of the persistent guest by Scotty, running VMs, cleaning up workspaces across hosts, and [Guest housekeeping](docs/operations.md#guest-housekeeping): the health report, the parking check, worktree and cache maintenance, and health mail. Read it before you administer the guest, before you provision, start, back up, restore or retire a guest, and before you clean up at the end of an assignment or a release.
 
 [`docs/scheduled-maintenance.md`](docs/scheduled-maintenance.md) covers the nightly guest updates: what runs when, how the owner installs, pauses and removes them, and how to recover a held guest.
 
@@ -26,7 +26,7 @@ Ducklab is an experimental setup for owner-directed software work with Claude an
 
 Install only from the canonical Ducklab checkout `~/ducklab`, and only once it holds the owner-approved landed policy: the `engineering.md` merged to `main` with the owner's approval. A candidate worktree or unmerged branch is never the source. Before the first installation, and again before every recopy or update, verify that baseline against two approved identities, `COMMIT` (the landed full commit SHA) and `POLICY_SHA256` (the SHA-256 of the landed `engineering.md`), both taken from the owner's approval and the integration evidence:
 
-1. **Hosted `main`.** Through the existing authorized read-only GitHub path, confirm protected `main` on `DaphnisDuck/ducklab` is at `COMMIT`. Where the guest has no GitHub access, this runs on the coordinator host; the guest gets no credentials and receives that landed `main` through [Source handover](docs/fresh-guest.md#source-handover).
+1. **Hosted `main`.** Through the existing authorized read-only GitHub path, confirm protected `main` on `DaphnisDuck/ducklab` is at `COMMIT`. Where the guest has no GitHub access, the owner runs this on the owner workstation; the guest gets no credentials and receives that landed `main` through [Source handover](docs/fresh-guest.md#source-handover).
 
    ```sh
    gh api repos/DaphnisDuck/ducklab/branches/main --jq '"\(.protected) \(.commit.sha)"'   # true COMMIT
@@ -58,6 +58,8 @@ cmp engineering.md ~/.codex/AGENTS.md
 cmp engineering.md ~/.claude/CLAUDE.md
 ```
 
+Where Scotty's own account is set up, it holds a third copy, `~/.codex/AGENTS.md` in that account's home. Install it in the same sitting, from the same verified bytes ([Guest administration](docs/operations.md#set-up-and-rollback)).
+
 When `engineering.md` changes, re-run the baseline check, then both steps, only after the owner approves and the change lands in `~/ducklab`; a credential-free guest takes it in through [Existing offline guest](docs/fresh-guest.md#existing-offline-guest).
 
 ### Updating policy and launcher together
@@ -72,6 +74,8 @@ When a landed change touches both `engineering.md` and `bin/ducklab-project`, in
    cp -p ~/.local/bin/ducklab-project ~/.claude/CLAUDE.md "$OLD/" && cp -p ~/.codex/AGENTS.md "$OLD/"
    sha256sum "$OLD"/*
    ```
+
+   Where Scotty's account is set up, keep its policy copy the same way, in that account.
 
 2. Install the launcher from `~/ducklab`, then the policy copies as above:
 
@@ -93,6 +97,8 @@ Codex: set at the top level of `~/.codex/config.toml` (above any table):
 ```toml
 model_reasoning_effort = "medium"
 ```
+
+Scotty's administrative session has its own account and launch: [Guest administration](docs/operations.md#sign-in).
 
 Claude: launch from a trusted, isolated assignment worktree:
 

@@ -1,3 +1,7 @@
+## Execution account
+
+Project work in this repository runs as the unprivileged `ducklab` account. Scotty administers the persistent guest from a separate account: before any administrative step, or any `ducklab` command run from that account, read [Guest administration](docs/operations.md#guest-administration).
+
 ## Agent skills
 
 ### Issue tracker

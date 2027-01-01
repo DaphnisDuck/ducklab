@@ -2,6 +2,8 @@
 
 The checked-in path from a clean Debian 13 image to an accepted Ducklab guest. Every bring-up is **fresh**: a new state directory, a new qcow2 overlay over a verified clean image, and new guest-only SSH keys. A disk, overlay, key, home directory or auth file from an earlier guest never enters a fresh guest.
 
+The bring-up steps, acceptance and live status describe new and disposable guests. For the persistent Ducklab guest, accounts and administration follow [Guest administration](operations.md#guest-administration). The handover, launch, enrollment and compliance sections apply to both; there, `STATE` is a private staging directory on the owner workstation, and `-F STATE/ssh_config` gives way to the owner's existing SSH route.
+
 Files:
 
 - [`guest/ducklab-guest-host`](../guest/ducklab-guest-host): host side, run as an ordinary user: `prepare`, `boot`, `pin`.
@@ -335,7 +337,7 @@ Optional, installed by the owner as root: [scheduled maintenance](scheduled-main
   ```
 
   The push and PR-opening credentials stay with their holders, as [`public-pr-publication.md`](public-pr-publication.md#credentials) describes. The spare guest then reads the public PR back without credentials and checks its author, base and head `SHA`.
-- **Permanent guest.** Where approved, the push credential's designated holder in the permanent guest pushes to the bot fork after the coordinator's go/no-go; PR creation stays on the owner workstation, with no guest fallback ([`public-pr-publication.md`](public-pr-publication.md)).
+- **Public projects, from the persistent guest.** The same checked bundle and the same route. The persistent guest holds no publication credential either.
 
 ## Clean-guest acceptance
 
@@ -415,7 +417,7 @@ The observable checks behind [Mandatory development environment compliance](../e
 
 **Preflight**, before dispatch:
 
-- `cmp ~/ducklab/engineering.md ~/.claude/CLAUDE.md` and `cmp ~/ducklab/engineering.md ~/.codex/AGENTS.md` print nothing, whichever project the assignment targets: the canonical Ducklab checkout `~/ducklab` is the reference. `sha256sum ~/ducklab/engineering.md` prints the `POLICY_SHA256` in the approved deployment receipt (the owner's approval and integration evidence for [Install on a guest](../README.md#install-on-a-guest)). The runtime copies are installed from it only after the owner approves integrating that policy; an unapproved candidate worktree is never their source.
+- `cmp ~/ducklab/engineering.md ~/.claude/CLAUDE.md` and `cmp ~/ducklab/engineering.md ~/.codex/AGENTS.md` print nothing, whichever project the assignment targets: the canonical Ducklab checkout `~/ducklab` is the reference. `sha256sum ~/ducklab/engineering.md` prints the `POLICY_SHA256` in the approved deployment receipt (the owner's approval and integration evidence for [Install on a guest](../README.md#install-on-a-guest)). The runtime copies are installed from it only after the owner approves integrating that policy; an unapproved candidate worktree is never their source. Where Scotty's account is set up, its `~/.codex/AGENTS.md` has the same SHA-256.
 - The work runs under the project's standard identity: its primary checkout `~/NAME` or a linked worktree of it, with `--project NAME` where a command takes it.
 - Agents launch with [Agent settings](../README.md#agent-settings) and, for detached roles, the [Workflow](#clean-guest-acceptance) command, including the enabled project skills.
 - When the assignment publishes, the handoff names its route and prerequisites from [`public-pr-publication.md`](public-pr-publication.md).

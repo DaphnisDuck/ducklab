@@ -1,10 +1,70 @@
 # Permanent operations
 
-How Ducklab runs its virtual machines and what agents keep or dispose of across hosts and projects. This guide covers the long-lived operation of guests. To bring up a new guest from a verified clean image, use [`fresh-guest.md`](fresh-guest.md). Its overlay, user networking and foreground proxy describe that bring-up path, not how the permanent guests run.
+How Ducklab administers its persistent guest and runs its virtual machines, and what agents keep or dispose of across hosts and projects. This guide covers the long-lived operation of guests. To bring up a new guest from a verified clean image, use [`fresh-guest.md`](fresh-guest.md). Its overlay, user networking and foreground proxy describe that bring-up path, not how the permanent guests run.
 
 Keep live operational identifiers out of this repository: domain and host names, addresses, SSH aliases, storage and backup paths, and key locations. They belong in the owner's private **inventory**, which is the per-host operational record described below. Examples here use placeholders such as `VM` and `GEN`.
 
+## Guest administration
+
+How Scotty administers the persistent Ducklab guest from inside it, within the [administration boundary](../engineering.md#administration-boundary). Nothing here is in effect until the owner has approved and completed [Set-up](#set-up-and-rollback).
+
+| Account | Who uses it | For |
+| --- | --- | --- |
+| Owner-admin | The owner | Interactive access and recovery. Scotty leaves this account, its keys and the recovery path as they are. |
+| `SCOTTY` (the private inventory has the real name) | Scotty | Administration, with `sudo` and its own Codex login |
+| `ducklab` | Writer, Reviewer, and every project command | All project work, without `sudo` |
+
+### Sign-in
+
+The owner opens each session from the workstation, over the existing authenticated SSH route:
+
+```sh
+ssh -t GUEST_ADMIN                                         # owner workstation
+sudo -iu SCOTTY                                            # guest, owner-admin account
+codex --sandbox workspace-write --ask-for-approval on-request
+```
+
+`SCOTTY` accepts no SSH key, so nothing unattended can sign in to it. Commands inside the Codex sandbox can't gain privileges, so each `sudo` command comes to the owner as an approval request. Approve it once; don't save a standing rule for `sudo`. The sandbox and approval prompts stay on.
+
+[Scheduled maintenance](scheduled-maintenance.md#interlocks) doesn't see a session in this account and may restart the guest under it. Before a session that could run into the nightly window, run `sudo /usr/local/libexec/ducklab/ducklab-maintenance pause HOURS`, and `resume` afterwards. Its own unattended SSH route is separate, restricted and unchanged.
+
+### Working as `ducklab`
+
+From `SCOTTY`, this opens a shell in the `ducklab` account with its environment and user manager. Every `ducklab` command in these guides then works as written:
+
+```sh
+sudo -iu ducklab env XDG_RUNTIME_DIR="/run/user/$(id -u ducklab)" bash -l
+```
+
+For one command, end the line with `bash -lc 'cd WORKTREE && COMMAND'` instead. It returns the command's own exit status.
+
+- **In this context:** role launches, `systemctl --user`, `journalctl --user`, Git and worktrees, briefs and packets, `ducklab-project` with its Reports and Build & Test records, and the parking check. Run as `SCOTTY` or root, they would use another home and user manager, or leave files that `ducklab` can't manage.
+- **As root:** only system administration. Never run a file as root that `ducklab` can write, its checkout and `~/.local/bin` included. Root-owned Ducklab files come from the owner workstation's checkout of the approved commit, as in the [maintenance install](scheduled-maintenance.md#install).
+
+### Handing work to the owner
+
+The guest pushes nothing out. Scotty prepares the item in the `ducklab` account and names its path and SHA-256, and the owner pulls it over the existing `ducklab` SSH route:
+
+- **Testers and artifacts:** copied with `scp` and matched against the SHA-256 before use.
+- **Exact reports:** through [exact-report access](visibility-pilot.md#exact-report-access), whose commands the owner runs on the workstation.
+- **Commits to publish:** as a checked bundle, by the [owner route](fresh-guest.md#publishing-a-result) for this repository or the [bot route](public-pr-publication.md) for public projects.
+
+### Set-up and rollback
+
+The owner approves set-up as its own step and runs it from the owner-admin account, in the same sitting as installing the landed policy, at a parked, safe idle point:
+
+1. Confirm that the independent recovery path works, and that a verified backup generation exists.
+2. Create `SCOTTY` with a locked password, no `authorized_keys` and a home directory of mode `0700`. Give it a `sudo` rule of its own in `/etc/sudoers.d/`, checked with `visudo -c`. Without a password the rule must be `NOPASSWD`; the owner's sign-in and the approval prompts are then the gate.
+3. Give the account the guest's proxy settings, and its own copy of the [verified Codex CLI](fresh-guest.md#vendor-artifacts), which `ducklab` can't write. Weekly tool updates don't reach this copy.
+4. In the account, set `model_reasoning_effort = "medium"` as in [Agent settings](../README.md#agent-settings), and install the landed `engineering.md` as `~/.codex/AGENTS.md`, checked against `POLICY_SHA256`.
+5. Sign in with `codex login --device-auth`. Copy no login or credential from another account.
+6. Check that `sudo -l -U ducklab` allows nothing, that `ducklab` can't read `SCOTTY`'s home, and that the `ducklab` shell above reaches `systemctl --user` and `ducklab-project`.
+
+To roll back, the owner ends the session, runs `codex logout` in the account, and removes its `sudo` rule from the owner-admin account. Remove the account itself only after [Before removing anything](#before-removing-anything), because its home holds original Codex sessions. Policy rolls back [as usual](../README.md#updating-policy-and-launcher-together). The `ducklab` account, its work and the owner's access don't depend on `SCOTTY`.
+
 ## VM lifecycle
+
+Steps on a host or hypervisor are the owner's. Scotty supplies verified facts from inside the guest and can prepare the commands.
 
 Use these rules on every host and hypervisor. The examples use libvirt. Each abbreviated `virsh` example assumes the system connection, `virsh -c qemu:///system`, which holds the persistent guests. Inventory records and storage checks, including `virsh list --all`, target that same connection. A disposable guest on another connection, such as `qemu:///session`, is recorded, checked and retired with its own explicit `-c URI`. On another hypervisor, use the matching native command.
 
@@ -12,7 +72,7 @@ Use these rules on every host and hypervisor. The examples use libvirt. Each abb
 
 Record every guest as one of two classes before you create it:
 
-- **Persistent**: infrastructure that the owner or other work depends on across assignments. The owner decides when to create, change or retire a persistent guest. Scotty keeps its inventory current.
+- **Persistent**: infrastructure that the owner or other work depends on across assignments. The owner decides when to create, change or retire a persistent guest. The owner keeps its inventory current, with guest facts from Scotty.
 - **Disposable**: a test, rehearsal or scratch environment for one assignment or campaign. The assignment that creates it owns it until it is retired (see [Retirement](#retirement)). A disposable guest needs no approval beyond the assignment's own scope.
 
 A guest's class changes only when the owner decides it should. Promoting a disposable guest to persistent means moving it onto persistent storage and recording it in the inventory first.
@@ -28,7 +88,7 @@ A guest's class changes only when the owner decides it should. Promoting a dispo
 
 These boundaries are required for every persistent guest. The inventory records how each guest meets them.
 
-- **Owner and agent access.** The owner has a separate administrative account for normal owner access. Agents work in a restricted account that has no administrative rights. The owner keeps a separate key-only recovery path.
+- **Owner and agent access.** The owner has a separate administrative account for normal owner access. Agents work in a restricted account that has no administrative rights; on the persistent Ducklab guest, Scotty's [separate account](#guest-administration) is the one exception. The owner keeps a separate key-only recovery path.
 - **Credentials.** Each guest gets credentials scoped to the work it does. Never copy owner credentials into a guest or an agent workspace. Keep private keys out of backup archives, and back them up in the owner's private credential backup.
 - **Isolation and egress.** Every guest stays isolated from the owner workstation, and its egress stays restricted. The inventory records each guest's actual networking and security boundaries.
 
@@ -104,7 +164,7 @@ Keep what is unique or needed for recovery, and dispose of what can be reproduce
 - **At assignment completion or parking**, run the [parking check](#parking-check).
 - **At assignment completion**, each agent cleans up its own workspace as part of its handoff. Scotty confirms the cleanup at closeout. An interrupted or parked assignment keeps everything it needs to resume.
 - **At release or milestone closure**, Scotty also checks the release worktrees, branches, payloads and test environments that the release left behind.
-- **Periodically**, Scotty checks free space and growth on each host it uses (`df -h`, `du -sh`, `git worktree list`, `virsh list --all`). Good times are release closure, before a large batch or Night Duck queue, and whenever space runs low. Clean up whatever the check finds, under the same rules.
+- **Periodically**, Scotty checks free space and growth in the guest (`df -h`, `du -sh`, `git worktree list`), and the owner checks each host (also `virsh list --all`). Good times are release closure, before a large batch or Night Duck queue, and whenever space runs low. Clean up whatever the check finds, under the same rules.
 
 Routine disposal that is demonstrably safe is authorized by this policy and needs no further approval. It applies in two cases. The first is once the work an item supported has been integrated or deployed. The second is reproducible scratch owned by a completed assignment, at its closeout, even when that assignment integrated or deployed nothing. In both cases every check in [Before removing anything](#before-removing-anything) must pass. Uncertain or unique loss, and historical recovery assets, still need the owner's approval. Base retention on actual evidence and recovery needs, never on a fixed age limit for unique data. Report cleanup only when something was uncertain or escalated. Leave Build & Test logs and the launcher's own caches to [`build-and-test.md`](build-and-test.md).
 
