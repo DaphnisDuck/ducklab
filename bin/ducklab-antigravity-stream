@@ -7,6 +7,7 @@ docs/role-profiles.md
 
 import argparse
 from contextlib import suppress
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -48,8 +49,9 @@ class AntigravityStream:
         self.session = self.outcome = None
         self.steps = {}
 
-    def feed(self, line):
-        """The normalized record for one complete line."""
+    def feed(self, line, claim=None):
+        """The normalized record for one complete line. CLAIM gets each identity the init record reports, even one
+        that is then rejected."""
         try:
             record = json.loads(line, object_pairs_hook=unique)
             event = record["event"]
@@ -68,6 +70,9 @@ class AntigravityStream:
         claimed = [place["conversation_id"] for place in (record, body) if "conversation_id" in place]
         if "conversation_id" not in home or not all(isinstance(value, str) and UUID.fullmatch(value) for value in claimed):
             raise Rejected("missing or invalid conversation ID")
+        if event == "init" and claim:
+            for session in dict.fromkeys(claimed):
+                claim(session)
         if set(claimed) != {self.session or claimed[0]}:
             raise Rejected("conflicting conversation IDs")
         return getattr(self, event)(body, claimed[0])
@@ -106,6 +111,48 @@ class AntigravityStream:
         self.outcome = "completed" if status == "SUCCESS" else \
             "interrupted" if body.get("finished_reason") == "interrupted" else "failed"
         return dict(kind="result", outcome=self.outcome)
+
+
+class Claims:
+    """Which launch first reported each native identity, for every project on this host: one file per identity.
+
+    A claim is permanent and names only its launch. docs/role-profiles.md, Antigravity dispatch
+    """
+
+    def __init__(self, folder, launch, continues):
+        self.folder, self.launch, self.continues = Path(folder), launch, continues
+
+    def take(self, session, wake, deadline):
+        """Claim SESSION for this launch, or refuse it. The one to continue keeps its first claim; enrollment checks it."""
+        lock = None
+        try:
+            lock = os.open(self.folder / "lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+            self.acquire(lock, wake, deadline)
+            claim = self.folder / session
+            if claim.exists():
+                if session != self.continues:
+                    raise Rejected("conversation already belongs to another launch")
+            elif session != self.continues:
+                temporary = self.folder / f".{session}.tmp"
+                temporary.write_text(self.launch)
+                temporary.replace(claim)
+        except OSError:
+            raise Rejected("conversation could not be claimed") from None
+        finally:
+            if lock is not None:
+                os.close(lock)
+
+    @staticmethod
+    def acquire(lock, wake, deadline):
+        poller = select.poll()
+        poller.register(wake, select.POLLIN)
+        while True:
+            with suppress(BlockingIOError):
+                return fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if poller.poll(50):
+                raise Cancelled
+            if time.monotonic() >= deadline:
+                raise Rejected("no live activity in time")
 
 
 def emit(record, wake=None, deadline=None):
@@ -182,7 +229,7 @@ class Workload:
         return self.child.wait()
 
 
-def follow(workload, stream, seconds, wake):
+def follow(workload, stream, seconds, wake, claims=None):
     """Emit activity until the process and its output have both ended; a stopping signal raises Cancelled."""
     ended = os.pidfd_open(workload.child.pid)
     poller = select.poll()
@@ -190,6 +237,7 @@ def follow(workload, stream, seconds, wake):
         poller.register(descriptor, select.POLLIN)
     pending, bound, open_ends = bytearray(), False, {workload.output, ended}
     deadline = time.monotonic() + seconds
+    claim = claims and (lambda session: claims.take(session, wake, deadline))
     while open_ends:
         wait = None if deadline is None else max(0, deadline - time.monotonic()) * 1000
         events = {descriptor for descriptor, _ in poller.poll(wait)}
@@ -200,7 +248,7 @@ def follow(workload, stream, seconds, wake):
             searched = len(pending)
             pending += data
             while (end := pending.find(b"\n", searched)) >= 0:
-                record = stream.feed(bytes(pending[:end]))
+                record = stream.feed(bytes(pending[:end]), claim)
                 del pending[:end + 1]
                 searched = 0
                 if not bound:
@@ -225,7 +273,7 @@ def follow(workload, stream, seconds, wake):
             raise Rejected("process did not end with its output" if bound else "no live activity in time")
 
 
-def observe(command, worktree, model, effort, seconds, continues=None):
+def observe(command, worktree, model, effort, seconds, continues=None, claims=None):
     received = []
     wake, writer = os.pipe2(os.O_CLOEXEC | os.O_NONBLOCK)
     signal.set_wakeup_fd(writer, warn_on_full_buffer=False)
@@ -239,7 +287,7 @@ def observe(command, worktree, model, effort, seconds, continues=None):
         return 1
     outcome = None
     try:
-        follow(workload, stream, seconds, wake)
+        follow(workload, stream, seconds, wake, claims)
     except Cancelled:
         outcome = "interrupted"
     except Rejected as error:
@@ -267,6 +315,7 @@ def main():
     parser.add_argument("--effort", required=True)
     parser.add_argument("--bind-seconds", type=float, default=BIND_SECONDS)
     parser.add_argument("--continues", metavar="ID", help="the only conversation the process may report")
+    parser.add_argument("--claim", nargs=2, metavar=("FOLDER", "LAUNCH"), help="claim the reported identity for LAUNCH")
     parser.add_argument("--record", metavar="FILE", help="write the activity to this new private file instead")
     parser.add_argument("command", nargs="+", help="after --")
     args = parser.parse_args()
@@ -276,7 +325,8 @@ def main():
         parser.error(f"--bind-seconds must be at most {BIND_SECONDS}")
     if args.record:
         os.dup2(os.open(args.record, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_APPEND | os.O_CLOEXEC, 0o600), 1)
-    return observe(args.command, args.worktree, args.model, args.effort, args.bind_seconds, args.continues)
+    return observe(args.command, args.worktree, args.model, args.effort, args.bind_seconds, args.continues,
+                   Claims(*args.claim, args.continues) if args.claim else None)
 
 
 if __name__ == "__main__":

@@ -26,6 +26,7 @@ from zoneinfo import ZoneInfo
 HOME = Path.home()
 TRANSCRIPTS = (HOME / ".claude/projects").resolve()
 STATE = HOME / ".local/state/ducklab"
+CLAIMS = STATE / "antigravity-claims"  # every project's: written by ducklab-antigravity-stream
 DEFAULT = "ddsonic"
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
 # Set by select() once the project checkout is verified.
@@ -197,51 +198,56 @@ def inside(path):
     return path.resolve().is_relative_to(TRANSCRIPTS)
 
 
-def first_session(stream):
-    """The session that an Antigravity launch's STREAM opens with, or None."""
-    with stream.open("rb") as file:
-        try:
-            row = decode(file.readline())
-            return row["session"] if row["kind"] == "session" else None
-        except (ValueError, KeyError, TypeError):
-            return None
+def still_runs(process, main, worktree):
+    """Whether PROCESS is alive in WORKTREE as MAIN's own child."""
+    try:
+        parent = Path(f"/proc/{process}/stat").read_text(errors="replace").rpartition(")")[2].split()[1]
+        return int(parent) == main and os.readlink(f"/proc/{process}/cwd") == worktree
+    except OSError:
+        return False
 
 
-def enroll_launch(issue, actor, identifier, launch):
+def enroll_launch(issue, actor, identifier, launch, main, deadline):
     """Enroll Antigravity session IDENTIFIER, which dispatch LAUNCH has bound and is still waiting for.
 
-    Sessions belong to one launch. Only a launch made to continue this one, for the same issue and role, joins it.
+    Its agent must still run under MAIN, the launch's unit, and DEADLINE, on the monotonic clock, not have passed.
+    The identity must be claimed by this launch, or, to continue it, by the first launch of the same enrollment.
     """
-    def record(name):
-        try:
-            item = decode((SESSIONS.parent / "launches" / f"{name}.json").read_bytes())
-            return item if isinstance(item, dict) and isinstance(item["settings"], dict) else {}
-        except (OSError, ValueError, KeyError):
-            return {}
-    streams = SESSIONS.parent / "antigravity"
-    mine, entry = record(launch), SESSIONS / f"{identifier}.json"
-    if (mine.get("issue"), mine.get("role"), mine.get("state")) != (issue, actor, "starting") \
-            or mine["settings"].get("provider") != "antigravity" or not belongs(Path(mine["worktree"])):
-        raise ValueError(f"{launch} is not an Antigravity launch for {issue} {actor} that awaits enrollment in {PROJECT}")
-    if first_session(streams / f"{launch}.jsonl") != identifier:
-        raise ValueError(f"launch {launch} did not report session {identifier[:8]}")
-    with private_lock(SESSIONS / "enroll.lock"):
-        others = [path.stem for path in streams.glob("*.jsonl") if path.stem != launch and first_session(path) == identifier]
+    def rows(path):
+        return [decode(line) for line in path.read_bytes().splitlines(keepends=True) if line.endswith(b"\n")]
+    try:
+        mine = decode((SESSIONS.parent / "launches" / f"{launch}.json").read_bytes())
+        bound = [row for row in rows(SESSIONS.parent / "antigravity" / f"{launch}.jsonl") if row["kind"] == "bound"]
+        waiting = (mine["issue"], mine["role"], mine["state"], mine["settings"]["provider"]) \
+            == (issue, actor, "starting", "antigravity") and [row["session"] for row in bound] == [identifier]
+        worktree, process, continues = mine["worktree"], bound[0]["process"] if bound else None, mine["continues"]
+    except (OSError, ValueError, KeyError, TypeError):
+        waiting = False
+    if not waiting or not belongs(Path(worktree)):
+        raise ValueError(f"{launch} is not an Antigravity launch of session {identifier[:8]} for {issue} {actor} "
+                         f"that awaits enrollment in {PROJECT}")
+    entry = SESSIONS / f"{identifier}.json"
+    with private_lock(CLAIMS / "lock", deadline):
+        claim = CLAIMS / identifier
+        owner = claim.read_text() if claim.exists() else None
         known = decode(entry.read_bytes()) if entry.exists() else None
-        if mine.get("continues") is None:
-            if known is not None or others:
+        if continues is None:
+            if known is not None or owner != launch:
                 raise ValueError(f"session {identifier[:8]} already belongs to another launch")
             known = dict(issue=issue, actor=actor, provider="antigravity", launches=[])
-        elif mine["continues"] != identifier or known is None or known.get("provider") != "antigravity" \
-                or any((item.get("issue"), item.get("role")) != (issue, actor) for item in map(record, others)):
+        elif continues != identifier or known is None or known.get("provider") != "antigravity" \
+                or (known["issue"], known["actor"]) != (issue, actor) or owner != known["launches"][0]:
             raise ValueError(f"session {identifier[:8]} is not this launch's to continue")
-        if (known["issue"], known["actor"]) != (issue, actor):
-            raise ValueError("session already enrolled with a different assignment or actor")
-        if launch in known["launches"]:
-            raise ValueError(f"launch {launch} is already enrolled")
         known["launches"].append(launch)
         temporary = entry.with_suffix(f".{os.getpid()}.tmp")
         temporary.write_text(json.dumps(known))
+        # The last look before it counts: waiting for the lock can have outlasted the agent or the window.
+        problem = None if still_runs(process, main, worktree) else f"the agent of launch {launch} is no longer running"
+        if time.monotonic() >= deadline:
+            problem = f"launch {launch} was not enrolled in time"
+        if problem:
+            temporary.unlink()
+            raise ValueError(problem)
         temporary.replace(entry)
     print(f"{issue}  {actor}  {identifier[:8]}")
 
@@ -1139,10 +1145,13 @@ def bound_elsewhere(threads):
 
 
 class private_lock:
-    """An exclusive flock on a private regular file, created 0600 and never opened through a link."""
+    """An exclusive flock on a private regular file, created 0600 and never opened through a link.
 
-    def __init__(self, path):
-        self.path = path
+    With a DEADLINE, on the monotonic clock, a lock that isn't free by then is given up.
+    """
+
+    def __init__(self, path, deadline=None):
+        self.path, self.deadline = path, deadline
 
     def __enter__(self):
         try:
@@ -1153,6 +1162,15 @@ class private_lock:
         if not stat.S_ISREG(status.st_mode) or status.st_uid != os.getuid() or status.st_mode & 0o077:
             os.close(self.fd)
             raise ValueError(f"{self.path.name} must be a private regular file (owner only)")
+        while self.deadline is not None:
+            try:
+                fcntl.flock(self.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return self
+            except BlockingIOError:
+                if time.monotonic() >= self.deadline:
+                    os.close(self.fd)
+                    raise ValueError(f"{self.path.name} was not free in time") from None
+                time.sleep(0.05)
         fcntl.flock(self.fd, fcntl.LOCK_EX)
         return self
 
@@ -1722,7 +1740,8 @@ def main():
     add.add_argument("issue")
     add.add_argument("actor")
     add.add_argument("session")
-    add.add_argument("--launch", metavar="ID", help="the waiting Antigravity launch that reported the session")
+    add.add_argument("--launch", nargs=3, metavar=("ID", "MAIN", "DEADLINE"),
+                     help="for dispatch: the waiting Antigravity launch, its unit's main process and its deadline")
     commands.add_parser("list")
     live = commands.add_parser("follow")
     live.add_argument("--pilot", action="store_true", help="also show this project's bound pilot threads")
@@ -1772,8 +1791,8 @@ def main():
     elif args.action == "enroll":
         if args.launch is None:
             enroll(args.issue, args.actor, args.session)
-        elif all(map(re.fullmatch, (LABEL, LABEL, THREAD_ID, LAUNCH_ID), (args.issue, args.actor, args.session, args.launch))):
-            enroll_launch(args.issue, args.actor, args.session, args.launch)
+        elif all(map(re.fullmatch, (LABEL, LABEL, THREAD_ID, LAUNCH_ID), (args.issue, args.actor, args.session, args.launch[0]))):
+            enroll_launch(args.issue, args.actor, args.session, args.launch[0], int(args.launch[1]), float(args.launch[2]))
         else:
             raise ValueError("expected ISSUE ACTOR, a full session ID and a launch ID")
     elif args.action == "list":

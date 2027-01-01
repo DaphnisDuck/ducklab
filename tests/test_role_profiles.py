@@ -66,6 +66,12 @@ def running(pid):
     except OSError:
         return False
 alive = running(pid)
+slow = units / "slow-status"
+if sys.argv[2] == "show" and slow.exists():  # one answer only
+    delay = float(slow.read_text())
+    slow.unlink()
+    time.sleep(delay)
+    alive = running(pid)
 if sys.argv[2] == "stop":
     (units / "stopped").open("a").write(unit + "\n")
     for number in (signal.SIGTERM, signal.SIGKILL) if alive else ():  # as systemd does: ask, then force

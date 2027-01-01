@@ -716,7 +716,6 @@ class Claude:
             raise ValueError(NO_CLAUDE_CONTINUATION)
         self.settings, self.worktree = settings, worktree
         self.known = self.transcripts()
-        self.enrollment = ()
 
     def launch(self):
         """(unit environment, command): docs/fresh-guest.md, Workflow."""
@@ -735,6 +734,11 @@ class Claude:
     def sessions(self, _):
         """The native sessions that appeared in the worktree since this launch was prepared."""
         return [path.stem for path in self.transcripts() - self.known if self.directory(path) == str(self.worktree)]
+
+    @staticmethod
+    def enrollment(main, deadline):
+        """What enrolling needs besides the session."""
+        return ()
 
     @staticmethod
     def ending(unit):
@@ -767,7 +771,7 @@ class Antigravity:
     def __init__(self, settings, worktree, identifier, continues):
         self.settings, self.worktree, self.continues = settings, worktree, continues
         self.stream = DATA / "antigravity" / f"{identifier}.jsonl"  # this launch's alone; Agent Output reads it
-        self.enrollment = ("--launch", identifier)
+        self.identifier, self.claims = identifier, STATE / "antigravity-claims"
 
     def workload(self):
         """The agent's own command. There is none to give: a real one comes with its guest qualification."""
@@ -775,10 +779,12 @@ class Antigravity:
 
     def launch(self):
         command = self.workload()
-        self.stream.parent.mkdir(exist_ok=True)
+        for folder in (self.stream.parent, self.claims):
+            folder.mkdir(exist_ok=True)
         return {}, [str(Path(LAUNCHER).with_name("ducklab-antigravity-stream")), "--worktree", str(self.worktree),
                     "--model", self.settings["model"], "--effort", self.settings["effort"],
                     "--bind-seconds", str(ENROLL_SECONDS), "--record", str(self.stream),
+                    "--claim", str(self.claims), self.identifier,
                     *(("--continues", self.continues) if self.continues else ()), "--", *command]
 
     def sessions(self, main):
@@ -792,6 +798,9 @@ class Antigravity:
                     if int(parent) == main and os.readlink(process / "cwd") == str(self.worktree):
                         return [row["session"]]
         return []
+
+    def enrollment(self, main, deadline):
+        return "--launch", self.identifier, str(main), str(deadline)
 
     def ending(self, _):
         """Why the observer says the launch ended, in its own fixed words."""
@@ -1056,15 +1065,15 @@ class Cancellation:
             sys.exit(128 + self.signal)
 
 
-def start_unit(command, cancellation):
-    """systemd-run's exit status, awaited even when cancelled meanwhile; None if it never answered."""
+def start_unit(command, cancellation, deadline):
+    """systemd-run's exit status, awaited a little longer when cancelled or late; None if it never answered."""
     # Its own session keeps a terminal's Ctrl+C from ending it before it can say what it did.
     starter = subprocess.Popen(command, start_new_session=True)
-    deadline = None
+    limit = None
     while starter.poll() is None:
-        if cancellation.signal and deadline is None:
-            deadline = time.monotonic() + START_SECONDS
-        if deadline is not None and time.monotonic() >= deadline:
+        if limit is None and (cancellation.signal or time.monotonic() >= deadline):
+            limit = time.monotonic() + START_SECONDS
+        if limit is not None and time.monotonic() >= limit:
             starter.kill()
             starter.wait()
             return None
@@ -1072,9 +1081,32 @@ def start_unit(command, cancellation):
     return starter.returncode
 
 
-def unit_state(unit):
-    shown = subprocess.run(["systemctl", "--user", "show", "-p", "ActiveState", "-p", "MainPID", "-p", "Description",
-                            unit], capture_output=True, text=True, check=True, timeout=10).stdout
+def finish_by(command, deadline, late, cancellation, **options):
+    """COMMAND's output once it succeeds; killed when cancelled, or at DEADLINE, which raises LATE."""
+    with subprocess.Popen(command, start_new_session=True, text=True, **options) as child:
+        try:
+            while True:
+                cancellation.check()
+                with suppress(subprocess.TimeoutExpired):
+                    output, _ = child.communicate(timeout=0.05)
+                    break
+                if time.monotonic() >= deadline:
+                    raise ValueError(late)
+        except BaseException:
+            child.kill()
+            raise
+    if child.returncode:
+        if time.monotonic() >= deadline:
+            raise ValueError(late)
+        raise subprocess.CalledProcessError(child.returncode, command)
+    return output
+
+
+def status_command(unit):
+    return ["systemctl", "--user", "show", "-p", "ActiveState", "-p", "MainPID", "-p", "Description", unit]
+
+
+def unit_state(shown):
     return dict(line.split("=", 1) for line in shown.splitlines())
 
 
@@ -1085,7 +1117,8 @@ def stop_own_unit(unit, description, answered):
     ANSWERED is systemd-run's exit status, or None if it never gave one.
     """
     try:
-        if unit_state(unit).get("Description") == description:
+        shown = subprocess.run(status_command(unit), capture_output=True, text=True, check=True, timeout=10).stdout
+        if unit_state(shown).get("Description") == description:
             stopped = subprocess.run(["systemctl", "--user", "stop", unit]).returncode == 0
             return "stopped" if stopped else "stop failed"
     except (OSError, subprocess.SubprocessError, ValueError):
@@ -1094,12 +1127,12 @@ def stop_own_unit(unit, description, answered):
     return "unknown" if answered is None else "not started" if answered else "ended"
 
 
-def live_session(provider, unit, description, worktree, cancellation):
-    """The one new native session in WORKTREE, while this launch's own UNIT, known by DESCRIPTION, still runs there."""
-    deadline = time.monotonic() + ENROLL_SECONDS
-    while time.monotonic() < deadline:
-        cancellation.check()
-        state = unit_state(unit)
+def live_session(provider, unit, description, worktree, deadline, cancellation):
+    """(the one new native session in WORKTREE, UNIT's main process), while this launch's own UNIT still runs there."""
+    late = f"{unit} recorded no session in {worktree} within {ENROLL_SECONDS} seconds"
+    while True:
+        state = unit_state(finish_by(status_command(unit), deadline, late, cancellation, stdout=subprocess.PIPE,
+                                     stderr=subprocess.DEVNULL))
         found = provider.sessions(int(state["MainPID"]))
         if len(found) > 1:
             raise ValueError(f"{len(found)} new sessions appeared in {worktree}; can't tell which one is {unit}")
@@ -1107,12 +1140,13 @@ def live_session(provider, unit, description, worktree, cancellation):
             raise ValueError(f"{unit} ended before its session could be enrolled; {provider.ending(unit)}")
         if state.get("Description") != description:
             raise ValueError(f"{unit} now belongs to another launch, which was left alone; nothing was enrolled")
+        if time.monotonic() >= deadline:
+            raise ValueError(late)
         if found:
             with suppress(OSError):  # it is just ending; the next look says so
                 if os.readlink(f"/proc/{int(state['MainPID'])}/cwd") == str(worktree):
-                    return found[0]
+                    return found[0], int(state["MainPID"])
         time.sleep(0.25)
-    raise ValueError(f"{unit} recorded no session in {worktree} within {ENROLL_SECONDS} seconds")
 
 
 def dispatch(issue, role, worktree, brief, continues=None):
@@ -1134,18 +1168,22 @@ def dispatch(issue, role, worktree, brief, continues=None):
     cancellation = Cancellation()
     write_record(path, dict(record, state="starting"))
     answered = None
+    deadline = time.monotonic() + ENROLL_SECONDS  # for everything from here to the enrollment
     try:
         answered = start_unit(["systemd-run", "--user", "--unit", unit, "--description", description,
                                "--working-directory", str(worktree),
                                *(part for item in environment.items() for part in ("--setenv", "=".join(item))),
                                "-p", f"StandardInput=file:{brief}", LAUNCHER, "--project", PROJECT, "guard", "--",
-                               *command], cancellation)
+                               *command], cancellation, deadline)
         cancellation.check()
         if answered:
             raise subprocess.CalledProcessError(answered, "systemd-run")
-        session = live_session(provider, unit, description, worktree, cancellation)
-        subprocess.run([str(Path(LAUNCHER).with_name("ducklab-agent-output")), "--project", PROJECT,
-                        "enroll", issue, role, session, *provider.enrollment], check=True)
+        if time.monotonic() >= deadline:
+            raise ValueError(f"{unit} did not start within {ENROLL_SECONDS} seconds")
+        session, main = live_session(provider, unit, description, worktree, deadline, cancellation)
+        finish_by([str(Path(LAUNCHER).with_name("ducklab-agent-output")), "--project", PROJECT,
+                   "enroll", issue, role, session, *provider.enrollment(main, deadline)], deadline,
+                  f"{unit} could not be enrolled within {ENROLL_SECONDS} seconds", cancellation)
         cancellation.check()
         write_record(path, dict(record, state="enrolled", session=session))
     except BaseException as error:
