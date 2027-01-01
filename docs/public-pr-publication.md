@@ -6,7 +6,7 @@ This page records the bot publication route for public projects, its credential 
 
 - **Public projects.** The bot account publishes from its verified fork. The fork push and the PR opening are separate steps with separate credentials, described below.
 - **This repository.** Excluded from the bot route and its runbook. Its only route is the owner route on the host, [Publishing a result](fresh-guest.md#publishing-a-result).
-- **Guests, persistent and disposable.** They must hold no publication credential; for the persistent guest, the owner [verifies that](operations.md#set-up-and-rollback). A guest hands reviewed work over as a checked bundle ([GitHub path](fresh-guest.md#github-path)).
+- **Guests, persistent and disposable.** They must hold no publication credential; for the persistent guest, the owner [verifies that](operations.md#migration). A guest hands reviewed work over as a checked bundle ([GitHub path](fresh-guest.md#github-path)).
 
 ## Credentials
 

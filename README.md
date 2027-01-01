@@ -14,7 +14,7 @@ Ducklab is an experimental setup for owner-directed software work with Claude an
 
 [`docs/role-profiles.md`](docs/role-profiles.md) describes how the owner chooses the provider, model and effort for the Writer and the Reviewer, and the detached launch that uses them.
 
-[`docs/operations.md`](docs/operations.md) covers [Guest administration](docs/operations.md#guest-administration) of the persistent guest by Scotty, running VMs, cleaning up workspaces across hosts, and [Guest housekeeping](docs/operations.md#guest-housekeeping): the health report, the parking check, worktree and cache maintenance, and health mail. Read it before you administer the guest, before you provision, start, back up, restore or retire a guest, and before you clean up at the end of an assignment or a release.
+[`docs/operations.md`](docs/operations.md) covers [Guest administration](docs/operations.md#guest-administration) of the persistent guest, its accounts and their migration, running VMs, cleaning up workspaces across hosts, and [Guest housekeeping](docs/operations.md#guest-housekeeping): the health report, the parking check, worktree and cache maintenance, and health mail. Read it before you administer the guest, before you provision, start, back up, restore or retire a guest, and before you clean up at the end of an assignment or a release.
 
 [`docs/scheduled-maintenance.md`](docs/scheduled-maintenance.md) covers the nightly guest updates: what runs when, how the owner installs, pauses and removes them, and how to recover a held guest.
 
@@ -58,7 +58,7 @@ cmp engineering.md ~/.codex/AGENTS.md
 cmp engineering.md ~/.claude/CLAUDE.md
 ```
 
-Where Scotty's own account is set up, it holds a third policy copy and a read-only copy of the guides. Install both in the same sitting, and again whenever a landed change touches either ([Scotty's copies](docs/operations.md#scottys-copies)).
+Once the [separate accounts](docs/operations.md#accounts) exist, do this in each of them in the same sitting, from that account's own `~/ducklab`: the Codex copy for `scotty`, the Claude copy for `writer` and `reviewer`.
 
 When `engineering.md` changes, re-run the baseline check, then both steps, only after the owner approves and the change lands in `~/ducklab`; a credential-free guest takes it in through [Existing offline guest](docs/fresh-guest.md#existing-offline-guest).
 
@@ -75,7 +75,7 @@ When a landed change touches both `engineering.md` and `bin/ducklab-project`, in
    sha256sum "$OLD"/*
    ```
 
-   Where Scotty's account is set up, keep its copies too, as [Scotty's copies](docs/operations.md#scottys-copies) describes.
+   Once the separate accounts exist, do this in each of them, for the copies it has.
 
 2. Install the launcher from `~/ducklab`, then the policy copies as above:
 
@@ -98,7 +98,7 @@ Codex: set at the top level of `~/.codex/config.toml` (above any table):
 model_reasoning_effort = "medium"
 ```
 
-Scotty's administrative session has its own account and launch: [Guest administration](docs/operations.md#sign-in).
+In the adopted `scotty` account, the coordinator's launch is in [Sign-in](docs/operations.md#sign-in).
 
 Claude: launch from a trusted, isolated assignment worktree:
 

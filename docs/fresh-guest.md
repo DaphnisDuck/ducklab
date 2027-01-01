@@ -337,7 +337,7 @@ Optional, installed by the owner as root: [scheduled maintenance](scheduled-main
   ```
 
   The push and PR-opening credentials stay with their holders, as [`public-pr-publication.md`](public-pr-publication.md#credentials) describes. The spare guest then reads the public PR back without credentials and checks its author, base and head `SHA`.
-- **Public projects, from the persistent guest.** The same checked bundle and the same route. The persistent guest must hold no publication credential either; the owner [verifies that](operations.md#set-up-and-rollback).
+- **Public projects, from the persistent guest.** The same checked bundle and the same route. The persistent guest must hold no publication credential either; the owner [verifies that](operations.md#migration).
 
 ## Clean-guest acceptance
 
@@ -417,7 +417,7 @@ The observable checks behind [Mandatory development environment compliance](../e
 
 **Preflight**, before dispatch:
 
-- `cmp ~/ducklab/engineering.md ~/.claude/CLAUDE.md` and `cmp ~/ducklab/engineering.md ~/.codex/AGENTS.md` print nothing, whichever project the assignment targets: the canonical Ducklab checkout `~/ducklab` is the reference. `sha256sum ~/ducklab/engineering.md` prints the `POLICY_SHA256` in the approved deployment receipt (the owner's approval and integration evidence for [Install on a guest](../README.md#install-on-a-guest)). The runtime copies are installed from it only after the owner approves integrating that policy; an unapproved candidate worktree is never their source. Where Scotty's account is set up, its `~/.codex/AGENTS.md` has the same SHA-256, and its guides pass the check in [Scotty's copies](operations.md#scottys-copies).
+- `cmp ~/ducklab/engineering.md ~/.claude/CLAUDE.md` and `cmp ~/ducklab/engineering.md ~/.codex/AGENTS.md` print nothing, whichever project the assignment targets: the canonical Ducklab checkout `~/ducklab` is the reference. `sha256sum ~/ducklab/engineering.md` prints the `POLICY_SHA256` in the approved deployment receipt (the owner's approval and integration evidence for [Install on a guest](../README.md#install-on-a-guest)). The runtime copies are installed from it only after the owner approves integrating that policy; an unapproved candidate worktree is never their source. Once the [separate accounts](operations.md#accounts) exist, this holds in each of them, for the copies it has.
 - The work runs under the project's standard identity: its primary checkout `~/NAME` or a linked worktree of it, with `--project NAME` where a command takes it.
 - Agents launch with [Agent settings](../README.md#agent-settings) and, for detached roles, the [Workflow](#clean-guest-acceptance) command, including the enabled project skills.
 - When the assignment publishes, the handoff names its route and prerequisites from [`public-pr-publication.md`](public-pr-publication.md).

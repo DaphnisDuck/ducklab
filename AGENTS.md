@@ -1,6 +1,6 @@
-## Execution account
+## Execution accounts
 
-Project work in this repository runs as the unprivileged `ducklab` account. Scotty administers the persistent guest from a separate account: before any administrative step, or any `ducklab` command run from that account, read [Guest administration](docs/operations.md#guest-administration).
+Work in the account your session started in. Today that is `ducklab` for every role; separate `scotty`, `writer` and `reviewer` accounts are adopted but pending. Before any administrative step, any command run as another account, or any migration work, read [Guest administration](docs/operations.md#guest-administration).
 
 ## Agent skills
 

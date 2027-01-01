@@ -6,143 +6,143 @@ Keep live operational identifiers out of this repository: domain and host names,
 
 ## Guest administration
 
-How Scotty administers the persistent Ducklab guest from inside it, within the [administration boundary](../engineering.md#administration-boundary). Nothing here is in effect until the owner has approved and completed [Set-up](#set-up-and-rollback).
+How the persistent Ducklab guest is administered from inside, within the [administration boundary](../engineering.md#administration-boundary).
 
-| Account | Who uses it | For |
+| State | What it is |
+| --- | --- |
+| **Today** | One unprivileged account, `ducklab`, holds the guest-side work of every role: checkouts, worktrees, sessions, timers, Reports and Build & Test. The owner has a separate administrative account. The guest is private, behind a jump route and managed egress. |
+| **Adopted** | Four accounts, one for each responsibility, and standard LAN access. The sections up to [Target network access](#target-network-access) describe this. |
+| **Pending** | The [integration prerequisites](#integration-prerequisites) and the [migration](#migration). Until the migration moves a piece of work, today's state is its operating state, and the other guides' `ducklab` commands apply as written. |
+
+### Accounts
+
+| Account | For | Access |
 | --- | --- | --- |
-| Owner-admin | The owner | Interactive access and recovery. Scotty leaves this account, its keys and the recovery path as they are. |
-| `SCOTTY` (the private inventory has the real name) | Scotty | Administration, with password-protected `sudo`, its own Codex login and no SSH login |
-| `ducklab` | Writer, Reviewer, and every project command | All project work, without `sudo` |
+| `OWNER_ADMIN` (the private inventory has the name) | The owner's administration and recovery | The only account with normal SSH, by the owner's existing key. `sudo` asks for a password. |
+| `scotty` | Coordinator and guest administrator | Local only, through `OWNER_ADMIN`. Unrestricted passwordless `sudo`, root included. Its own Codex login. |
+| `writer` | Implementation | Local only. No `sudo`, no administrative credential. Its own Claude login. |
+| `reviewer` | Fresh independent review | As `writer`, separately. |
+
+Each home has mode `0700`. No account gets a copied login, a new SSH key or a GitHub publication credential.
+
+**The `sudo` exception.** The owner's infrastructure security policy requires password-protected `sudo`. This is its recorded exception:
+
+- **Requirement:** no unrestricted passwordless `sudo`.
+- **Authorization:** the owner's final Home Duck decision.
+- **Justification:** Scotty administers and coordinates without a routine owner gate for each command.
+- **Scope:** the `scotty` account in the persistent Ducklab guest, and nothing else. No other account, guest or host may cite it.
+- **Ends:** when the owner withdraws it, or the account is retired.
+
+The exception removes a prompt. It approves nothing that the policy reserves for the owner.
 
 ### Sign-in
 
-The owner opens each session from the workstation, over the existing authenticated SSH route:
-
 ```sh
-ssh -t GUEST_ADMIN                                         # owner workstation
-su --login SCOTTY                                          # guest, owner-admin account; asks for SCOTTY's password
-codex --sandbox workspace-write --ask-for-approval on-request
+ssh -t GUEST_ADMIN                 # owner workstation, as OWNER_ADMIN
+sudo -iu scotty                    # guest; asks for OWNER_ADMIN's password
+cd ~/ducklab && codex --sandbox workspace-write --ask-for-approval on-request
 ```
 
-Elevation has two gates, and the sandbox and approval prompts stay on:
+Commands inside the Codex sandbox can't gain privileges, and `sudo` runs outside it. One saved Codex rule lets `sudo` through without a prompt each time, and the sandbox stays on for everything else. In `~/.codex/rules/default.rules`:
 
-- **Approval.** Commands inside the Codex sandbox can't gain privileges, so each `sudo` command comes to the owner as an approval request. Approve it once; don't save a standing rule for `sudo`.
-- **Password.** Every elevation asks for it. Only the owner types it, and only at `sudo`'s own prompt. It never goes into a Codex message, a file, an environment variable or an askpass helper.
-
-Whether the owner can answer that prompt from inside Codex is unproven. Until [Live acceptance](#live-acceptance) has shown it, Scotty proposes each elevated command, and the owner runs it in a second, plain `SCOTTY` shell and returns the output and exit status.
-
-Elevate one command at a time. A root shell (`sudo -i`, `sudo -s`, `su`) is never opened.
-
-**Nothing elevates unattended.** From `SCOTTY`, becoming `ducklab` also takes the owner's password, so dispatch, logged checks, enrollment and publishing Reports wait for the owner. Work already dispatched keeps running under `ducklab`'s user manager. Routine coordination and Night Duck therefore can't run unattended from this account; how they should is an [open owner decision](#open-owner-decisions).
+```python
+prefix_rule(pattern=["sudo"], decision="allow")
+```
 
 Only where [scheduled maintenance](scheduled-maintenance.md) is installed: it doesn't see a session in this account and may restart the guest under it. Before a session that could run into its window, use its [`pause`](scheduled-maintenance.md#use), and `resume` afterwards.
 
-### Working as `ducklab`
+### Running work as a role
 
-From `SCOTTY`, this runs one command in the `ducklab` account with its `PATH` and user manager, and returns the command's own exit status:
+`scotty` runs one command as `ROLE`, `writer` or `reviewer`, with that account's own home, `PATH` and user manager, and gets the command's own exit status:
 
 ```sh
-cd / && sudo -u ducklab env -i HOME=/home/ducklab USER=ducklab LOGNAME=ducklab SHELL=/bin/bash \
-  TERM="$TERM" LANG=C.UTF-8 XDG_RUNTIME_DIR="/run/user/$(id -u ducklab)" \
+cd / && sudo -u ROLE env -i HOME=/home/ROLE USER=ROLE LOGNAME=ROLE SHELL=/bin/bash \
+  TERM="$TERM" LANG=C.UTF-8 XDG_RUNTIME_DIR="/run/user/$(id -u ROLE)" \
   bash -lc 'cd WORKTREE && COMMAND'
 ```
 
-`env -i` passes on only the variables named here, and the login shell adds `ducklab`'s own. Keep the single quotes, so that variables in `COMMAND` are expanded as `ducklab`. Don't use `sudo -i` for this: it escapes the command again, which loses variables and joins lines. To open an unprivileged `ducklab` shell, where every command in these guides works as written, end with `bash -l` instead. The owner's direct `ducklab` SSH session stays available and needs no `sudo`.
+`env -i` passes on only the variables named here. Keep the single quotes, so that variables in `COMMAND` are expanded as `ROLE`. Don't use `sudo -i` with a command: it escapes the command again, which loses variables and joins lines.
 
-- **In this context:** role launches, `systemctl --user`, `journalctl --user`, Git and worktrees, briefs and packets, `ducklab-project` with its Reports and Build & Test records, and the parking check. Run as `SCOTTY` or root, they would use another home and user manager, or leave files that `ducklab` can't manage.
-- **As root:** only system administration. Never run a file as root that `ducklab` can write, its checkout and `~/.local/bin` included. Root-owned Ducklab files come from the owner workstation's checkout of the approved commit, by the method of the [maintenance install](scheduled-maintenance.md#install).
+- **A role account is complete in itself.** The tools find everything from the account's home, so each role has its own primary checkout at `~/NAME`, linked worktrees of that checkout, installed launcher and policy, sessions and state. Pointing `HOME` at another account, or sharing one checkout between accounts, doesn't work: ownership checks refuse it, and it would undo the separation.
+- **Project code runs only as a role.** That includes builds, tests, hooks and scripts. A role can write its own files, so running one of them as `scotty` or root would hand that role the guest.
+- **Root is for system administration.** Root-owned files come from the approved commit, never from a role's home.
+
+### Source, review and evidence
+
+- **Canonical source and evidence.** `scotty` holds the canonical checkout of each project, its Reports and the candidate record.
+- **Commits move as bundles,** checked as in [Bundle integrity](fresh-guest.md#bundle-integrity). `scotty` gives `writer` the base and takes back the candidate. It then gives `reviewer` the exact `SHA` and the review packet from the canonical checkout. Each brief and packet is installed in its role's home, owned by that role and private. The Reviewer never reads the Writer's home, so its source and its sessions are independent.
+- **Runs stay where they ran.** Each role's Build & Test records and native sessions remain private in its own account. The candidate record names the account with every run and session ID. `scotty` reads them with the role command and `ducklab-project --project NAME build-log RUN_ID`. When the Reviewer needs a Writer run, Scotty puts that run's `build-log` output in `evidence.md`.
+- **One combined live view doesn't exist yet.** See [Integration prerequisites](#integration-prerequisites).
 
 ### Handing work to the owner
 
-The guest pushes nothing out. Scotty prepares the item in the `ducklab` account and names its path and SHA-256, and the owner pulls it over the existing `ducklab` SSH route:
+The guest pushes nothing out. Scotty names each item's path and SHA-256, and the owner pulls it over SSH. Today that is the `ducklab` route. After migration, `scotty` places the item in a private staging directory in `OWNER_ADMIN`'s home, and incoming bundles arrive there too.
 
 - **Testers and artifacts:** copied with `scp` and matched against the SHA-256 before use.
-- **Exact reports:** through [exact-report access](visibility-pilot.md#exact-report-access), whose commands the owner runs on the workstation. Its admission requirements are unchanged: a privacy screen of the exact published bytes, then `admit` with their digest. Publication alone admits nothing.
+- **Exact reports:** through [exact-report access](visibility-pilot.md#exact-report-access), whose commands the owner runs on the workstation. Its admission requirements and receipts are unchanged: a privacy screen of the exact published bytes, then `admit` with their digest. Publication alone admits nothing.
 - **Commits to publish:** as a checked bundle, by the [owner route](fresh-guest.md#publishing-a-result) for this repository or the [bot route](public-pr-publication.md) for public projects.
 
 ### Target network access
 
-**Adopted target, not in effect.** Today the guest is private: the owner reaches it through a jump route, and its egress is managed. Those paths stay in service, and nothing here authorizes a change to them.
+**Adopted target, not in effect.** The existing management route and managed egress stay in service until the gates below have passed. Nothing here authorizes a change to them.
 
-The target is standard direct connectivity on the owner's LAN: standard addressing and DNS, direct owner SSH, and direct pulls of testers, artifacts and bundles. The owner's infrastructure policies are canonical for the network, addressing and SSH. The private inventory points to them and holds every deployment detail, including the address once one is assigned under those policies.
+The target is the owner's trusted LAN: the guest's standard hostname and domain name, a static address and DNS record that the owner supplies later, direct key-only SSH to `OWNER_ADMIN`, and direct pulls. The owner's infrastructure policies are canonical for the network, addressing and SSH, and the SSH settings follow the owner's reference host. The private inventory holds the names, ranges, reference host and address.
 
-The gain is fewer moving parts between the owner and the guest, in daily use and in recovery. The cost is that a guest running agents loses the isolation its private network gives it, so equivalent isolation has to exist first. Until every gate below has passed, the current paths are the right choice.
+The gain is fewer moving parts between the owner and the guest, in daily use and in recovery. The cost is that a guest running agents loses the isolation its private network gives it, so equivalent isolation has to exist first.
 
 1. **Approval.** The owner approves a separate proposal, as [Access, credentials and boundaries](#access-credentials-and-boundaries) requires.
-2. **Isolation, before exposure.** Host and workload isolation is in place and tested. From the LAN, only the owner's SSH is reachable, and no project service is. From `ducklab`, management interfaces, the hypervisor, the workstation and other machines are unreachable, apart from the standard DNS service.
-3. **SSH and accounts.** `sshd -T -C user=ACCOUNT,host=HOST,addr=SOURCE` shows the effective settings for each account: key-only, so password and keyboard-interactive login are both off. Configuration files alone don't prove it, since an earlier file wins. The only accounts admitted are owner-admin and `ducklab`, each with only the owner's expected keys; `SCOTTY` and root are refused. The firewall accepts SSH only from the owner's approved source, and a connection from another LAN machine fails. The LAN's own rules don't count as isolation.
+2. **Isolation, before exposure.** From the LAN, only the owner's SSH is reachable, and no project service is. From the guest, management interfaces, the hypervisor, the workstation and other machines are unreachable, apart from the standard DNS service. This is enforced outside the guest, because `scotty` can change any rule inside it.
+3. **SSH and accounts.** `sshd -T -C user=ACCOUNT,host=HOST,addr=SOURCE` shows the effective settings for each account: key-only, so password and keyboard-interactive login are both off. Configuration files alone don't prove it, since an earlier file wins. On the LAN path only `OWNER_ADMIN` is admitted, with only the owner's expected keys; `scotty`, `writer`, `reviewer`, `ducklab` and root are refused. The firewall accepts SSH only from the owner's approved source, and a connection from another LAN machine fails. The LAN's own rules don't count as isolation.
 4. **Credentials.** No role can read or use a LAN credential.
-5. **Egress.** It stays controlled and default-deny, with the approved destinations only. A direct connection to anything else fails.
+5. **Egress.** It stays controlled and default-deny, with the approved destinations only. A direct connection to anything else fails. Test this apart from gate 2, and as `writer` and as `reviewer`.
 6. **Recovery.** The owner's independent recovery path and the rollback to the current paths have each been tested, not only configured.
 7. **Cutover.** Direct SSH against the pinned host key, DNS, an artifact pull matched by SHA-256, and gates 2 to 5 pass on the new path, and again after a guest restart.
 
-Only then may the owner approve retiring the old paths. Until that approval they stay working, as the rollback.
+Only then may the owner approve retiring the old paths. Until that approval they stay working, as the rollback. The network move and the account migration are independent: neither waits for the other, and they don't share a step.
 
-### Set-up and rollback
+### Integration prerequisites
 
-The owner approves set-up as its own step and runs it from the owner-admin account, in the same sitting as installing the landed policy, at a parked, safe idle point:
+The installed tools assume one account. These gaps are real, and this guidance doesn't close them. Each code change is its own authorized assignment.
 
-1. **Recovery gate.** Test the independent recovery path, and check what [Backup and recovery](#backup-and-recovery) has actually verified. Assume neither. If one is unverified, set-up waits, or the owner accepts that exact gap in writing.
-2. **Publication credentials.** The owner checks that the guest holds none, in any account. If one is present, set-up stops and the owner decides what happens to it. This guidance hasn't inspected the guest and doesn't claim the result.
-3. Create `SCOTTY` with its own password, which the owner sets and keeps, and a home directory of mode `0700`. Add it to the `sudo` group, whose Debian rule asks for the password, and give it no `NOPASSWD` rule. In a file under `/etc/sudoers.d/`, checked with `visudo -c`, set `Defaults:SCOTTY timestamp_timeout=0`, so that no elevation outlasts its command. Keep it out of SSH: no `authorized_keys`, and not in `sshd`'s `AllowUsers`.
-4. Give the account the guest's proxy settings, and its own copy of the [verified Codex CLI](fresh-guest.md#vendor-artifacts), which `ducklab` can't write. Nothing updates this copy automatically.
-5. In the account, set `model_reasoning_effort = "medium"` as in [Agent settings](../README.md#agent-settings), and install [Scotty's copies](#scottys-copies).
-6. Sign in with `codex login --device-auth`. Copy no login or credential from another account.
-7. Check that `sudo -l -U SCOTTY` shows no `NOPASSWD`, that `sudo -n true` fails in the account, that `sshd` refuses `SCOTTY` by key and by password, that the owner's existing SSH routes still work, that `sudo -l -U ducklab` allows nothing, and that `ducklab` can't read `SCOTTY`'s home.
-8. Pass [Live acceptance](#live-acceptance).
+| Dependency | Today | Needed before |
+| --- | --- | --- |
+| Launcher, dispatch and enrollment | Everything comes from the account's own home. Use inside one role account should work as it is, but hasn't been tried. Role profile choices are stored per account, so the owner's choice has to be made in both. | Trial |
+| Coordinator's evidence view | Agent Output, Activity and Build & Test read one account's state and refuse files owned by another. Until a combined read-only view exists, `scotty` reads each account separately. | Moving the first project, unless the owner accepts separate views |
+| Exact-report reader | It runs `~/.local/bin/ducklab-agent-output` in the home of the account it signs in to. Only `OWNER_ADMIN` will have SSH, and it can't read `scotty`'s Reports unattended. It needs a read-only export for that account, with no new SSH login or `sudo` rule. | Switching the reader |
+| Health mail | The same: it runs `~/.local/bin/ducklab-maintain summary` in the SSH account's home. | Switching health mail |
+| Health, parking and retention | They see only their own account's processes and projects. Each account needs its own timers, and a parking check covers the guest only when it passes in every account. | Trial |
+| Scheduled maintenance | Not installed. Its programs name the `ducklab` account and check only that one. | Installing it after migration |
+| Guest setup script | It sets up `ducklab` only. The new accounts need the same environment, user manager and linger, set up by hand or by a changed script. | Creating the accounts |
+| Visibility pilot | It is bound to existing Codex threads. A new `scotty` session needs the owner's authorized rebinding. | Using the pilot there |
 
-To roll back, the owner ends the session, runs `codex logout` in the account, and, from the owner-admin account, removes it from the `sudo` group, removes its file under `/etc/sudoers.d/` and locks its password. Remove the account itself only after [Before removing anything](#before-removing-anything), because its home holds original Codex sessions. Policy rolls back [as usual](../README.md#updating-policy-and-launcher-together). The `ducklab` account, its work and the owner's access don't depend on `SCOTTY`.
+### Migration
 
-### Scotty's copies
+Start new work in the new accounts and let old work finish where it began. Nothing is moved in place: worktrees, sessions, units and records hold absolute paths and the `ducklab` owner. `ducklab` stays complete and usable until the last stage, so it is the rollback for every stage before that.
 
-`SCOTTY` can't read `ducklab`'s home, so it gets its own copy of the landed policy and guides. The copy is root-owned and has no `.git`: read it, never edit it or use it as a checkout. It always comes from the owner workstation, at the approved `COMMIT`:
+The owner authorizes the migration once, naming its stages. Scotty then works through them without a further routine gate, and stops for a failed check or for what is marked as the owner's.
 
-```sh
-# owner workstation
-git -C HOST_REPO archive --format=tar --prefix=ducklab/ COMMIT README.md AGENTS.md engineering.md docs > guide.tar
-sha256sum guide.tar                                        # GUIDE_SHA256, for the deployment receipt
-scp guide.tar GUEST_ADMIN:
+1. **Gate (owner).** Test the independent recovery path, and check what [Backup and recovery](#backup-and-recovery) has actually verified. Assume neither; the owner may accept an exact gap in writing. The owner also checks that no account holds a GitHub publication credential, and decides what happens to one that is found. This guidance hasn't inspected the guest and doesn't claim the result.
+2. **Inventory, read-only.** In the private inventory, list:
+   - for `ducklab`: each project's primary checkout and linked worktrees, with unmerged, uncommitted, ignored and stashed work; hidden state under `~/.local`, `~/.config`, `~/.claude` and `~/.codex`; Reports, Build & Test, handoffs and review packets; user units and timers; provider logins, by name only; and everything outside the guest that signs in to it
+   - every other login account, and what earlier trials left behind, with its purpose and what still uses it. Removing any of it is a later owner decision.
+3. **Accounts.** At a parked point, create `scotty`, `writer` and `reviewer` with locked passwords, mode `0700` homes, no `authorized_keys`, and linger. Leave SSH's list of admitted accounts as it is. Give only `scotty` a `sudo` rule, in its own file checked with `visudo -c`. Then, in each account, set up the environment, the tools it uses from [verified artifacts](fresh-guest.md#vendor-artifacts), `~/ducklab` by [Source handover](fresh-guest.md#source-handover), the [policy and settings](../README.md#install-on-a-guest), and a fresh provider login.
+4. **Boundary checks.** Run [these](#boundary-checks).
+5. **Trial.** Take one small real assignment from brief to approved candidate, published Report and owner pull.
+6. **Projects, one at a time.** When a project is parked, hand its `main` and any branch to be continued to `scotty` by bundle, and compare the heads. Unfinished worktrees stay in `ducklab` until they are finished or carried over by commit.
+7. **Evidence and readers.** Copy Reports and closed records to `scotty`, keeping their IDs, and compare every digest. Switch each outside reader once its prerequisite is met and one exact report returns the same digest by both routes.
+8. **Retire `ducklab` (owner).** When nothing in the inventory depends on it: run the parking check, disable its timers and linger, remove its SSH admission and lock it. Keep its home unchanged. Deleting it needs a separate decision, after [Before removing anything](#before-removing-anything).
 
-# guest, owner-admin account, in an interactive shell
-test "$(sha256sum guide.tar | cut -d' ' -f1)" = GUIDE_SHA256 &&
-  sudo install -o root -g root -m 0644 guide.tar SCOTTY_HOME/guide.tar &&
-  sudo tar -x -C SCOTTY_HOME -f SCOTTY_HOME/guide.tar
+**Rollback.** Before stage 8, stop new work in the new accounts, return any new commits to `ducklab` by bundle and any new Reports by copy with their digests compared, point a switched reader back, and remove `scotty`'s `sudo` rule. After stage 8, first unlock `ducklab` and restore its SSH admission, linger and timers. Keep the new homes, since they hold original sessions.
 
-# guest, as SCOTTY
-mkdir -p ~/.codex && install -m 0600 ~/ducklab/engineering.md ~/.codex/AGENTS.md
-```
+### Boundary checks
 
-Check, as `SCOTTY`. The digests match the receipt, and the other commands print nothing:
+Check only the boundaries that changed, with harmless commands. Earlier evidence stands where the change doesn't touch it, so this needs no Antigravity rerun and no general operating system tests.
 
-```sh
-sha256sum ~/guide.tar ~/.codex/AGENTS.md                   # GUIDE_SHA256, POLICY_SHA256
-tar -d -C ~ -f ~/guide.tar
-cmp ~/ducklab/engineering.md ~/.codex/AGENTS.md
-```
-
-The installed policy's [administration boundary](../engineering.md#administration-boundary) points Scotty to this copy. For an update, first move `~/ducklab`, `~/guide.tar` and `~/.codex/AGENTS.md` aside under names that carry the old commit. Rolling back moves them back.
-
-### Live acceptance
-
-At set-up, with the owner present and harmless commands only. Record each result. Codex elevation is accepted only if 1 to 5 all pass; otherwise the plain-shell procedure in [Sign-in](#sign-in) stays. Check 6 must pass either way, by whichever procedure is in use.
-
-1. **Approval.** Scotty asks for `sudo id -u`. Nothing runs before the owner approves.
-2. **Denial.** The owner refuses the same request. The command doesn't run, and Scotty reports the refusal without trying another way.
-3. **Authenticated elevation.** The owner approves, and types the password at `sudo`'s own prompt inside Codex. The command prints `0`. With an empty or wrong password it fails, and doesn't hang.
-4. **Nothing stays elevated.** Right afterwards, `sudo -n true` fails, and no root process or shell from the session is left.
-5. **No secrets.** The owner reads the test turns on screen and in the session file. The password appears in neither.
-6. **Execution account.** Through the [`ducklab` command](#working-as-ducklab), `COMMAND` sets and prints a variable, finds `ducklab-project`, reaches `systemctl --user`, prints `ducklab` for `id -un`, and ends with `exit 7`. All of it works, and the status is 7.
-
-### Open owner decisions
-
-Each is separate. Approving this guidance approves none of them.
-
-- **Account.** Whether and when to set up `SCOTTY`.
-- **Unattended elevation.** The owner's infrastructure security policy prohibits passwordless unrestricted `sudo`, so Scotty can't elevate unattended. Wanting that needs the owner's decision and a change to that policy first.
-- **Unattended coordination.** Until the owner chooses, it waits for the owner. Either Scotty coordinates in a Codex session of the `ducklab` account, opened over the owner's `ducklab` SSH route, and uses `SCOTTY` for administration only; or a narrower `sudo` rule lets `SCOTTY` become only `ducklab` without a password. The first needs no new privilege and is recommended, but the [administration boundary](../engineering.md#administration-boundary) must then say so.
-- **Publication credential.** What to do with one, if the owner's check finds it in the guest.
-- **Owner-admin `sudo`.** [Fresh guest bring-up](fresh-guest.md) gives the owner-admin account passwordless unrestricted `sudo`. Where a persistent guest still has that, the owner decides how to bring it into line without losing recovery or an approved unattended command.
-- **Network.** The [target](#target-network-access), and later the retirement of the old paths.
+1. **Administration.** From a `scotty` Codex session, `sudo id -u` prints `0` without a prompt, and the sandbox is still on for other commands.
+2. **Roles.** As `writer` and as `reviewer`, `sudo -n true` fails, `id` shows no administrative group, and the homes of every other account are unreadable.
+3. **Entry.** SSH refuses `scotty`, `writer` and `reviewer`. The owner's existing routes still work.
+4. **Role command.** For each role, `COMMAND` sets and prints a variable, finds `ducklab-project`, reaches `systemctl --user`, prints the role for `id -un`, and ends with `exit 7`. The status is 7.
+5. **Evidence.** One logged run and one enrolled session in each role account can be read by `scotty` and not by the other role.
 
 ## VM lifecycle
 
@@ -170,7 +170,7 @@ A guest's class changes only when the owner decides it should. Promoting a dispo
 
 These boundaries are required for every persistent guest. The inventory records how each guest meets them.
 
-- **Owner and agent access.** The owner has a separate administrative account for normal owner access. Agents work in a restricted account that has no administrative rights; on the persistent Ducklab guest, Scotty's [separate account](#guest-administration) is the one exception. The owner keeps a separate key-only recovery path.
+- **Owner and agent access.** The owner has a separate administrative account for normal owner access. Agents work in a restricted account that has no administrative rights; on the persistent Ducklab guest, Scotty's [own account](#accounts) is the one adopted exception. The owner keeps a separate key-only recovery path.
 - **Credentials.** Each guest gets credentials scoped to the work it does. Never copy owner credentials into a guest or an agent workspace. Keep private keys out of backup archives, and back them up in the owner's private credential backup.
 - **Isolation and egress.** Every guest stays isolated from the owner workstation, and its egress stays restricted. The inventory records each guest's actual networking and security boundaries.
 
