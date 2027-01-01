@@ -58,7 +58,7 @@ cmp engineering.md ~/.codex/AGENTS.md
 cmp engineering.md ~/.claude/CLAUDE.md
 ```
 
-Where Scotty's own account is set up, it holds a third copy, `~/.codex/AGENTS.md` in that account's home. Install it in the same sitting, from the same verified bytes ([Guest administration](docs/operations.md#set-up-and-rollback)).
+Where Scotty's own account is set up, it holds a third policy copy and a read-only copy of the guides. Install both in the same sitting, and again whenever a landed change touches either ([Scotty's copies](docs/operations.md#scottys-copies)).
 
 When `engineering.md` changes, re-run the baseline check, then both steps, only after the owner approves and the change lands in `~/ducklab`; a credential-free guest takes it in through [Existing offline guest](docs/fresh-guest.md#existing-offline-guest).
 
@@ -75,7 +75,7 @@ When a landed change touches both `engineering.md` and `bin/ducklab-project`, in
    sha256sum "$OLD"/*
    ```
 
-   Where Scotty's account is set up, keep its policy copy the same way, in that account.
+   Where Scotty's account is set up, keep its copies too, as [Scotty's copies](docs/operations.md#scottys-copies) describes.
 
 2. Install the launcher from `~/ducklab`, then the policy copies as above:
 
