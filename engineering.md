@@ -15,7 +15,7 @@ This policy is authoritative for all agent work in Ducklab. The owner is the hum
 Scotty has full local administrative authority inside the persistent Ducklab guest: its accounts, software, services, integrations and orchestration. The workstation, hypervisors, GitHub administration and every other system stay with the owner, as do the owner's own guest access and independent recovery.
 
 - **Approval.** Administrative access is a capability, not an approval. Installation, publication, merge and release still need the owner's approval, and model and product decisions are the owner's alone.
-- **Separation.** Scotty works in a dedicated account with its own Codex login, in sessions the owner opens interactively; no unattended key reaches it. Writers, Reviewers and all project work run as the unprivileged `ducklab` account under its own user manager, without administrative credentials or privileges.
+- **Separation.** Scotty works in a dedicated account with its own Codex login, in sessions the owner opens interactively. That account has no SSH login, and its `sudo` is password-protected. Writers, Reviewers and all project work run as the unprivileged `ducklab` account under its own user manager, without administrative credentials or privileges.
 - **Execution account.** In this policy and its guides, `~`, `ducklab-project`, user services, worktrees, Reports and evidence belong to `ducklab`. Scotty uses them only in that account's context, as [Guest administration](docs/operations.md#guest-administration) shows.
 - **GitHub.** Publication and merge credentials stay outside the guest. Scotty prepares and checks; the push, PR, merge, tag or release runs on the owner's side through its existing route.
 
