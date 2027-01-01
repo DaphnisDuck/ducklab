@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Run one single-turn Antigravity print-mode process and turn its stream into normalized, redacted activity.
 
-Exercised by synthetic replay only; `ducklab-project dispatch` refuses the provider. docs/role-profiles.md
+Exercised by synthetic processes only; the shipped `ducklab-project dispatch` refuses the provider.
+docs/role-profiles.md
 """
 
 import argparse
@@ -42,8 +43,8 @@ def unique(pairs):
 class AntigravityStream:
     """The provider's records, checked in order and reduced to normalized activity. Knows nothing of processes."""
 
-    def __init__(self, worktree, model, effort):
-        self.worktree, self.model, self.effort = worktree, model, effort
+    def __init__(self, worktree, model, effort, continues=None):
+        self.worktree, self.model, self.effort, self.continues = worktree, model, effort, continues
         self.session = self.outcome = None
         self.steps = {}
 
@@ -76,6 +77,8 @@ class AntigravityStream:
             raise Rejected("unexpected model")
         if body.get("cwd") != self.worktree:
             raise Rejected("reported directory is not the worktree")
+        if self.continues not in (None, session):
+            raise Rejected("not the conversation to continue")
         self.session = session
         return dict(kind="session", provider="antigravity", session=session,
                     model=dict(requested=self.model, observed=self.model),
@@ -205,7 +208,7 @@ def follow(workload, stream, seconds, wake):
                 emit(record, wake, deadline)
                 if not bound and record["kind"] == "activity":
                     bound, deadline = True, None
-                    emit(dict(kind="bound", session=stream.session), wake)
+                    emit(dict(kind="bound", session=stream.session, process=workload.child.pid), wake)
             if len(pending) > RECORD_LIMIT:
                 raise Rejected("record too long")
             if not data:
@@ -222,13 +225,13 @@ def follow(workload, stream, seconds, wake):
             raise Rejected("process did not end with its output" if bound else "no live activity in time")
 
 
-def observe(command, worktree, model, effort, seconds):
+def observe(command, worktree, model, effort, seconds, continues=None):
     received = []
     wake, writer = os.pipe2(os.O_CLOEXEC | os.O_NONBLOCK)
     signal.set_wakeup_fd(writer, warn_on_full_buffer=False)
     for number in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
         signal.signal(number, lambda number, _: received.append(number))
-    stream, reason = AntigravityStream(worktree, model, effort), None
+    stream, reason = AntigravityStream(worktree, model, effort, continues), None
     try:
         workload = Workload(command, worktree)
     except OSError:
@@ -263,13 +266,17 @@ def main():
     parser.add_argument("--model", required=True)
     parser.add_argument("--effort", required=True)
     parser.add_argument("--bind-seconds", type=float, default=BIND_SECONDS)
+    parser.add_argument("--continues", metavar="ID", help="the only conversation the process may report")
+    parser.add_argument("--record", metavar="FILE", help="write the activity to this new private file instead")
     parser.add_argument("command", nargs="+", help="after --")
     args = parser.parse_args()
     if os.path.realpath(args.worktree) != args.worktree or not os.path.isdir(args.worktree):
         parser.error("--worktree must be the absolute, resolved path of a directory")
     if not 0 < args.bind_seconds <= BIND_SECONDS:
         parser.error(f"--bind-seconds must be at most {BIND_SECONDS}")
-    return observe(args.command, args.worktree, args.model, args.effort, args.bind_seconds)
+    if args.record:
+        os.dup2(os.open(args.record, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_APPEND | os.O_CLOEXEC, 0o600), 1)
+    return observe(args.command, args.worktree, args.model, args.effort, args.bind_seconds, args.continues)
 
 
 if __name__ == "__main__":

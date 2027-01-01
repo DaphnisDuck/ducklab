@@ -10,11 +10,12 @@ Nothing here changes the installed policy, the interactive Claude tab, Scotty or
 | The owner's choices, every revision | `~/.local/state/ducklab/role-profiles.json`, for all projects | the owner selects or restores |
 | An assignment's pinned profiles | `projects/NAME/role-profiles/ISSUE.json` in the same state directory | never, after its first dispatch |
 | Each launch: source, settings, brief digest, session, outcome | `projects/NAME/launches/` in the same state directory | each dispatch |
+| Each Antigravity launch's normalized activity | `projects/NAME/antigravity/LAUNCH.jsonl` in the same state directory | while it runs; synthetic tests only so far |
 
 ## Choosing
 
 ```sh
-ducklab-project --project NAME profiles                          # current and previous choice, and the catalog
+ducklab-project --project NAME profiles                          # current and previous choice, the catalog, and each provider's support
 ducklab-project --project NAME profiles select Reviewer PROFILE  # one role; the other stays
 ducklab-project --project NAME profiles restore 0                # back to revision 0, the Claude baseline
 ducklab-project --project NAME profiles show ISSUE               # what an assignment is pinned to
@@ -41,6 +42,8 @@ This replaces the hand-typed `systemd-run` and enrollment steps of the [Workflow
 3. Starts `ducklab-writer-ISSUE` or `ducklab-reviewer-ISSUE` under the [maintenance guard](scheduled-maintenance.md).
 4. Waits up to 60 seconds for exactly one new native session whose recorded directory is that worktree, while the unit's own process still runs there, and enrolls it. If that fails, or you cancel it, it stops the unit and reports why. The journal and transcript stay.
 
+To continue an enrolled Writer conversation for a routine correction, as [Lean Duck](lean-duck.md#writer) allows, add `--continue` and its full session ID. There is no "latest". The session must be enrolled as the Writer of that `ISSUE` and have run in that worktree. A Reviewer never continues a session. Claude sessions can't be continued through dispatch, so today every such request is refused.
+
 It enrolls or stops only a unit whose description carries its own launch ID, never another one with the same name. The launch record says what is known:
 
 | State | Meaning |
@@ -58,17 +61,25 @@ It enrolls or stops only a unit whose description carries its own launch ID, nev
 | --- | --- | --- |
 | `claude` | yes | the native transcript, in Agent Output |
 | `codex` | refused: no detached engineering-role launch or enrollment has been qualified | unchanged pilot only |
-| `antigravity` | refused: see below | `ducklab-antigravity-stream`, by synthetic replay |
+| `antigravity` | refused: see below | `ducklab-antigravity-stream` in Agent Output, by synthetic replay |
 
-A provider becomes dispatchable with a small adapter in `bin/ducklab-project` (`launch`, `sessions` and `directory`) and its own live qualification.
+A provider becomes dispatchable with a small adapter in `bin/ducklab-project` (`launch`, `sessions` and `ending`), an entry in `PROVIDERS`, and its own live qualification.
+
+### Antigravity dispatch
+
+The `Antigravity` adapter connects the observer to the same dispatch, guard, enrollment and Agent Output that Claude uses, but it isn't in `PROVIDERS` and has no agent command. So the shipped launcher refuses to select or dispatch the provider before anything starts, and no option, variable or file changes that. Tests run a copied launcher whose source they edit to supply a synthetic command. Models and efforts come from the catalog, like Claude's; it lists none for Antigravity.
+
+- **Attribution.** Each launch has its own stream file, named by its launch ID. Dispatch accepts the session only after the observer has bound it, and while the bound process is a child of the launch's own unit and runs in the worktree. All of that fits in the same 60 seconds.
+- **Identity.** A session ID that any other launch of the project has reported is refused, even if that launch was never enrolled. The one exception is an explicit continuation. The observer then rejects any conversation but the named one, and the session keeps one entry with every launch's activity.
+- **Agent Output.** It shows the session with its model and requested effort, each step's start and end with character counts, a progress line at most every 10 seconds within a step, and how the turn ended. Reopening the view replays all of it.
 
 ### Antigravity stream
 
-`bin/ducklab-antigravity-stream` runs one process and reduces its `stream-json` output to one JSON line per event: `session`, `activity`, `bound`, `result` and `ended`. It has been run only against synthetic processes. It isn't installed, and nothing launches it.
+`bin/ducklab-antigravity-stream` runs one process and reduces its `stream-json` output to one JSON line per event: `session`, `activity`, `bound`, `result` and `ended`. With `--record FILE` they go to that new private file instead of standard output. It has been run only against synthetic processes. It isn't installed, and nothing in the shipped launcher starts it.
 
 - **Identity.** The conversation ID comes from the first record. Until the first activity, each record is accepted only while the launched process is live, its kernel working directory is the worktree, and it holds the observer's own pipe on any descriptor. Other files may open and close meanwhile. That has to happen within 60 seconds.
 - **Refusal.** A malformed, truncated, repeated, conflicting or premature record ends the run as `rejected`, and so do an unexpected model, an unknown event and an exit status that contradicts the result.
-- **Redaction.** Output holds IDs, the requested and observed model, step numbers and states, character counts and fixed reasons. It never holds prompts, paths, text, tool names or error messages. The process's standard error is discarded.
+- **Redaction.** Output holds session and process IDs, the requested and observed model, step numbers and states, character counts and fixed reasons. It never holds prompts, paths, text, tool names or error messages. The process's standard error is discarded.
 - **Effort.** The stream reports none, so `observed` is always null.
 - **Guard.** The process inherits the guard's lock. Cancellation, rejection or a lost reader stops its whole process group before the observer exits. A stalled reader delays neither cancellation nor the 60-second limit. At any other time, a record that can't be written for 30 seconds ends the run as `rejected`, even if the process had finished. The observer waits 5 more seconds to write its `ended` line, then exits without it, with a failure status. If the observer itself is killed, the lock lasts as long as the process.
 
@@ -85,6 +96,7 @@ To undo a choice, use `profiles restore`. To undo the feature, put the earlier l
 - For a model or effort other than the launcher's Claude defaults, subagent settings also go into `--settings`, to outrank the guest's user settings. That precedence hasn't been checked live. Check a subagent's recorded model at the first such launch.
 - Dispatch doesn't compare the model that Claude reports with the one chosen. The transcript records it (`message.model`).
 - The guest's user settings and `ducklab-maintenance-check` still expect the baseline model.
-- Normalized Antigravity activity isn't shown in Agent Output, and Antigravity's permissions, isolation and real process behavior on a guest are unqualified. The record nesting follows the Phase 2A description, not a retained capture.
+- Antigravity's command, permissions, isolation, continuation and real process behavior on a guest are unqualified. Agent Output shows its activity but never its text. The record nesting follows the Phase 2A description, not a retained capture.
+- Nothing prunes Antigravity stream files. An earlier `ducklab-agent-output` can't read an Antigravity enrollment, so once real ones exist, rolling it back needs them moved aside first.
 - A process that leaves the observer's process group isn't stopped by it, though it still holds the guard's lock.
 - The [candidate policy](policy-candidate-role-profiles.md) is inactive. Under the installed policy, Writer and Reviewer stay on Claude at medium effort, and any other choice needs the owner's written exception.

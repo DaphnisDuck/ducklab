@@ -77,6 +77,7 @@ LOG_OPTIONS = ("--scratch", "--isolated-gocache")
 EVENTS = ("started", "progress", "waiting", "resumed", "done", "report")
 LABEL = re.compile(r"[#A-Za-z0-9][#A-Za-z0-9_.-]{0,47}")
 ID = re.compile(r"[0-9a-f]{12}")
+SESSION = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 
 
 def config_path(name):
@@ -704,12 +705,22 @@ def adjudicate(issue, actor, identifier, reason):
     print(f"{identifier} adjudicated")
 
 
-class Claude:
-    """How a detached role runs on Claude Code, and where its native sessions appear."""
+NO_CLAUDE_CONTINUATION = "dispatch can't continue a Claude session: no such launch has been qualified"
 
-    @staticmethod
-    def launch(settings):
+
+class Claude:
+    """One launch of a detached role on Claude Code, and where its native session appears."""
+
+    def __init__(self, settings, worktree, identifier, continues):
+        if continues:
+            raise ValueError(NO_CLAUDE_CONTINUATION)
+        self.settings, self.worktree = settings, worktree
+        self.known = self.transcripts()
+        self.enrollment = ()
+
+    def launch(self):
         """(unit environment, command): docs/fresh-guest.md, Workflow."""
+        settings = self.settings
         subagents = {"CLAUDE_CODE_SUBAGENT_MODEL": settings["model"], "CLAUDE_CODE_SUBAGENT_MODEL_FORCE": "1",
                      "CLAUDE_CODE_SUBAGENT_EFFORT": settings["effort"]}
         options = {"enabledPlugins": {"mattpocock-skills@mattpocock": True}}
@@ -721,8 +732,16 @@ class Claude:
             "--setting-sources", "user,project", "--permission-mode", "auto", "--strict-mcp-config",
             "--settings", json.dumps(options, separators=(",", ":"))]
 
+    def sessions(self, _):
+        """The native sessions that appeared in the worktree since this launch was prepared."""
+        return [path.stem for path in self.transcripts() - self.known if self.directory(path) == str(self.worktree)]
+
     @staticmethod
-    def sessions():
+    def ending(unit):
+        return f"see journalctl --user -u {unit}"
+
+    @staticmethod
+    def transcripts():
         return set((HOME / ".claude/projects").glob("*/*.jsonl"))
 
     @staticmethod
@@ -736,10 +755,54 @@ class Claude:
                         return row["cwd"]
 
 
-# A provider is dispatched only once its launch and live enrollment are qualified; the rest are refused by name.
-PROVIDERS = {"claude": Claude}
+# Refused by name until their launch and live enrollment are qualified on a guest.
 UNQUALIFIED = {"codex": "no detached engineering-role launch or enrollment has been qualified for it",
-               "antigravity": "only its stream observation exists, tested by synthetic replay"}
+               "antigravity": "tested by synthetic replay only; its command, permissions and isolation are unqualified, "
+                              "and it doesn't report the effort it ran at"}
+
+
+class Antigravity:
+    """One launch of a detached role on Antigravity, under its stream observer. Not in PROVIDERS, so never dispatched."""
+
+    def __init__(self, settings, worktree, identifier, continues):
+        self.settings, self.worktree, self.continues = settings, worktree, continues
+        self.stream = DATA / "antigravity" / f"{identifier}.jsonl"  # this launch's alone; Agent Output reads it
+        self.enrollment = ("--launch", identifier)
+
+    def workload(self):
+        """The agent's own command. There is none to give: a real one comes with its guest qualification."""
+        raise ValueError(f"provider antigravity can't be dispatched: {UNQUALIFIED['antigravity']}")
+
+    def launch(self):
+        command = self.workload()
+        self.stream.parent.mkdir(exist_ok=True)
+        return {}, [str(Path(LAUNCHER).with_name("ducklab-antigravity-stream")), "--worktree", str(self.worktree),
+                    "--model", self.settings["model"], "--effort", self.settings["effort"],
+                    "--bind-seconds", str(ENROLL_SECONDS), "--record", str(self.stream),
+                    *(("--continues", self.continues) if self.continues else ()), "--", *command]
+
+    def sessions(self, main):
+        """The conversation the observer bound, while the process it came from is MAIN's own child in the worktree."""
+        with suppress(OSError), self.stream.open() as file:
+            for line in file:
+                row = json.loads(line) if line.endswith("\n") else {}
+                if row.get("kind") == "bound":
+                    process = Path(f"/proc/{row['process']}")
+                    parent = (process / "stat").read_text().rpartition(")")[2].split()[1]
+                    if int(parent) == main and os.readlink(process / "cwd") == str(self.worktree):
+                        return [row["session"]]
+        return []
+
+    def ending(self, _):
+        """Why the observer says the launch ended, in its own fixed words."""
+        with suppress(OSError, ValueError, IndexError):
+            row = json.loads(self.stream.read_text().splitlines()[-1])
+            if row.get("kind") == "ended":
+                return row["outcome"] + (f": {row['reason']}" if row["reason"] else "")
+        return f"its observer left no reason in {self.stream}"
+
+
+PROVIDERS = {"claude": Claude}
 
 
 def load_json(path):
@@ -902,6 +965,9 @@ def show_profiles():
         except ValueError as error:
             note = f" · UNSUPPORTED: {error}"
         print(f"  {describe_profile(settings)}{note}")
+    print("Providers")
+    for name in (*PROVIDERS, *(name for name in UNQUALIFIED if name not in PROVIDERS)):
+        print(f"  {name:12} {'dispatched' if name in PROVIDERS else 'refused: ' + UNQUALIFIED[name]}")
 
 
 def pin_path(issue):
@@ -955,6 +1021,22 @@ def require_workspace(issue, role, worktree, brief):
                 or brief.parent.stat().st_mode & 0o077:
             raise ValueError(f"{brief.parent} must be a private review packet: brief.md, spec.md and evidence.md only")
     return source
+
+
+def require_continuation(issue, role, worktree, session):
+    """Refuse unless SESSION is ISSUE's own enrolled Writer conversation from this WORKTREE; never a guess."""
+    if role != "Writer":
+        raise ValueError(f"a {role} can't continue a session; its rounds always start fresh")
+    entry = None
+    if SESSION.fullmatch(session):
+        entry = read_state(DATA / "agent-output" / f"{session}.json", lambda entry: isinstance(entry, dict))
+    if entry is None or (entry.get("issue"), entry.get("actor")) != (issue, role):
+        raise ValueError(f"{session} can't be continued: give the full ID of a session enrolled as the {role} of {issue}")
+    if entry.get("provider") != "antigravity":
+        raise ValueError(NO_CLAUDE_CONTINUATION)
+    last = read_state(DATA / "launches" / f"{entry['launches'][-1]}.json", lambda launch: isinstance(launch, dict))
+    if last is None or last.get("worktree") != str(worktree):
+        raise ValueError(f"{session} can't be continued: it didn't run in {worktree}")
 
 
 class Cancellation:
@@ -1012,44 +1094,46 @@ def stop_own_unit(unit, description, answered):
     return "unknown" if answered is None else "not started" if answered else "ended"
 
 
-def live_session(provider, unit, description, worktree, known, cancellation):
+def live_session(provider, unit, description, worktree, cancellation):
     """The one new native session in WORKTREE, while this launch's own UNIT, known by DESCRIPTION, still runs there."""
     deadline = time.monotonic() + ENROLL_SECONDS
     while time.monotonic() < deadline:
         cancellation.check()
-        found = [path for path in provider.sessions() - known if provider.directory(path) == str(worktree)]
+        state = unit_state(unit)
+        found = provider.sessions(int(state["MainPID"]))
         if len(found) > 1:
             raise ValueError(f"{len(found)} new sessions appeared in {worktree}; can't tell which one is {unit}")
-        state = unit_state(unit)
         if state["ActiveState"] not in ("active", "activating"):
-            raise ValueError(f"{unit} ended before its session could be enrolled; see journalctl --user -u {unit}")
+            raise ValueError(f"{unit} ended before its session could be enrolled; {provider.ending(unit)}")
         if state.get("Description") != description:
             raise ValueError(f"{unit} now belongs to another launch, which was left alone; nothing was enrolled")
         if found:
             with suppress(OSError):  # it is just ending; the next look says so
                 if os.readlink(f"/proc/{int(state['MainPID'])}/cwd") == str(worktree):
-                    return found[0].stem
+                    return found[0]
         time.sleep(0.25)
     raise ValueError(f"{unit} recorded no session in {worktree} within {ENROLL_SECONDS} seconds")
 
 
-def dispatch(issue, role, worktree, brief):
+def dispatch(issue, role, worktree, brief, continues=None):
     """Start ROLE detached on its pinned profile and enroll its session while it runs; stop it if that fails."""
     if role not in ENGINEERING_ROLES:
         raise ValueError(f"dispatch starts {' or '.join(ENGINEERING_ROLES)}, not {role}")
     launch_lock = share_launch_lock()  # held until this returns; the unit's guard takes its own
     source = require_workspace(issue, role, worktree, brief)
+    if continues is not None:
+        require_continuation(issue, role, worktree, continues)
     settings = pin_profiles(issue, role)
-    provider = PROVIDERS[settings["provider"]]
-    environment, command = provider.launch(settings)
+    identifier = uuid.uuid4().hex[:12]
+    provider = PROVIDERS[settings["provider"]](settings, worktree, identifier, continues)
+    environment, command = provider.launch()
     unit = f"ducklab-{role.lower()}-{issue.replace('#', '')}"
     record = dict(issue=issue, role=role, unit=unit, worktree=str(worktree), source=source, at=time.time(),
-                  brief_sha256=hashlib.sha256(brief.read_bytes()).hexdigest(), settings=settings)
-    identifier = uuid.uuid4().hex[:12]
+                  brief_sha256=hashlib.sha256(brief.read_bytes()).hexdigest(), settings=settings, continues=continues)
     path, description = DATA / "launches" / f"{identifier}.json", f"Ducklab {role} {issue} launch {identifier}"
     cancellation = Cancellation()
     write_record(path, dict(record, state="starting"))
-    known, answered = provider.sessions(), None
+    answered = None
     try:
         answered = start_unit(["systemd-run", "--user", "--unit", unit, "--description", description,
                                "--working-directory", str(worktree),
@@ -1059,9 +1143,9 @@ def dispatch(issue, role, worktree, brief):
         cancellation.check()
         if answered:
             raise subprocess.CalledProcessError(answered, "systemd-run")
-        session = live_session(provider, unit, description, worktree, known, cancellation)
+        session = live_session(provider, unit, description, worktree, cancellation)
         subprocess.run([str(Path(LAUNCHER).with_name("ducklab-agent-output")), "--project", PROJECT,
-                        "enroll", issue, role, session], check=True)
+                        "enroll", issue, role, session, *provider.enrollment], check=True)
         cancellation.check()
         write_record(path, dict(record, state="enrolled", session=session))
     except BaseException as error:
@@ -1330,7 +1414,8 @@ USAGE = """Usage: ducklab-project [--project NAME] COMMAND  (NAME is a checkout 
        ducklab-project event ISSUE ACTOR started|progress|waiting|resumed|done MESSAGE
        ducklab-project log ISSUE ACTOR [--scratch] [--isolated-gocache] -- COMMAND [ARGS...]
        ducklab-project guard -- COMMAND [ARGS...]  (run a detached agent; maintenance waits for it)
-       ducklab-project dispatch ISSUE Writer|Reviewer WORKTREE BRIEF  (start a detached role; docs/role-profiles.md)
+       ducklab-project dispatch ISSUE Writer|Reviewer WORKTREE BRIEF [--continue SESSION]
+                                     (start a detached role; docs/role-profiles.md)
        ducklab-project profiles [show [ISSUE] | select Writer|Reviewer PROFILE | restore REVISION]
        ducklab-project adjudicate ISSUE ACTOR RUN_ID REASON  (close a run that recorded no result)
        ducklab-project publish ISSUE ACTOR FILE.md|-
@@ -1432,8 +1517,8 @@ def main(args):
                                  isolated_gocache="--isolated-gocache" in options)
             elif verb == "adjudicate" and len(rest) >= 2 and ID.fullmatch(rest[0]) and " ".join(rest[1:]).strip():
                 adjudicate(issue, actor, rest[0], " ".join(" ".join(rest[1:]).split()))
-            elif verb == "dispatch" and len(rest) == 2:
-                dispatch(issue, actor, Path(rest[0]), Path(rest[1]))
+            elif verb == "dispatch" and (len(rest) == 2 or len(rest) == 4 and rest[2] == "--continue"):
+                dispatch(issue, actor, Path(rest[0]), Path(rest[1]), *rest[3:])
             elif verb == "publish" and len(rest) == 1:
                 publish_report(issue, actor, rest[0])
             else:

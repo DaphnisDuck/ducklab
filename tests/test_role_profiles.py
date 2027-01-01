@@ -54,20 +54,26 @@ other = units / "replaced-by"  # by the time anyone looks, another launch has th
 pause()
 '''
 SYSTEMCTL = r'''#!/usr/bin/env python3
-import os, pathlib, signal, sys
+import contextlib, os, pathlib, signal, sys, time
 units, unit = pathlib.Path(os.environ["UNITS"]), sys.argv[-1]
 if (units / "no-answer").exists():
     sys.exit("Failed to connect to bus")
 pid = units / (unit + ".pid")
 pid = int(pid.read_text()) if pid.exists() else 0
-try:
-    alive = pathlib.Path(f"/proc/{pid}/stat").read_text().rpartition(")")[2].split()[0] != "Z"
-except OSError:
-    alive = False
+def running(pid):
+    try:
+        return pathlib.Path(f"/proc/{pid}/stat").read_text().rpartition(")")[2].split()[0] != "Z"
+    except OSError:
+        return False
+alive = running(pid)
 if sys.argv[2] == "stop":
     (units / "stopped").open("a").write(unit + "\n")
-    if alive:
-        os.killpg(pid, signal.SIGKILL)
+    for number in (signal.SIGTERM, signal.SIGKILL) if alive else ():  # as systemd does: ask, then force
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(pid, number)
+        deadline = time.monotonic() + 12
+        while running(pid) and time.monotonic() < deadline:
+            time.sleep(0.02)
 else:
     print("ActiveState=" + ("active" if alive else "inactive"))
     print(f"MainPID={pid if alive else 0}")
@@ -89,7 +95,9 @@ if mode != "ends":
 '''
 
 
-class RoleProfilesTest(unittest.TestCase):
+class DispatchCase(unittest.TestCase):
+    """A throwaway installation whose dispatches run under the fakes above."""
+
     def setUp(self):
         self.fixture = Fixture()
         self.addCleanup(self.fixture.cleanup)
@@ -160,6 +168,18 @@ class RoleProfilesTest(unittest.TestCase):
         return (command[command.index("--model") + 1], command[command.index("--effort") + 1],
                 setenv["CLAUDE_CODE_SUBAGENT_MODEL"], setenv["CLAUDE_CODE_SUBAGENT_EFFORT"])
 
+    def records(self):
+        return [json.loads(path.read_text()) for path in (self.state / "projects" / PROJECT / "launches").glob("*.json")]
+
+    def running(self, unit="ducklab-writer-1"):
+        try:
+            stat = Path(f"/proc/{(self.units / f'{unit}.pid').read_text()}/stat").read_text()
+        except (FileNotFoundError, ProcessLookupError):  # it can end during the look
+            return False
+        return stat.rpartition(")")[2].split()[0] != "Z"
+
+
+class RoleProfilesTest(DispatchCase):
     def test_an_assignment_keeps_both_its_profiles_when_the_owner_changes_them_later(self):
         self.add_model()
         self.write()
@@ -276,9 +296,6 @@ class RoleProfilesTest(unittest.TestCase):
         self.write()
         self.assertEqual(self.launched()[0], MODEL)
 
-    def records(self):
-        return [json.loads(path.read_text()) for path in (self.state / "projects" / PROJECT / "launches").glob("*.json")]
-
     def test_a_launch_that_is_not_enrolled_while_live_is_stopped(self):
         for mode, reason in (("silent", "no session"), ("ends", "ended before"), ("elsewhere", "no session"),
                              ("two", "can't tell")):
@@ -317,10 +334,6 @@ class RoleProfilesTest(unittest.TestCase):
         process.send_signal(signal.SIGTERM)
         out, _ = process.communicate(timeout=20)
         return process.returncode, out
-
-    def running(self, unit="ducklab-writer-1"):
-        stat = Path(f"/proc/{(self.units / f'{unit}.pid').read_text()}/stat")
-        return stat.exists() and stat.read_text().rpartition(")")[2].split()[0] != "Z"
 
     def test_cancelling_before_systemd_run_returns_stops_the_unit_it_started(self):
         for slow in (0.4, 8):  # it returns after the signal, or never in time
