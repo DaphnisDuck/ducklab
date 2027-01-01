@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """Run one single-turn Antigravity print-mode process and turn its stream into normalized, redacted activity.
 
-Exercised by synthetic replay only; `ducklab-project dispatch` refuses the provider. docs/role-profiles.md
+Exercised by synthetic processes only; the shipped `ducklab-project dispatch` refuses the provider.
+docs/role-profiles.md
 """
 
 import argparse
 from contextlib import suppress
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -42,13 +44,14 @@ def unique(pairs):
 class AntigravityStream:
     """The provider's records, checked in order and reduced to normalized activity. Knows nothing of processes."""
 
-    def __init__(self, worktree, model, effort):
-        self.worktree, self.model, self.effort = worktree, model, effort
+    def __init__(self, worktree, model, effort, continues=None):
+        self.worktree, self.model, self.effort, self.continues = worktree, model, effort, continues
         self.session = self.outcome = None
         self.steps = {}
 
-    def feed(self, line):
-        """The normalized record for one complete line."""
+    def feed(self, line, claim=None):
+        """The normalized record for one complete line. CLAIM gets every valid identity the init record
+        reports, even if the record is then rejected or also holds an invalid one."""
         try:
             record = json.loads(line, object_pairs_hook=unique)
             event = record["event"]
@@ -65,7 +68,10 @@ class AntigravityStream:
             raise Rejected("repeated init" if self.session else "first record is not init")
         home = record if event == "init" else body
         claimed = [place["conversation_id"] for place in (record, body) if "conversation_id" in place]
-        if "conversation_id" not in home or not all(isinstance(value, str) and UUID.fullmatch(value) for value in claimed):
+        valid = [value for value in claimed if isinstance(value, str) and UUID.fullmatch(value)]
+        if event == "init" and claim and valid:
+            claim(dict.fromkeys(valid))
+        if "conversation_id" not in home or valid != claimed:
             raise Rejected("missing or invalid conversation ID")
         if set(claimed) != {self.session or claimed[0]}:
             raise Rejected("conflicting conversation IDs")
@@ -76,6 +82,8 @@ class AntigravityStream:
             raise Rejected("unexpected model")
         if body.get("cwd") != self.worktree:
             raise Rejected("reported directory is not the worktree")
+        if self.continues not in (None, session):
+            raise Rejected("not the conversation to continue")
         self.session = session
         return dict(kind="session", provider="antigravity", session=session,
                     model=dict(requested=self.model, observed=self.model),
@@ -103,6 +111,51 @@ class AntigravityStream:
         self.outcome = "completed" if status == "SUCCESS" else \
             "interrupted" if body.get("finished_reason") == "interrupted" else "failed"
         return dict(kind="result", outcome=self.outcome)
+
+
+class Claims:
+    """Which launch first reported each native identity, for every project on this host: one file per identity.
+
+    A claim is permanent and names only its launch. docs/role-profiles.md, Antigravity dispatch
+    """
+
+    def __init__(self, folder, launch, continues):
+        self.folder, self.launch, self.continues = Path(folder), launch, continues
+
+    def take(self, sessions, wake, deadline):
+        """Claim all SESSIONS that are free for this launch, then refuse if any was another's.
+
+        The one to continue keeps its first claim; enrollment checks it.
+        """
+        lock = None
+        try:
+            lock = os.open(self.folder / "lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+            self.acquire(lock, wake, deadline)
+            new = [session for session in sessions if session != self.continues]
+            free = [session for session in new if not (self.folder / session).exists()]
+            for session in free:
+                temporary = self.folder / f".{session}.tmp"
+                temporary.write_text(self.launch)
+                temporary.replace(self.folder / session)
+            if free != new:
+                raise Rejected("conversation already belongs to another launch")
+        except OSError:
+            raise Rejected("conversation could not be claimed") from None
+        finally:
+            if lock is not None:
+                os.close(lock)
+
+    @staticmethod
+    def acquire(lock, wake, deadline):
+        poller = select.poll()
+        poller.register(wake, select.POLLIN)
+        while True:
+            with suppress(BlockingIOError):
+                return fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if poller.poll(50):
+                raise Cancelled
+            if time.monotonic() >= deadline:
+                raise Rejected("no live activity in time")
 
 
 def emit(record, wake=None, deadline=None):
@@ -179,7 +232,7 @@ class Workload:
         return self.child.wait()
 
 
-def follow(workload, stream, seconds, wake):
+def follow(workload, stream, seconds, wake, claims=None):
     """Emit activity until the process and its output have both ended; a stopping signal raises Cancelled."""
     ended = os.pidfd_open(workload.child.pid)
     poller = select.poll()
@@ -187,6 +240,7 @@ def follow(workload, stream, seconds, wake):
         poller.register(descriptor, select.POLLIN)
     pending, bound, open_ends = bytearray(), False, {workload.output, ended}
     deadline = time.monotonic() + seconds
+    claim = claims and (lambda sessions: claims.take(sessions, wake, deadline))
     while open_ends:
         wait = None if deadline is None else max(0, deadline - time.monotonic()) * 1000
         events = {descriptor for descriptor, _ in poller.poll(wait)}
@@ -197,7 +251,7 @@ def follow(workload, stream, seconds, wake):
             searched = len(pending)
             pending += data
             while (end := pending.find(b"\n", searched)) >= 0:
-                record = stream.feed(bytes(pending[:end]))
+                record = stream.feed(bytes(pending[:end]), claim)
                 del pending[:end + 1]
                 searched = 0
                 if not bound:
@@ -205,7 +259,7 @@ def follow(workload, stream, seconds, wake):
                 emit(record, wake, deadline)
                 if not bound and record["kind"] == "activity":
                     bound, deadline = True, None
-                    emit(dict(kind="bound", session=stream.session), wake)
+                    emit(dict(kind="bound", session=stream.session, process=workload.child.pid), wake)
             if len(pending) > RECORD_LIMIT:
                 raise Rejected("record too long")
             if not data:
@@ -222,13 +276,13 @@ def follow(workload, stream, seconds, wake):
             raise Rejected("process did not end with its output" if bound else "no live activity in time")
 
 
-def observe(command, worktree, model, effort, seconds):
+def observe(command, worktree, model, effort, seconds, continues=None, claims=None):
     received = []
     wake, writer = os.pipe2(os.O_CLOEXEC | os.O_NONBLOCK)
     signal.set_wakeup_fd(writer, warn_on_full_buffer=False)
     for number in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
         signal.signal(number, lambda number, _: received.append(number))
-    stream, reason = AntigravityStream(worktree, model, effort), None
+    stream, reason = AntigravityStream(worktree, model, effort, continues), None
     try:
         workload = Workload(command, worktree)
     except OSError:
@@ -236,7 +290,7 @@ def observe(command, worktree, model, effort, seconds):
         return 1
     outcome = None
     try:
-        follow(workload, stream, seconds, wake)
+        follow(workload, stream, seconds, wake, claims)
     except Cancelled:
         outcome = "interrupted"
     except Rejected as error:
@@ -263,13 +317,19 @@ def main():
     parser.add_argument("--model", required=True)
     parser.add_argument("--effort", required=True)
     parser.add_argument("--bind-seconds", type=float, default=BIND_SECONDS)
+    parser.add_argument("--continues", metavar="ID", help="the only conversation the process may report")
+    parser.add_argument("--claim", nargs=2, metavar=("FOLDER", "LAUNCH"), help="claim the reported identity for LAUNCH")
+    parser.add_argument("--record", metavar="FILE", help="write the activity to this new private file instead")
     parser.add_argument("command", nargs="+", help="after --")
     args = parser.parse_args()
     if os.path.realpath(args.worktree) != args.worktree or not os.path.isdir(args.worktree):
         parser.error("--worktree must be the absolute, resolved path of a directory")
     if not 0 < args.bind_seconds <= BIND_SECONDS:
         parser.error(f"--bind-seconds must be at most {BIND_SECONDS}")
-    return observe(args.command, args.worktree, args.model, args.effort, args.bind_seconds)
+    if args.record:
+        os.dup2(os.open(args.record, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_APPEND | os.O_CLOEXEC, 0o600), 1)
+    return observe(args.command, args.worktree, args.model, args.effort, args.bind_seconds, args.continues,
+                   Claims(*args.claim, args.continues) if args.claim else None)
 
 
 if __name__ == "__main__":
