@@ -9,6 +9,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import termios
 import time
 import unittest
 
@@ -140,6 +141,42 @@ class AntigravityStreamTest(unittest.TestCase):
             with self.subTest(body=body):
                 self.assertEqual(self.outcome(body), ("rejected", reason))
 
+    CHURN = ("import threading\n"
+             "def churn():\n"
+             "    while True:\n"
+             "        files = [os.open(os.devnull, os.O_RDONLY) for _ in range(200)]\n"
+             "        for file in files: os.close(file)\n"
+             "threading.Thread(target=churn, daemon=True).start()\n")
+
+    def test_unrelated_files_opening_and_closing_do_not_hide_a_valid_process(self):
+        for attempt in range(6):
+            with self.subTest(attempt=attempt):
+                self.assertEqual(self.outcome(self.CHURN + "time.sleep(0.2); init(); time.sleep(0.05); turn(); result()\n"
+                                                           "time.sleep(0.2); os._exit(0)"),
+                                 ("completed", None))
+
+    def test_churn_does_not_excuse_a_process_that_let_its_output_go(self):
+        body = ("if os.fork():\n    os.close(1)\n" + "".join("    " + line + "\n" for line in self.CHURN.splitlines())
+                + "    time.sleep(5)\ntime.sleep(0.3); init(); turn(); result()")
+        self.assertEqual(self.outcome(body), ("rejected", "process does not hold its own output"))
+
+    def test_a_reader_stalled_before_binding_does_not_outlast_the_deadline(self):
+        reader, writer = os.pipe()
+        self.addCleanup(os.close, reader)
+        os.set_blocking(writer, False)
+        try:
+            while True:
+                os.write(writer, b"x" * 4096)
+        except BlockingIOError:
+            os.set_blocking(writer, True)
+        process = subprocess.Popen(self.command("open(os.environ['PROBE'], 'w').write(str(os.getpid()))\n"
+                                                "init(); turn(); time.sleep(30)", seconds=0.5),
+                                   stdout=writer, env=dict(os.environ, PROBE=str(self.probe)))
+        os.close(writer)
+        self.addCleanup(lambda: (process.poll() is None and process.kill(), process.wait()))
+        self.assertEqual(process.wait(timeout=12), 1)
+        self.assertFalse(Path(f"/proc/{self.probe.read_text()}").exists())
+
     def test_a_provider_error_and_its_interruption_stay_distinct(self):
         for fields, outcome in (("error='SECRET'", "failed"),
                                 ("error='SECRET', finished_reason='interrupted'", "interrupted")):
@@ -214,6 +251,23 @@ class GuardLifetimeTest(unittest.TestCase):
         ended = json.loads(process.stdout.readlines()[-1])
         self.assertEqual(ended["outcome"], "interrupted")
         self.assertEqual(process.wait(timeout=10), 128 + signal.SIGTERM)
+        self.assertTrue(self.free())
+
+    def test_cancellation_works_while_the_reader_is_stalled(self):
+        process = self.start("init(); step(0, 'DONE', 'user_input')\nwhile True: step(1, 'ACTIVE', text_delta='x')")
+        output, filled, deadline = process.stdout.fileno(), -1, time.monotonic() + 15
+        while time.monotonic() < deadline:  # until the pipe is full and stays so
+            size = int.from_bytes(fcntl.ioctl(output, termios.FIONREAD, bytes(4)), sys.byteorder)
+            if size == filled > 0:
+                break
+            filled = size
+            time.sleep(0.3)
+        self.assertFalse(self.free())
+        workload = int(self.fixture.probe.read_text())
+        self.addCleanup(lambda: Path(f"/proc/{workload}").exists() and os.kill(workload, signal.SIGKILL))
+        process.send_signal(signal.SIGTERM)
+        self.assertEqual(process.wait(timeout=12), 128 + signal.SIGTERM)
+        self.assertFalse(Path(f"/proc/{workload}").exists())
         self.assertTrue(self.free())
 
     def test_a_rejected_workload_is_gone_before_the_guard_is_released(self):

@@ -46,7 +46,10 @@ CLAUDE_SUBAGENTS = {"CLAUDE_CODE_SUBAGENT_MODEL": CLAUDE_MODEL, "CLAUDE_CODE_SUB
 ENGINEERING_ROLES = ("Writer", "Reviewer")
 CATALOG = Path(LAUNCHER).with_name("ducklab-role-profiles.json")
 SELECTION = STATE / "role-profiles.json"
+# What revision 0, rollback and assignments from before profiles mean. Never changes, even when the defaults above do.
+BASELINE = dict(profile="claude-opus-medium", provider="claude", model="claude-opus-5-6", effort="medium")
 ENROLL_SECONDS = 60
+START_SECONDS = 10  # how long a cancelled dispatch waits for systemd-run's own answer
 VIEWS = ("Terminal", "Agent Output", "Activity", "Build & Test", "Reports")
 SIDEBAR_CONFIG = """
 [ui.sidebar.spaces]
@@ -705,13 +708,13 @@ class Claude:
     """How a detached role runs on Claude Code, and where its native sessions appear."""
 
     @staticmethod
-    def launch(settings, baseline):
+    def launch(settings):
         """(unit environment, command): docs/fresh-guest.md, Workflow."""
         subagents = {"CLAUDE_CODE_SUBAGENT_MODEL": settings["model"], "CLAUDE_CODE_SUBAGENT_MODEL_FORCE": "1",
                      "CLAUDE_CODE_SUBAGENT_EFFORT": settings["effort"]}
         options = {"enabledPlugins": {"mattpocock-skills@mattpocock": True}}
-        if (settings["model"], settings["effort"]) != (baseline["model"], baseline["effort"]):
-            # The guest's user settings hold subagents to the baseline; --settings outranks them.
+        if (settings["model"], settings["effort"]) != (CLAUDE_MODEL, CLAUDE_EFFORT):
+            # The guest's user settings hold subagents to the deployed defaults; --settings outranks them.
             options["env"] = subagents
         return {"CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1", **subagents}, [
             "claude", "-p", "--output-format", "json", "--model", settings["model"], "--effort", settings["effort"],
@@ -739,19 +742,66 @@ UNQUALIFIED = {"codex": "no detached engineering-role launch or enrollment has b
                "antigravity": "only its stream observation exists, tested by synthetic replay"}
 
 
-def role_catalog():
-    """The landed catalog: models and efforts per provider, named profiles, and each role's baseline profile."""
+def load_json(path):
+    """PATH's JSON, refusing a repeated key, whose meaning would depend on the reader."""
+    def unique(pairs):
+        if len(dict(pairs)) != len(pairs):
+            raise ValueError("repeated key")
+        return dict(pairs)
     try:
-        catalog = json.loads(CATALOG.read_text())
-        profiles = {name: dict(profile=name, **{key: value[key] for key in ("provider", "model", "effort")})
-                    for name, value in catalog["profiles"].items()}
-        baseline = {role: profiles[catalog["baseline"][role]] for role in ENGINEERING_ROLES}
-        models = {provider: {model: list(efforts) for model, efforts in entries.items()}
-                  for provider, entries in catalog["models"].items()}
-    except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
-        raise ValueError(f"role profile catalog {CATALOG} is unusable ({type(error).__name__}); nothing was "
-                         f"launched or changed") from None
-    return models, profiles, baseline
+        return json.loads(path.read_text(), object_pairs_hook=unique)
+    except RecursionError:
+        raise ValueError("nested too deeply") from None
+
+
+def has_fields(value, *names):
+    return isinstance(value, dict) and set(value) == set(names)
+
+
+def valid_names(values):
+    return all(isinstance(value, str) and NAME.fullmatch(value) for value in values)
+
+
+def valid_time(value):
+    return type(value) in (int, float) and 0 <= value < 1e11
+
+
+def valid_roles(roles):
+    return has_fields(roles, *ENGINEERING_ROLES) and all(
+        has_fields(settings, *BASELINE) and valid_names(settings.values()) for settings in roles.values())
+
+
+def valid_revision(item, schema_fields=()):
+    """A whole configuration with its number; number 0 is always the baseline."""
+    return has_fields(item, "revision", "at", "roles", *schema_fields) and type(item["revision"]) is int \
+        and item["revision"] >= 0 and valid_roles(item["roles"]) \
+        and (item["revision"] > 0 or all(settings == BASELINE for settings in item["roles"].values()))
+
+
+def role_catalog():
+    """The landed catalog: (models and efforts per provider, named profiles)."""
+    try:
+        catalog = load_json(CATALOG)
+    except (OSError, ValueError):
+        catalog = None
+    models, profiles = (catalog.get(name) if isinstance(catalog, dict) else None for name in ("models", "profiles"))
+    if not has_fields(catalog, "schema", "models", "profiles") or catalog["schema"] != "ducklab.role-profiles.v1":
+        problem = "unreadable, or an unknown schema or section"
+    elif not isinstance(models, dict) or not valid_names(models) or not all(
+            isinstance(entries, dict) and valid_names(entries) and all(
+                isinstance(efforts, list) and efforts and valid_names(efforts) and len(set(efforts)) == len(efforts)
+                for efforts in entries.values()) for entries in models.values()):
+        problem = "models must map each provider's full model names to lists of efforts"
+    elif not isinstance(profiles, dict) or not valid_names(profiles) or not all(
+            has_fields(value, "provider", "model", "effort") and valid_names(value.values())
+            for value in profiles.values()):
+        problem = "each profile must have exactly a provider, model and effort, as plain names"
+    else:
+        profiles = {name: dict(profile=name, **value) for name, value in profiles.items()}
+        if profiles.get(BASELINE["profile"]) == BASELINE:
+            return models, profiles
+        problem = f"the baseline profile {BASELINE['profile']} can't be changed or removed"
+    raise ValueError(f"role profile catalog {CATALOG} is unusable ({problem}); nothing was launched or changed")
 
 
 def require_supported(settings, models):
@@ -759,31 +809,35 @@ def require_supported(settings, models):
     provider, model, effort = settings["provider"], settings["model"], settings["effort"]
     if provider not in PROVIDERS:
         raise ValueError(f"provider {provider} can't be dispatched: {UNQUALIFIED.get(provider, 'unknown provider')}")
-    if not NAME.fullmatch(model) or model not in models.get(provider, {}):
+    if model not in models.get(provider, {}):
         raise ValueError(f"model {model} is not in the catalog for {provider}")
     if effort not in models[provider][model]:
         raise ValueError(f"effort {effort} is not in the catalog for {provider} {model}")
 
 
-def valid_roles(roles):
-    return isinstance(roles, dict) and set(roles) == set(ENGINEERING_ROLES) and all(
-        isinstance(value, dict) and set(value) == {"profile", "provider", "model", "effort"}
-        and all(isinstance(part, str) for part in value.values()) for value in roles.values())
-
-
-def selections(baseline):
-    """Every configuration the owner has chosen, oldest first; revision 0 is the baseline."""
+def read_state(path, valid):
+    """PATH's saved state, or None if there is none; anything VALID does not accept is refused."""
     try:
-        revisions = json.loads(SELECTION.read_text())["revisions"]
+        value = load_json(path)
     except FileNotFoundError:
-        return [dict(revision=0, at=None, roles=baseline)]
-    except (ValueError, KeyError, TypeError):
-        revisions = None
-    if not isinstance(revisions, list) or not revisions or not all(
-            isinstance(item, dict) and item.get("revision") == number and valid_roles(item.get("roles"))
-            for number, item in enumerate(revisions)):
-        raise ValueError(f"{SELECTION} is damaged; nothing was launched or changed")
-    return revisions
+        return None
+    except ValueError:
+        value = None
+    if not valid(value):
+        raise ValueError(f"{path} is damaged; nothing was launched or changed")
+    return value
+
+
+def selections():
+    """Every configuration the owner has chosen, oldest first; revision 0 is the baseline."""
+    def valid(value):
+        return has_fields(value, "schema", "revisions") and value["schema"] == "ducklab.role-selection.v1" \
+            and isinstance(value["revisions"], list) and value["revisions"] and all(
+                valid_revision(item) and item["revision"] == number
+                and (valid_time(item["at"]) if number else item["at"] is None)
+                for number, item in enumerate(value["revisions"]))
+    saved = read_state(SELECTION, valid)
+    return saved["revisions"] if saved else [dict(revision=0, at=None, roles=dict.fromkeys(ENGINEERING_ROLES, BASELINE))]
 
 
 @contextmanager
@@ -795,15 +849,15 @@ def profile_lock():
 
 def change_profiles(choose):
     """Append the configuration CHOOSE returns. Repeating a change that already holds adds nothing."""
-    models, profiles, baseline = role_catalog()
+    models, profiles = role_catalog()
     with profile_lock():
-        revisions = selections(baseline)
+        revisions = selections()
         roles = choose(revisions, profiles)
         for settings in roles.values():
             require_supported(settings, models)
         if roles != revisions[-1]["roles"]:
             revisions.append(dict(revision=len(revisions), at=time.time(), roles=roles))
-            write_record(SELECTION, dict(revisions=revisions))
+            write_record(SELECTION, dict(schema="ducklab.role-selection.v1", revisions=revisions))
     show_profiles()
 
 
@@ -835,8 +889,8 @@ def print_roles(title, roles):
 
 
 def show_profiles():
-    models, profiles, baseline = role_catalog()
-    revisions = selections(baseline)
+    models, profiles = role_catalog()
+    revisions = selections()
     for title, item in zip(("Current", "Previous"), revisions[:-3:-1]):
         when = central(item["at"]) if item["at"] else "baseline"
         print_roles(f"{title} · revision {item['revision']} · {when}", item["roles"])
@@ -856,15 +910,8 @@ def pin_path(issue):
 
 def read_pin(issue):
     """The profiles ISSUE was first launched with, or None before that."""
-    try:
-        pin = json.loads(pin_path(issue).read_text())
-    except FileNotFoundError:
-        return None
-    except ValueError:
-        pin = None
-    if not isinstance(pin, dict) or pin.get("issue") != issue or not valid_roles(pin.get("roles")):
-        raise ValueError(f"{pin_path(issue)} is damaged; nothing was launched")
-    return pin
+    return read_state(pin_path(issue), lambda pin: valid_revision(pin, ("schema", "issue")) and valid_time(pin["at"])
+                      and pin["schema"] == "ducklab.role-pin.v1" and pin["issue"] == issue)
 
 
 def pin_profiles(issue, role):
@@ -872,18 +919,19 @@ def pin_profiles(issue, role):
 
     An assignment enrolled before it had a pin ran on the baseline, and keeps it.
     """
-    models, _, baseline = role_catalog()
+    models, _ = role_catalog()
     with profile_lock():
         pin = read_pin(issue)
         if pin is None:
-            enrolled = any(json.loads(path.read_text())["issue"] == issue
-                           for path in (DATA / "agent-output").glob("*.json"))
-            chosen = selections(baseline)[0 if enrolled else -1]
-            pin = dict(issue=issue, at=time.time(), revision=chosen["revision"], roles=chosen["roles"])
+            enrolled = [read_state(path, lambda entry: isinstance(entry, dict) and isinstance(entry.get("issue"), str))
+                        for path in (DATA / "agent-output").glob("*.json")]
+            chosen = selections()[0 if any(entry and entry["issue"] == issue for entry in enrolled) else -1]
+            pin = dict(schema="ducklab.role-pin.v1", issue=issue, at=time.time(), revision=chosen["revision"],
+                       roles=chosen["roles"])
             require_supported(pin["roles"][role], models)
             write_record(pin_path(issue), pin)
         require_supported(pin["roles"][role], models)
-    return pin["roles"][role], baseline[role]
+    return pin["roles"][role]
 
 
 def require_workspace(issue, role, worktree, brief):
@@ -893,8 +941,9 @@ def require_workspace(issue, role, worktree, brief):
     if not brief.is_absolute() or not brief.is_file():
         raise ValueError(f"{brief} must be the absolute path of the brief")
     for path in (DATA / "launches").glob("*.json"):
-        other = json.loads(path.read_text())
-        if other["issue"] == issue and other["worktree"] == str(worktree) and other["role"] != role:
+        other = read_state(path, lambda launch: isinstance(launch, dict) and all(
+            isinstance(launch.get(name), str) for name in ("issue", "role", "worktree")))
+        if other and other["issue"] == issue and other["worktree"] == str(worktree) and other["role"] != role:
             raise ValueError(f"{worktree} belongs to the {other['role']} of {issue}; each role needs its own worktree")
     source = source_identity(worktree)
     if role == "Reviewer":
@@ -908,16 +957,70 @@ def require_workspace(issue, role, worktree, brief):
     return source
 
 
-def live_session(provider, unit, worktree, known):
+class Cancellation:
+    """Stopping signals, noted instead of raised, so none can land between starting a unit and knowing it."""
+
+    def __init__(self):
+        self.signal = None
+        for number in STOPPING:
+            if signal.getsignal(number) != signal.SIG_IGN:
+                signal.signal(number, self.received)
+
+    def received(self, number, _):
+        self.signal = self.signal or number
+
+    def check(self):
+        if self.signal:
+            sys.exit(128 + self.signal)
+
+
+def start_unit(command, cancellation):
+    """systemd-run's exit status, awaited even when cancelled meanwhile; None if it never answered."""
+    # Its own session keeps a terminal's Ctrl+C from ending it before it can say what it did.
+    starter = subprocess.Popen(command, start_new_session=True)
+    deadline = None
+    while starter.poll() is None:
+        if cancellation.signal and deadline is None:
+            deadline = time.monotonic() + START_SECONDS
+        if deadline is not None and time.monotonic() >= deadline:
+            starter.kill()
+            starter.wait()
+            return None
+        time.sleep(0.05)
+    return starter.returncode
+
+
+def unit_state(unit):
+    shown = subprocess.run(["systemctl", "--user", "show", "-p", "ActiveState", "-p", "MainPID", "-p", "Description",
+                            unit], capture_output=True, text=True, check=True, timeout=10).stdout
+    return dict(line.split("=", 1) for line in shown.splitlines())
+
+
+def stop_own_unit(unit, description, answered):
+    """Stop UNIT only if it is the one this launch started; what is now known about that launch.
+
+    The description carries the launch's ID, so a name that belongs to another launch is left alone.
+    ANSWERED is systemd-run's exit status, or None if it never gave one.
+    """
+    try:
+        if unit_state(unit).get("Description") == description:
+            stopped = subprocess.run(["systemctl", "--user", "stop", unit]).returncode == 0
+            return "stopped" if stopped else "stop failed"
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return "unknown"
+    # systemd forgets a transient unit once it has ended.
+    return "unknown" if answered is None else "not started" if answered else "ended"
+
+
+def live_session(provider, unit, worktree, known, cancellation):
     """The one new native session in WORKTREE, while UNIT's own process still runs there."""
     deadline = time.monotonic() + ENROLL_SECONDS
     while time.monotonic() < deadline:
+        cancellation.check()
         found = [path for path in provider.sessions() - known if provider.directory(path) == str(worktree)]
         if len(found) > 1:
             raise ValueError(f"{len(found)} new sessions appeared in {worktree}; can't tell which one is {unit}")
-        shown = subprocess.run(["systemctl", "--user", "show", "-p", "ActiveState", "-p", "MainPID", unit],
-                               capture_output=True, text=True, check=True, timeout=10).stdout
-        state = dict(line.split("=", 1) for line in shown.splitlines())
+        state = unit_state(unit)
         if state["ActiveState"] not in ("active", "activating"):
             raise ValueError(f"{unit} ended before its session could be enrolled; see journalctl --user -u {unit}")
         if found:
@@ -934,35 +1037,39 @@ def dispatch(issue, role, worktree, brief):
         raise ValueError(f"dispatch starts {' or '.join(ENGINEERING_ROLES)}, not {role}")
     launch_lock = share_launch_lock()  # held until this returns; the unit's guard takes its own
     source = require_workspace(issue, role, worktree, brief)
-    settings, baseline = pin_profiles(issue, role)
+    settings = pin_profiles(issue, role)
     provider = PROVIDERS[settings["provider"]]
-    environment, command = provider.launch(settings, baseline)
+    environment, command = provider.launch(settings)
     unit = f"ducklab-{role.lower()}-{issue.replace('#', '')}"
     record = dict(issue=issue, role=role, unit=unit, worktree=str(worktree), source=source, at=time.time(),
                   brief_sha256=hashlib.sha256(brief.read_bytes()).hexdigest(), settings=settings)
-    path = DATA / "launches" / f"{uuid.uuid4().hex[:12]}.json"
+    identifier = uuid.uuid4().hex[:12]
+    path, description = DATA / "launches" / f"{identifier}.json", f"Ducklab {role} {issue} launch {identifier}"
+    cancellation = Cancellation()
     write_record(path, dict(record, state="starting"))
-    known, started = provider.sessions(), False
-    for number in (signal.SIGTERM, signal.SIGHUP):
-        signal.signal(number, lambda number, _: sys.exit(128 + number))
+    known, answered = provider.sessions(), None
     try:
-        subprocess.run(["systemd-run", "--user", "--unit", unit, "--working-directory", str(worktree),
-                        *(part for item in environment.items() for part in ("--setenv", "=".join(item))),
-                        "-p", f"StandardInput=file:{brief}", LAUNCHER, "--project", PROJECT, "guard", "--", *command],
-                       check=True)
-        started = True
-        session = live_session(provider, unit, worktree, known)
+        answered = start_unit(["systemd-run", "--user", "--unit", unit, "--description", description,
+                               "--working-directory", str(worktree),
+                               *(part for item in environment.items() for part in ("--setenv", "=".join(item))),
+                               "-p", f"StandardInput=file:{brief}", LAUNCHER, "--project", PROJECT, "guard", "--",
+                               *command], cancellation)
+        cancellation.check()
+        if answered:
+            raise subprocess.CalledProcessError(answered, "systemd-run")
+        session = live_session(provider, unit, worktree, known, cancellation)
         subprocess.run([str(Path(LAUNCHER).with_name("ducklab-agent-output")), "--project", PROJECT,
                         "enroll", issue, role, session], check=True)
+        cancellation.check()
         write_record(path, dict(record, state="enrolled", session=session))
     except BaseException as error:
-        # Only a unit this call started is stopped: a refused name may belong to a running one.
-        stopped = started and subprocess.run(["systemctl", "--user", "stop", unit]).returncode == 0
+        state = stop_own_unit(unit, description, answered)
         with suppress(OSError):
-            write_record(path, dict(record, state="stopped" if stopped else "stop failed" if started else "not started",
-                                    error=type(error).__name__))
-        if started and not stopped:
-            print(f"Ducklab: {unit} could not be stopped; stop it by hand", file=sys.stderr)
+            write_record(path, dict(record, state=state, error=type(error).__name__))
+        if state in ("unknown", "stop failed"):
+            print(f"Ducklab: {unit} may be running unenrolled ({state}); if its description is {description!r}, "
+                  f"stop it by hand", file=sys.stderr)
+        cancellation.check()
         raise
     print(f"{unit} · {describe_profile(settings)} · session {session}")
 

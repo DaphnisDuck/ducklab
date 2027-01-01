@@ -20,7 +20,7 @@ MODEL = "claude-opus-5-6"
 
 # Runs the unit's command in the background as systemd would, and remembers its process.
 SYSTEMD_RUN = r'''#!/usr/bin/env python3
-import json, os, pathlib, subprocess, sys
+import json, os, pathlib, subprocess, sys, time
 args, units = sys.argv[1:], pathlib.Path(os.environ["UNITS"])
 env, options, stdin = dict(os.environ), {}, None
 while args[0].startswith("-"):
@@ -36,16 +36,29 @@ while args[0].startswith("-"):
 unit = options["--unit"][0]
 with (units / "launches").open("a") as file:
     file.write(json.dumps(dict(options=options, command=args)) + "\n")
+def pause():
+    """Hold systemd-run itself open, as a slow or unanswered request would."""
+    (units / "waiting").touch()
+    if (units / "slow").exists():
+        time.sleep(float((units / "slow").read_text()))
 if (units / "refuse").exists():
+    pause()
     sys.exit("Failed to start transient service unit: refused")
 child = subprocess.Popen(args, cwd=options["--working-directory"][0], env=env, stdin=open(stdin),
                          stdout=open(units / (unit + ".journal"), "w"), stderr=subprocess.STDOUT, start_new_session=True)
+with (units / "started").open("a") as file:
+    file.write(f"{child.pid}\n")
+(units / (unit + ".description")).write_text(options.get("--description", [unit])[0])
 (units / (unit + ".pid")).write_text(str(child.pid))
+pause()
 '''
 SYSTEMCTL = r'''#!/usr/bin/env python3
 import os, pathlib, signal, sys
 units, unit = pathlib.Path(os.environ["UNITS"]), sys.argv[-1]
-pid = int((units / (unit + ".pid")).read_text())
+if (units / "no-answer").exists():
+    sys.exit("Failed to connect to bus")
+pid = units / (unit + ".pid")
+pid = int(pid.read_text()) if pid.exists() else 0
 try:
     alive = pathlib.Path(f"/proc/{pid}/stat").read_text().rpartition(")")[2].split()[0] != "Z"
 except OSError:
@@ -57,6 +70,7 @@ if sys.argv[2] == "stop":
 else:
     print("ActiveState=" + ("active" if alive else "inactive"))
     print(f"MainPID={pid if alive else 0}")
+    print("Description=" + ((units / (unit + ".description")).read_text() if alive else unit))
 '''
 CLAUDE = r'''#!/usr/bin/env python3
 import json, os, pathlib, sys, time, uuid
@@ -89,7 +103,8 @@ class RoleProfilesTest(unittest.TestCase):
             (tools / name).chmod(0o755)
         self.launcher = tools / "ducklab-project"
         shutil.copy(BIN / "ducklab-agent-output", tools)
-        self.launcher.write_text(LAUNCHER.read_text().replace("ENROLL_SECONDS = 60", "ENROLL_SECONDS = 3"))
+        self.launcher.write_text(LAUNCHER.read_text().replace("ENROLL_SECONDS = 60", "ENROLL_SECONDS = 3")
+                                 .replace("START_SECONDS = 10", "START_SECONDS = 1"))
         self.launcher.chmod(0o755)
         self.catalog = tools / "ducklab-role-profiles.json"
         shutil.copy(BIN / "ducklab-role-profiles.json", self.catalog)
@@ -98,9 +113,10 @@ class RoleProfilesTest(unittest.TestCase):
         self.state = self.fixture.home / ".local/state/ducklab"
 
     def stop(self):
-        for path in self.units.glob("*.pid"):
+        started = self.units / "started"
+        for pid in started.read_text().split() if started.exists() else ():
             try:
-                os.killpg(int(path.read_text()), signal.SIGKILL)
+                os.killpg(int(pid), signal.SIGKILL)
             except ProcessLookupError:
                 pass
 
@@ -161,6 +177,7 @@ class RoleProfilesTest(unittest.TestCase):
     def test_the_baseline_launch_is_the_documented_claude_command(self):
         text = self.write()
         launch, = self.launches()
+        launch["options"].pop("--description", None)
         self.assertEqual(launch["options"], {
             "--unit": ["ducklab-writer-1"], "--working-directory": [str(self.fixture.worktree)],
             "--setenv": ["CLAUDE_CODE_DISABLE_AUTO_MEMORY=1", f"CLAUDE_CODE_SUBAGENT_MODEL={MODEL}",
@@ -267,9 +284,9 @@ class RoleProfilesTest(unittest.TestCase):
             with self.subTest(mode=mode):
                 (self.units / "claude-mode").write_text(mode)
                 self.assertIn(reason, self.write(f"#{mode}", ok=False))
-                self.assertIn(f"ducklab-writer-{mode}", (self.units / "stopped").read_text())
                 record, = (item for item in self.records() if item["issue"] == f"#{mode}")
-                self.assertEqual(record["state"], "stopped")
+                self.assertEqual(record["state"], "ended" if mode == "ends" else "stopped")
+                self.assertFalse(self.running(f"ducklab-writer-{mode}"))
         self.assertEqual(self.run_it("agent-output", "list"), "")
 
     def test_cancelling_a_dispatch_stops_the_unit_it_started(self):
@@ -285,6 +302,177 @@ class RoleProfilesTest(unittest.TestCase):
         self.assertEqual(process.wait(timeout=10), 128 + signal.SIGTERM)
         self.assertEqual((self.units / "stopped").read_text(), "ducklab-writer-1\n")
         self.assertEqual([item["state"] for item in self.records()], ["stopped"])
+
+    def cancel_during_start(self, slow):
+        """SIGTERM while systemd-run is still running; (exit status, what dispatch said)."""
+        (self.units / "slow").write_text(str(slow))
+        (self.units / "waiting").unlink(missing_ok=True)
+        process = subprocess.Popen([str(self.launcher), "--project", PROJECT, "dispatch", "#1", "Writer",
+                                    str(self.fixture.worktree), str(self.brief)], cwd=self.fixture.repo,
+                                   env=self.fixture.env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        deadline = time.monotonic() + 10
+        while not (self.units / "waiting").exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        process.send_signal(signal.SIGTERM)
+        out, _ = process.communicate(timeout=20)
+        return process.returncode, out
+
+    def running(self, unit="ducklab-writer-1"):
+        stat = Path(f"/proc/{(self.units / f'{unit}.pid').read_text()}/stat")
+        return stat.exists() and stat.read_text().rpartition(")")[2].split()[0] != "Z"
+
+    def test_cancelling_before_systemd_run_returns_stops_the_unit_it_started(self):
+        for slow in (0.4, 8):  # it returns after the signal, or never in time
+            with self.subTest(slow=slow):
+                self.assertEqual(self.cancel_during_start(slow)[0], 128 + signal.SIGTERM)
+                self.assertFalse(self.running())
+                self.assertEqual({item["state"] for item in self.records()}, {"stopped"})
+
+    def test_cancelling_a_refused_start_leaves_the_unit_that_has_the_name(self):
+        self.write()
+        (self.units / "refuse").touch()
+        for slow, state in ((0.4, "not started"), (8, "unknown")):
+            with self.subTest(slow=slow):
+                status, out = self.cancel_during_start(slow)
+                self.assertEqual(status, 128 + signal.SIGTERM)
+                self.assertTrue(self.running())
+                self.assertFalse((self.units / "stopped").exists())
+                self.assertIn(state, [item["state"] for item in self.records()])
+                self.assertEqual("may be running" in out, state == "unknown")
+
+    def test_a_unit_that_cannot_be_checked_is_recorded_as_unknown(self):
+        (self.units / "no-answer").touch()
+        self.assertIn("may be running", self.write(ok=False))
+        self.assertEqual([item["state"] for item in self.records()], ["unknown"])
+
+    def test_the_baseline_cannot_be_edited_from_the_catalog(self):
+        self.add_model()
+        good = json.loads(self.catalog.read_text())
+        enrolled = self.state / "projects" / PROJECT / "agent-output"
+        enrolled.mkdir(parents=True)
+        (enrolled / "old.json").write_text(json.dumps(dict(issue="#1", actor="Writer", transcript="x/y.jsonl")))
+        sonnet = good["profiles"]["sonnet-high"]
+        for name, bad in (("another baseline", dict(good, baseline=dict.fromkeys(("Writer", "Reviewer"), "sonnet-high"))),
+                          ("redefined", dict(good, profiles=dict(good["profiles"], **{"claude-opus-medium": sonnet}))),
+                          ("removed", dict(good, profiles={"sonnet-high": sonnet}))):
+            with self.subTest(edit=name):
+                self.catalog.write_text(json.dumps(bad))
+                for issue in ("#1", "#2"):  # enrolled before pins existed, and new
+                    self.assertIn("unusable", self.write(issue, ok=False))
+        self.assertEqual(self.launches(), [])
+
+    def test_new_deployed_defaults_do_not_move_the_baseline(self):
+        self.add_model()
+        self.run_it("profiles", "select", "Reviewer", "sonnet-high")
+        text = self.launcher.read_text()
+        defaults = f'CLAUDE_MODEL, CLAUDE_EFFORT = "{MODEL}", "medium"'
+        self.assertIn(defaults, text)
+        self.launcher.write_text(text.replace(defaults, 'CLAUDE_MODEL, CLAUDE_EFFORT = "claude-sonnet-5-6", "high"'))
+        self.run_it("profiles", "restore", "0")
+        self.write()
+        self.assertEqual(self.launched(), (MODEL, "medium", MODEL, "medium"))
+        command = self.launches()[0]["command"]
+        self.assertEqual(json.loads(command[command.index("--settings") + 1])["env"]["CLAUDE_CODE_SUBAGENT_MODEL"], MODEL,
+                         "subagents must outrank the new defaults too")
+
+    def refused_cleanly(self, reason, *args):
+        text = self.run_it(*args, ok=False)
+        self.assertIn(reason, text)
+        self.assertNotIn("Traceback", text)
+
+    def test_an_unclear_catalog_is_refused_before_anything_changes(self):
+        good = json.loads(self.catalog.read_text())
+        opus = good["profiles"]["claude-opus-medium"]
+
+        def profile(**fields):
+            return dict(good, profiles=dict(good["profiles"], other=dict(opus, **fields)))
+
+        def models(value):
+            return dict(good, models=value)
+        cases = {"unknown schema": dict(good, schema="ducklab.role-profiles.v9"),
+                 "no schema": {key: value for key, value in good.items() if key != "schema"},
+                 "extra section": dict(good, fallback="other"), "not an object": [good],
+                 "permission_mode": profile(permission_mode="bypassPermissions"), "context": profile(context="1m"),
+                 "missing effort": dict(good, profiles=dict(good["profiles"], other=dict(provider="claude", model=MODEL))),
+                 "numeric model": profile(model=5), "list provider": profile(provider=["claude"]),
+                 "list effort": profile(effort=["medium"]), "null effort": profile(effort=None),
+                 "flag as model": profile(model="--model"), "profile not an object": dict(
+                     good, profiles=dict(good["profiles"], other="opus")), "profiles list": dict(good, profiles=[]),
+                 "models list": models([]), "model list": models(dict(claude=[MODEL])),
+                 "efforts string": models(dict(claude={MODEL: "medium"})), "no efforts": models(dict(claude={MODEL: []})),
+                 "numeric effort": models(dict(claude={MODEL: ["medium", 1]})),
+                 "repeated effort": models(dict(claude={MODEL: ["medium", "medium"]}))}
+        cases = {name: json.dumps(value) for name, value in cases.items()}
+        text = json.dumps(good)
+        cases["repeated key"] = text[:-1] + ', "profiles": ' + json.dumps(good["profiles"]) + "}"
+        cases["nested too deeply"] = "[" * 200000
+        commands = (("profiles",), ("profiles", "select", "Writer", "claude-opus-medium"), ("profiles", "restore", "0"),
+                    ("dispatch", "#1", "Writer", str(self.fixture.worktree), str(self.brief)))
+        jobs = []
+        for name, bad in cases.items():
+            self.catalog.write_text(bad)
+            with self.subTest(case=name), ThreadPoolExecutor() as pool:
+                jobs = [pool.submit(self.refused_cleanly, "unusable", *command) for command in commands]
+                for job in jobs:
+                    job.result()
+        self.assertEqual(self.launches(), [])
+        self.assertFalse((self.state / "role-profiles.json").exists())
+        self.assertFalse((self.state / "projects" / PROJECT / "role-profiles/#1.json").exists())
+
+    def test_unclear_saved_state_is_refused_before_anything_changes(self):
+        self.add_model()
+        self.run_it("profiles", "select", "Writer", "sonnet-high")
+        self.write()
+        self.stop()
+        project = self.state / "projects" / PROJECT
+        store, pin = self.state / "role-profiles.json", project / "role-profiles/#1.json"
+        dispatch = ("dispatch", "#1", "Writer", str(self.fixture.worktree), str(self.brief))
+        fresh = ("dispatch", "#9", *dispatch[2:])
+
+        def variants(good, *parts):
+            """GOOD with each field of the object at PARTS dropped or mistyped, and one added."""
+            yield dict(good, schema="other")
+            for value in ("dropped", 5, True, None, [], "added"):
+                target = json.loads(json.dumps(good))
+                place = target
+                for part in parts:
+                    place = place[part]
+                for name in list(place):
+                    changed = json.loads(json.dumps(target))
+                    inner = changed
+                    for part in parts:
+                        inner = inner[part]
+                    if value == "dropped":
+                        del inner[name]
+                    elif value == "added":
+                        inner["context"] = "1m"
+                    elif isinstance(inner[name], (int, float)) and value == 5:
+                        inner[name] = "5"
+                    else:
+                        inner[name] = value
+                    yield changed
+
+        for path, places, commands in (
+                (store, ((), ("revisions", 1), ("revisions", 1, "roles"), ("revisions", 1, "roles", "Writer"),
+                         ("revisions", 0, "roles", "Writer")), (("profiles", "restore", "0"), fresh)),
+                (pin, ((), ("roles",), ("roles", "Reviewer")), (("profiles", "show", "#1"), dispatch))):
+            good = path.read_text()
+            bad = {json.dumps(item) for place in places for item in variants(json.loads(good), *place)} - {good}
+            for text in sorted(bad):
+                path.write_text(text)
+                with self.subTest(file=path.name, text=text), ThreadPoolExecutor() as pool:
+                    for job in [pool.submit(self.refused_cleanly, "damaged", *command) for command in commands]:
+                        job.result()
+                    self.assertEqual(path.read_text(), text)
+            path.write_text(good)
+        for folder, command in (("agent-output", fresh), ("launches", dispatch)):
+            for text in ("{", "[]", "{}", '{"issue": 5, "role": "Writer", "worktree": "/x"}'):
+                (project / folder / "bad.json").write_text(text)
+                with self.subTest(folder=folder, text=text):
+                    self.refused_cleanly("damaged", *command)
+            (project / folder / "bad.json").unlink()
+        self.assertEqual(len(self.launches()), 1)
+        self.write()
 
     def test_a_failed_enrollment_stops_the_unit(self):
         (self.launcher.parent / "ducklab-agent-output").unlink()
