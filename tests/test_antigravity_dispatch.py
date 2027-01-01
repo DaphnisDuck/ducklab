@@ -247,13 +247,13 @@ class AntigravityDispatchTest(DispatchCase):
         self.run_it("profiles", "select", "Writer", "agy-one")
         for name, turn, reason in (
                 ("malformed", "raw(b'SECRET\\n'); time.sleep(30)", "rejected: malformed record"),
-                ("elsewhere", "here = os.getcwd(); os.chdir('/'); init(model=model, cwd=here); time.sleep(30)",
+                ("elsewhere", "here = os.getcwd(); os.chdir('/'); init(id, model=model, cwd=here); time.sleep(30)",
                  "rejected: process is not in the worktree"),
-                ("model", "init(model='SECRET'); time.sleep(30)", "rejected: unexpected model"),
+                ("model", "init(id, model='SECRET'); time.sleep(30)", "rejected: unexpected model"),
                 ("silent", "time.sleep(30)", "5 seconds|no live activity in time"),
-                ("identity-only", "init(model=model); time.sleep(30)", "5 seconds|no live activity in time")):
+                ("identity-only", "init(id, model=model); time.sleep(30)", "5 seconds|no live activity in time")):
             with self.subTest(name):
-                self.turn(turn)
+                self.turn(f"id = '0123abcd-0000-4000-8000-{len(name):012}'; {turn}")  # each its own conversation
                 text = self.write(f"#{name}", ok=False)
                 self.assertRegex(text, reason)
                 self.assertNotIn("SECRET", text)
