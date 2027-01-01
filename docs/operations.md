@@ -40,10 +40,14 @@ The exception removes prompts. It approves nothing that the policy reserves for 
 ```sh
 ssh -t GUEST_ADMIN                 # owner workstation, as OWNER_ADMIN
 sudo -iu scotty                    # guest; asks for OWNER_ADMIN's password
+export XDG_RUNTIME_DIR="/run/user/$(id -u)" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$(id -u)/bus"
+systemctl --user is-system-running # running or degraded
 cd ~/coordination && codex --sandbox danger-full-access --ask-for-approval never
 ```
 
-These two settings are for the interactive `scotty` session alone, and only inside this isolated guest. Give them on the command line, not in a configuration file, and keep no saved Codex command rules in the account.
+Switching accounts with `sudo` may leave the runtime directory and user bus unset, so the `export` line names `scotty`'s own. They exist without a login because the account has linger.
+
+The two Codex settings are for the interactive `scotty` session alone, and only inside this isolated guest. Give them on the command line, not in a configuration file, and keep no saved Codex command rules in the account.
 
 **What that means.** Every command runs at once, without a sandbox or a prompt, and can use `sudo`. The session can administer the whole guest, and so can anything that manages to steer it. Keep these outside it:
 
@@ -71,10 +75,19 @@ cd / && sudo -u ROLE env -i HOME=/home/ROLE USER=ROLE LOGNAME=ROLE SHELL=/bin/ba
 - **Project code runs only as a role.** That includes builds, tests, hooks and scripts. A role can write its own files, so running one of them as `scotty` or root would hand that role the guest.
 - **Root is for system administration.** Root-owned files come from the approved commit, never from a role's home.
 
+**Transfers.** A role controls its own home and can put a symbolic link anywhere in it. So only that role's UID opens paths there, and the bytes pass through the role command's standard input and output:
+
+| Direction | `COMMAND` | After the role command |
+| --- | --- | --- |
+| To the role | `umask 077 && set -C && cat > DESTINATION` | `< SOURCE`, a file of `scotty`'s |
+| From the role | `cat SOURCE`, or `git bundle create - REF` | `> DESTINATION`, a new file in `~/coordination` |
+
+`set -C` refuses to overwrite. Scotty takes the SHA-256 of the bytes on its own side. Never use `cp`, `install`, `tar`, `chown`, `find` or Git on a role's path as `scotty` or root. The same rule and command, with `ducklab` as `ROLE`, apply to everything read from `ducklab`'s home during the migration.
+
 ### Source, review and evidence
 
 - **Canonical source and evidence.** `scotty` holds the canonical checkout of each project, its Reports and the one candidate record.
-- **Commits move as bundles,** checked as in [Bundle integrity](fresh-guest.md#bundle-integrity). `scotty` gives `writer` the base and takes back the candidate. It then gives `reviewer` the exact `SHA` and the review packet from the canonical checkout. Each brief and packet is installed in its role's home, owned by that role and private. The Reviewer never reads the Writer's home, so its source and its sessions are independent.
+- **Commits move as bundles,** checked as in [Bundle integrity](fresh-guest.md#bundle-integrity). `scotty` gives `writer` the base and takes back the candidate. It then gives `reviewer` the exact `SHA` and the review packet from the canonical checkout. Each brief and packet is [transferred](#running-work-as-a-role) into its role's home, so that role owns it, and it is private. The Reviewer never reads the Writer's home, so its source and its sessions are independent.
 - **Native views stay separate.** Each role's Build & Test records and sessions remain private in its own account, and `scotty` reads them there with the role command, for example `ducklab-project --project NAME build-log RUN_ID`. No combined view is needed: the candidate record brings them together by naming the account with every run and session ID.
 - **One checked batch for each handoff.** When a role finishes, Scotty transfers everything the next step needs at once: the bundle and the `build-log` output of each cited run, with one SHA-256 manifest. The record cites the manifest. Runs the Reviewer needs go into `evidence.md`.
 
@@ -118,6 +131,27 @@ The installed tools assume one account. These gaps are real, and this guidance d
 | Guest setup script | It sets up `ducklab` only. The new accounts need the same environment, user manager and linger, set up by hand or by a changed script. | Creating the accounts |
 | Visibility pilot | It is bound to existing Codex threads. A new `scotty` session needs the owner's authorized rebinding. | Using the pilot there |
 
+### Withholding controls
+
+A project with a [pilot binding](visibility-pilot.md#binding-ducklabpilot-bindingv1) keeps its private `withhold` list there. `report-export` and the projection treat a missing binding as an empty list and export anyway, without a warning. So the list has to be in place first: **no export, trial or reader switch for a project happens before this is done and checked.**
+
+1. **Record.** For every project, the private inventory says either `none` or the SHA-256 of its `pilot/binding.json`. A project with no entry isn't exported.
+2. **Preserve.** Transfer that file unchanged to the same place in `scotty`'s state, `~/.local/state/ducklab/projects/NAME/pilot/binding.json`, with mode `0600` in a `0700` directory. Its terms never appear in output, logs or records.
+3. **Export only through this check,** which stops when the binding is missing or changed:
+
+   ```sh
+   B=~/.local/state/ducklab/projects/NAME/pilot/binding.json
+   test "$(sha256sum < "$B" | cut -d' ' -f1)" = BINDING_SHA256 &&
+     ~/.local/bin/ducklab-agent-output --project NAME report-export --report ID --report-sha256 HEX
+   ```
+
+   For a project recorded as `none`, the first condition is `test ! -e "$B"` instead.
+4. **Prove the refusal.** In a private temporary home with a copy of the binding, an empty Git repository at `NAME` and a synthetic Report that contains one listed term, the export is refused. With the binding removed, the check in step 3 stops before the export. Take the term from the file without printing it, and remove the temporary home afterwards.
+
+**This isn't a rebinding.** The unchanged file keeps the scope that the owner already approved. Copy no snapshot, ledger or opt-in with it, and leave the pilot off in the new account. Binding a new Codex thread, or changing the list, is a separate step with the owner's [authorization](visibility-pilot.md#binding-ducklabpilot-bindingv1); every copy and the recorded digest then change together.
+
+**Withdrawals stay.** The owner's approval and withdrawal records on the workstation are kept as they are, never rebuilt from the guest. A withdrawn or withheld Report is never copied for the reader again, and its owner-side copy is removed when it is withdrawn.
+
 ### Owner-side copies
 
 The exact-report reader can keep its present command if `OWNER_ADMIN`'s home holds what that command reads:
@@ -125,8 +159,9 @@ The exact-report reader can keep its present command if `OWNER_ADMIN`'s home hol
 - the installed `~/.local/bin/ducklab-agent-output`
 - an empty Git repository at `~/NAME`, because the command requires one; no project source goes there
 - `~/.local/state/ducklab/projects/NAME/reports/ID.md`, an exact copy of the Report, owned by `OWNER_ADMIN` with mode `0400`, in directories that only that account can write
+- where the project has one, its `pilot/binding.json`, with the same owner and mode, because the reader's export runs here and applies only the list it finds here
 
-After the privacy screen, Scotty first runs `report-export` for that Report in the `scotty` account. It must succeed, because only there does it apply the project's private withhold list. Then Scotty installs the copy and compares its SHA-256 with the canonical Report. Then the owner runs `admit` as today. Only Reports meant for admission are copied. This adds no SSH login, `sudo` rule or service, and the Report in `scotty`'s account stays canonical.
+After the privacy screen, Scotty first exports that Report in the `scotty` account through the check in [Withholding controls](#withholding-controls), and stops if it is refused. Then Scotty installs the binding before the Report, and compares the SHA-256 of both with the canonical files. A missing or different binding here means removing this project's Report copies until it is restored. Then the owner runs `admit` as today. Only Reports meant for admission are copied. This adds no SSH login, `sudo` rule or service, and the Report in `scotty`'s account stays canonical.
 
 ### Migration
 
@@ -138,11 +173,11 @@ The owner's approval to deploy this account model covers the migration. Scotty w
 2. **Inventory, read-only.** In the private inventory, list:
    - for `ducklab`: each project's primary checkout and linked worktrees, with unmerged, uncommitted, ignored and stashed work; hidden state under `~/.local`, `~/.config`, `~/.claude` and `~/.codex`; Reports, Build & Test, handoffs and review packets; user units and timers; provider logins, by name only; and everything outside the guest that signs in to it
    - every other login account, and what earlier trials left behind, with its purpose and what still uses it. Removing any of it is a later owner decision.
-3. **Accounts.** At a parked point, create `scotty`, `writer` and `reviewer` with locked passwords, mode `0700` homes, no `authorized_keys`, and linger. Leave SSH's list of admitted accounts as it is. Give only `scotty` a `sudo` rule, in its own file checked with `visudo -c`. Then, in each account, set up the environment, the tools it uses from [verified artifacts](fresh-guest.md#vendor-artifacts), `~/ducklab` by [Source handover](fresh-guest.md#source-handover), the [policy and settings](../README.md#install-on-a-guest), and a fresh provider login. `scotty` also gets `~/coordination`, with mode `0700`.
+3. **Accounts.** At a parked point, create `scotty`, `writer` and `reviewer` with locked passwords, mode `0700` homes, no `authorized_keys`, and linger. Leave SSH's list of admitted accounts as it is. Give only `scotty` a `sudo` rule, in its own file checked with `visudo -c`. Then, in each account, set up the environment, the tools it uses from [verified artifacts](fresh-guest.md#vendor-artifacts), `~/ducklab` by [Source handover](fresh-guest.md#source-handover), the [policy and settings](../README.md#install-on-a-guest), and a fresh provider login. `scotty` also gets `~/coordination`, with mode `0700`. Put the [withholding controls](#withholding-controls) in place for the trial's project.
 4. **Boundary checks.** Run [these](#boundary-checks).
 5. **Trial.** Take one small real assignment from brief to approved candidate, published Report and owner pull.
-6. **Projects, one at a time.** When a project is parked, hand its `main` and any branch to be continued to `scotty` by bundle, and compare the heads. Unfinished worktrees stay in `ducklab` until they are finished or carried over by commit.
-7. **Evidence and readers.** Copy Reports and closed records to `scotty`, keeping their IDs, and compare every digest. Switch each outside reader once its prerequisite is met and one exact report returns the same digest by both routes.
+6. **Projects, one at a time.** When a project is parked, hand its `main` and any branch to be continued to `scotty` by bundle, and compare the heads. Put its withholding controls in place before its first export. Unfinished worktrees stay in `ducklab` until they are finished or carried over by commit.
+7. **Evidence and readers.** Copy Reports and closed records to `scotty`, keeping their IDs, and compare every digest. Switch each outside reader once its prerequisite is met, every project it serves has its withholding controls in both places, and one exact report returns the same digest by both routes.
 8. **Retire `ducklab`.** When nothing in the inventory depends on it: run the parking check, disable its timers and linger, remove its SSH admission and lock it. Keep its home unchanged. Deleting it is a later owner decision, after [Before removing anything](#before-removing-anything).
 
 **Rollback.** Before stage 8, stop new work in the new accounts, return any new commits to `ducklab` by bundle and any new Reports by copy with their digests compared, point a switched reader back, and remove `scotty`'s `sudo` rule. After stage 8, first unlock `ducklab` and restore its SSH admission, linger and timers. Keep the new homes, since they hold original sessions.
@@ -151,11 +186,13 @@ The owner's approval to deploy this account model covers the migration. Scotty w
 
 Check only the boundaries that changed, with harmless commands. Earlier evidence stands where the change doesn't touch it, so this needs no Antigravity rerun and no general operating system tests.
 
-1. **Administration.** From a `scotty` Codex session started as in [Sign-in](#sign-in), `sudo id -u` prints `0` without a prompt. The account has no saved Codex command rule, and its configuration doesn't set the sandbox or approval mode.
+1. **Administration.** From a `scotty` Codex session started as in [Sign-in](#sign-in), `sudo id -u` prints `0` without a prompt. The account has no saved Codex command rule, and its configuration doesn't set the sandbox or approval mode. In the same session, `systemctl --user is-system-running` answers and `busctl --user list` succeeds, both for `scotty`'s own user manager.
 2. **Roles.** As `writer` and as `reviewer`, `sudo -n true` fails, `id` shows no administrative group, and the homes of every other account are unreadable.
 3. **Entry.** SSH refuses `scotty`, `writer` and `reviewer`. The owner's existing routes still work.
 4. **Role command.** For each role, `COMMAND` sets and prints a variable, finds `ducklab-project`, reaches `systemctl --user`, prints the role for `id -un`, and ends with `exit 7`. The status is 7.
 5. **Evidence.** One logged run and one enrolled session in each role account can be read by `scotty` and not by the other role.
+6. **Transfers.** A file goes to each role and back with the same SHA-256. When the role replaces its file with a symbolic link to a private file of `scotty`'s, the transfer back fails.
+7. **Withholding.** The refusal in [Withholding controls](#withholding-controls) is proved for each project before its first export.
 
 ## VM lifecycle
 
