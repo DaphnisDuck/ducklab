@@ -47,7 +47,7 @@ The window ends at 05:00 for the timer and for a [run by hand](#use) alike: no s
 - **Recovery hold**, `hold.json` beside it. It is written before the first change and removed only when the guest [verifies](#recovery). It survives a crash or a restart, and no managed launch starts while it exists.
 - **Lease**, `/var/lib/ducklab-lease` on the workstation. Backups share it, maintenance holds it alone, and whichever comes second does not start. Each holder leaves a marker until it has ended properly, so a killed backup keeps maintenance out, and an unverified guest keeps guest backups out.
 
-An agent started without `guard` is still noticed as a running agent session. But nothing keeps it from starting in the middle of a run, so use `guard`.
+An agent started without `guard` in the `ducklab` account is still noticed as a running agent session. But nothing keeps it from starting in the middle of a run, so use `guard`. A session in another account isn't noticed at all: see Scotty's [sign-in](operations.md#sign-in).
 
 ## Recovery image
 

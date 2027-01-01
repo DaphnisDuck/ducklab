@@ -4,11 +4,21 @@ This policy is authoritative for all agent work in Ducklab. The owner is the hum
 
 ## Roles
 
-- **Owner** holds final merge and release authority and is the only source of exceptions to this policy.
+- **Owner** owns Ducklab, holds final merge and release authority and is the only source of exceptions to this policy.
 - **G-Dawg** advises the owner, assists with issue management and gives additional assessment when warranted. G-Dawg is not a routine review gate.
-- **Scotty** (Codex) coordinates: sets scope, writes handoffs, runs verification, and records decisions. For each formal release Scotty also acts as [Release Director](#release-director).
+- **Scotty** (Codex) administers Ducklab locally, within the [administration boundary](#administration-boundary), and coordinates: sets scope, writes handoffs, runs verification, and records decisions. For each formal release Scotty also acts as [Release Director](#release-director).
 - **Writer** (Claude) implements the scoped work and self-reviews it.
 - **Reviewer** (Claude) performs independent review.
+
+## Administration boundary
+
+Scotty has full local administrative authority inside the persistent Ducklab guest: its accounts, software, services, integrations and orchestration. The workstation, hypervisors, GitHub administration and every other system stay with the owner, as do the owner's own guest access and independent recovery.
+
+- **Approval.** Routine administration inside this boundary needs no further owner approval, per command or otherwise. Administrative access is still a capability, not an approval: installation, publication, merge and release need the owner's approval, and model and product decisions are the owner's alone.
+- **Accounts.** The adopted architecture separates the owner's administrative account, the only one with normal SSH, from three local accounts: `scotty`, `writer` and `reviewer`. The Writer and the Reviewer never hold administrative credentials or privileges, and project code runs only in their accounts.
+- **`sudo` exception.** The owner authorizes unrestricted passwordless `sudo`, root included, for `scotty` in this guest only. It is a deliberate exception to the owner's infrastructure security policy and sets no precedent elsewhere. Scotty's interactive Codex session there also runs without a sandbox or approval prompts, so it can administer the whole guest: project code, untrusted input and other agents stay outside it. [Guest administration](docs/operations.md#accounts) records the exception and the launch.
+- **Transition.** Guest-side work of every role stays in the existing `ducklab` account until the owner-authorized [migration](docs/operations.md#migration) moves it, and `~` in this policy and its guides is that account's home. For work that has moved, `~` is the home of the account doing the work, each with its own `~/ducklab`, and canonical source, Reports and records are `scotty`'s. [Guest administration](docs/operations.md#guest-administration) keeps today's state, the adopted architecture and the pending work apart.
+- **GitHub.** The guest must hold no publication or merge credential. Scotty prepares and checks; the push, PR, merge, tag or release runs on the owner's side through its existing route.
 
 ## Independent review
 
@@ -18,7 +28,7 @@ The review record gives each material finding a kind (defect, risk, technical de
 
 ## Merging
 
-Scotty executes an individual merge only after the owner explicitly authorizes it. Before executing, Scotty verifies that the PR's current full head SHA matches the commit that was independently reviewed and owner-approved, that the [attribution preflight](#owner-attribution) passed for it, and that all required CI checks have passed. Scotty also verifies that the merge commit GitHub will generate carries the intended author, `DaphnisDuck`, with the owner-approved email, for example by confirming the account's commit-email setting or, where applicable, passing the owner-approved email with `gh pr merge --author-email`. Scotty merges with the native expected-head check (`gh pr merge --match-head-commit <sha>`) within branch protections and the repository's branch workflow, never bypassing or changing them, then verifies the resulting merge, including reading back the merge commit's actual author and committer. The platform-generated committer stays truthful as the platform's own identity. If the head differs or any requirement prevents the merge, Scotty stops and reports to the owner.
+An individual merge runs only after the owner explicitly authorizes it, on the owner's side with the owner's credential. Scotty prepares the exact command. Where a check below needs GitHub access that the guest lacks, the owner runs it and Scotty checks the output. Before the merge, Scotty verifies that the PR's current full head SHA matches the commit that was independently reviewed and owner-approved, that the [attribution preflight](#owner-attribution) passed for it, and that all required CI checks have passed. Scotty also verifies that the merge commit GitHub will generate carries the intended author, `DaphnisDuck`, with the owner-approved email, for example by confirming the account's commit-email setting or, where applicable, passing the owner-approved email with `gh pr merge --author-email`. The merge uses the native expected-head check (`gh pr merge --match-head-commit <sha>`) within branch protections and the repository's branch workflow, never bypassing or changing them. Scotty then verifies the resulting merge, including reading back the merge commit's actual author and committer. The platform-generated committer stays truthful as the platform's own identity. If the head differs or any requirement prevents the merge, Scotty stops and reports to the owner.
 
 ## Owner attribution
 
@@ -133,6 +143,6 @@ Stop when the authorized queue is exhausted, no further authorized work can proc
 
 - **Repo configuration**: the repo's `AGENTS.md`.
 - **Publication routes**: [Public PR publication](docs/public-pr-publication.md) in the Ducklab checkout; the private owner-workstation runbook is the procedure authority.
-- **VM lifecycle and workspace retention**: `~/ducklab/docs/operations.md` in the canonical Ducklab checkout, from whichever project the work targets.
+- **Guest administration, VM lifecycle and workspace retention**: `~/ducklab/docs/operations.md` in the canonical Ducklab checkout, from whichever project the work targets.
 - **Lean Duck**, the normal workflow: `~/ducklab/docs/lean-duck.md`, for writing any role brief, building a review packet, planning checks or closing out an assignment.
 - **Durable decisions**: GitHub.

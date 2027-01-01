@@ -69,7 +69,7 @@ Point to single records, never to a collection: `$HANDOFFS`, `record.md`, the Bu
 
 The packet is ready when `ls -A "$PACKET"` shows those three files and you have read each one for excluded material.
 
-This prevents accidental discovery. Every role runs as the same trusted Unix user and could still open other files. A Reviewer who meets excluded material says so and stops. Scotty records the contamination, excludes the round, and starts a fresh Reviewer with a corrected packet.
+This prevents accidental discovery. Until the [account migration](operations.md#migration), Writers and Reviewers run as the same trusted Unix user and could still open other files. A Reviewer who meets excluded material says so and stops. Scotty records the contamination, excludes the round, and starts a fresh Reviewer with a corrected packet.
 
 ```markdown
 Assignment: NAME, owner approval REFERENCE.
