@@ -1,0 +1,246 @@
+#!/usr/bin/env python3
+"""Run one single-turn Antigravity print-mode process and turn its stream into normalized, redacted activity.
+
+Exercised by synthetic replay only; `ducklab-project dispatch` refuses the provider. docs/role-profiles.md
+"""
+
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import select
+import signal
+import subprocess
+import sys
+import time
+
+BIND_SECONDS = 60  # the most a process may take to show its identity and first activity
+SETTLE_SECONDS = 5  # how long an ending process may keep its output open, and how long it has to stop
+RECORD_LIMIT = 16 * 1024 * 1024
+UUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
+STEPS = ("user_input", "agent_response")  # other types are shown as "other": their names are provider text
+
+
+class Rejected(Exception):
+    """The stream can't be trusted. The message never quotes what the provider wrote."""
+
+
+def unique(pairs):
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("repeated key")
+    return fields
+
+
+class AntigravityStream:
+    """The provider's records, checked in order and reduced to normalized activity. Knows nothing of processes."""
+
+    def __init__(self, worktree, model, effort):
+        self.worktree, self.model, self.effort = worktree, model, effort
+        self.session = self.outcome = None
+        self.steps = {}
+
+    def feed(self, line):
+        """The normalized record for one complete line."""
+        try:
+            record = json.loads(line, object_pairs_hook=unique)
+            event = record["event"]
+            body = record[event]
+            if not isinstance(body, dict):
+                raise TypeError
+        except (ValueError, KeyError, TypeError, RecursionError):
+            raise Rejected("malformed record") from None
+        if self.outcome:
+            raise Rejected("record after the result")
+        if event not in ("init", "step_update", "result"):
+            raise Rejected("unknown event")
+        if (event == "init") != (self.session is None):
+            raise Rejected("repeated init" if self.session else "first record is not init")
+        home = record if event == "init" else body
+        claimed = [place["conversation_id"] for place in (record, body) if "conversation_id" in place]
+        if "conversation_id" not in home or not all(isinstance(value, str) and UUID.fullmatch(value) for value in claimed):
+            raise Rejected("missing or invalid conversation ID")
+        if set(claimed) != {self.session or claimed[0]}:
+            raise Rejected("conflicting conversation IDs")
+        return getattr(self, event)(body, claimed[0])
+
+    def init(self, body, session):
+        if body.get("model") != self.model:
+            raise Rejected("unexpected model")
+        if body.get("cwd") != self.worktree:
+            raise Rejected("reported directory is not the worktree")
+        self.session = session
+        return dict(kind="session", provider="antigravity", session=session,
+                    model=dict(requested=self.model, observed=self.model),
+                    effort=dict(requested=self.effort, observed=None))  # the stream doesn't report one
+
+    def step_update(self, body, _):
+        index, state, step = body.get("step_index"), body.get("state"), body.get("step_type")
+        if type(index) is not int or index < 0 or state not in ("ACTIVE", "DONE") or not isinstance(step, str):
+            raise Rejected("malformed step")
+        if index in self.steps and self.steps[index] != (step, "ACTIVE"):
+            raise Rejected("repeated step")
+        self.steps[index] = step, state
+        text = body.get("text_delta")
+        return dict(kind="activity", step=step if step in STEPS else "other", index=index, state=state.lower(),
+                    characters=len(text) if isinstance(text, str) else 0)
+
+    def result(self, body, _):
+        status = body.get("status")
+        if status not in ("SUCCESS", "ERROR"):
+            raise Rejected("malformed result")
+        if not self.steps or status == "SUCCESS" and (
+                ("agent_response", "DONE") not in self.steps.values()
+                or any(state == "ACTIVE" for _, state in self.steps.values())):
+            raise Rejected("premature result")
+        self.outcome = "completed" if status == "SUCCESS" else \
+            "interrupted" if body.get("finished_reason") == "interrupted" else "failed"
+        return dict(kind="result", outcome=self.outcome)
+
+
+def emit(record):
+    data = json.dumps(dict(at=time.time(), **record)).encode() + b"\n"
+    if os.write(1, data) != len(data):
+        raise OSError("activity could not be recorded")
+
+
+class Workload:
+    """The launched process and its group. It inherits the guard's lock, so that outlives even this observer."""
+
+    def __init__(self, command, worktree):
+        self.worktree = worktree
+        self.child = subprocess.Popen(command, cwd=worktree, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                      start_new_session=True, close_fds=False)
+        self.output = self.child.stdout.fileno()
+        self.pipe = f"pipe:[{os.fstat(self.output).st_ino}]"
+
+    def require_live(self):
+        """The launched process itself runs in the worktree and holds this pipe, whichever descriptor it is on."""
+        proc = Path(f"/proc/{self.child.pid}")
+        try:
+            directory = os.readlink(proc / "cwd")
+            held = {os.readlink(path) for path in (proc / "fd").iterdir()}
+        except OSError:  # it ended, or a descriptor closed meanwhile; neither proves anything
+            raise Rejected("process could not be identified while live") from None
+        if directory != self.worktree:
+            raise Rejected("process is not in the worktree")
+        if self.pipe not in held:
+            raise Rejected("process does not hold its own output")
+
+    def members(self):
+        """Whether anything in the process group still runs."""
+        for path in Path("/proc").glob("[0-9]*/stat"):
+            try:
+                state, _, group = path.read_text(errors="replace").rpartition(")")[2].split()[:3]
+            except (OSError, ValueError):
+                continue
+            if int(group) == self.child.pid and state not in "ZX":
+                return True
+        return False
+
+    def finish(self):
+        """Stop whatever still runs, then return the exit status. Unreaped until here, so the group ID stays ours."""
+        for number in (signal.SIGTERM, signal.SIGKILL):
+            deadline = time.monotonic() + SETTLE_SECONDS
+            if self.members():
+                os.killpg(self.child.pid, number)
+            while self.members() and time.monotonic() < deadline:
+                time.sleep(0.02)
+        return self.child.wait()
+
+
+def follow(workload, stream, seconds, wake):
+    """Emit activity until the process and its output have both ended; True if a stopping signal came first."""
+    ended = os.pidfd_open(workload.child.pid)
+    poller = select.poll()
+    for descriptor in (workload.output, ended, wake):
+        poller.register(descriptor, select.POLLIN)
+    pending, bound, open_ends = bytearray(), False, {workload.output, ended}
+    deadline = time.monotonic() + seconds
+    while open_ends:
+        wait = None if deadline is None else max(0, deadline - time.monotonic()) * 1000
+        events = {descriptor for descriptor, _ in poller.poll(wait)}
+        if wake in events:
+            return True
+        if workload.output in events:
+            data = os.read(workload.output, 65536)
+            searched = len(pending)
+            pending += data
+            while (end := pending.find(b"\n", searched)) >= 0:
+                record = stream.feed(bytes(pending[:end]))
+                del pending[:end + 1]
+                searched = 0
+                if not bound:
+                    workload.require_live()
+                emit(record)
+                if not bound and record["kind"] == "activity":
+                    bound, deadline = True, None
+                    emit(dict(kind="bound", session=stream.session))
+            if len(pending) > RECORD_LIMIT:
+                raise Rejected("record too long")
+            if not data:
+                if pending:
+                    raise Rejected("truncated record")
+                open_ends.discard(workload.output)
+                poller.unregister(workload.output)
+        if ended in events:
+            open_ends.discard(ended)
+            poller.unregister(ended)
+        if bound and deadline is None and (stream.outcome or len(open_ends) < 2):
+            deadline = time.monotonic() + SETTLE_SECONDS
+        if open_ends and deadline is not None and time.monotonic() >= deadline:
+            raise Rejected("process did not end with its output" if bound else "no live activity in time")
+    return False
+
+
+def observe(command, worktree, model, effort, seconds):
+    received = []
+    wake, writer = os.pipe2(os.O_CLOEXEC | os.O_NONBLOCK)
+    signal.set_wakeup_fd(writer, warn_on_full_buffer=False)
+    for number in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
+        signal.signal(number, lambda number, _: received.append(number))
+    stream, reason = AntigravityStream(worktree, model, effort), None
+    try:
+        workload = Workload(command, worktree)
+    except OSError:
+        emit(dict(kind="ended", outcome="rejected", reason="process could not start", exit=None))
+        return 1
+    try:
+        outcome = "interrupted" if follow(workload, stream, seconds, wake) else None
+    except Rejected as error:
+        outcome, reason = "rejected", str(error)
+    except OSError:
+        outcome, reason = "rejected", "activity could not be recorded"
+    finally:
+        status = workload.finish()
+    if outcome is None:
+        outcome = stream.outcome or "rejected"
+        if stream.outcome is None:
+            reason = "ended without a result"
+        elif outcome == "completed" and status != 0:
+            outcome, reason = "rejected", "exit status contradicts the result"
+    try:
+        emit(dict(kind="ended", outcome=outcome, reason=reason, exit=status))
+    except OSError:
+        return 1
+    return 128 + received[0] if outcome == "interrupted" and received else int(outcome != "completed")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--worktree", required=True)
+    parser.add_argument("--model", required=True)
+    parser.add_argument("--effort", required=True)
+    parser.add_argument("--bind-seconds", type=float, default=BIND_SECONDS)
+    parser.add_argument("command", nargs="+", help="after --")
+    args = parser.parse_args()
+    if os.path.realpath(args.worktree) != args.worktree or not os.path.isdir(args.worktree):
+        parser.error("--worktree must be the absolute, resolved path of a directory")
+    if not 0 < args.bind_seconds <= BIND_SECONDS:
+        parser.error(f"--bind-seconds must be at most {BIND_SECONDS}")
+    return observe(args.command, args.worktree, args.model, args.effort, args.bind_seconds)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

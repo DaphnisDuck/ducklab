@@ -49,7 +49,8 @@ class LaunchInterlockTest(unittest.TestCase):
         claude = self.fixture.home / ".local/bin/claude"
         claude.write_text('#!/bin/sh\ntouch "$PROBE"\n')
         claude.chmod(0o755)
-        launches = (*((*launch, str(self.fixture.probe)) for launch in self.LAUNCHES), ("agent-view",), ())
+        launches = (*((*launch, str(self.fixture.probe)) for launch in self.LAUNCHES), ("agent-view",), (),
+                    ("dispatch", "#1", "Writer", str(self.fixture.worktree), str(claude)))
         with (self.shared / "launch.lock").open() as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             for launch in launches:

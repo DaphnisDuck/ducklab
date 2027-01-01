@@ -12,6 +12,8 @@ Ducklab is an experimental setup for owner-directed software work with Claude an
 
 [`docs/fresh-guest.md`](docs/fresh-guest.md) brings up a fresh, isolated Debian 13 guest from a verified clean image. Its [Compliance checklist](docs/fresh-guest.md#compliance-checklist) lists the preflight, during-execution and closeout checks for every assignment, including [Night Duck](docs/fresh-guest.md#night-duck).
 
+[`docs/role-profiles.md`](docs/role-profiles.md) describes how the owner chooses the provider, model and effort for the Writer and the Reviewer, and the detached launch that uses them.
+
 [`docs/operations.md`](docs/operations.md) covers running VMs, cleaning up workspaces across hosts, and [Guest housekeeping](docs/operations.md#guest-housekeeping): the health report, the parking check, worktree and cache maintenance, and health mail. Read it before you provision, start, back up, restore or retire a guest, and before you clean up at the end of an assignment or a release.
 
 [`docs/scheduled-maintenance.md`](docs/scheduled-maintenance.md) covers the nightly guest updates: what runs when, how the owner installs, pauses and removes them, and how to recover a held guest.
@@ -75,6 +77,7 @@ When a landed change touches both `engineering.md` and `bin/ducklab-project`, in
 
    ```sh
    install -m 0755 bin/ducklab-project ~/.local/bin/
+   install -m 0644 bin/ducklab-role-profiles.json ~/.local/bin/
    cmp bin/ducklab-project ~/.local/bin/ducklab-project
    ```
 
@@ -124,7 +127,7 @@ Keep `--strict-mcp-config` and the existing proxy and default permission setting
 
 ## Tests
 
-`python3 -m unittest discover -s tests` exercises `bin/ducklab-agent-output` against synthetic transcripts in a throwaway `HOME`; it never reads real transcripts or touches live panes. The same command runs `tests/test_project_log.py`, which covers `ducklab-project log` in throwaway Git checkouts; [`docs/build-and-test.md`](docs/build-and-test.md) describes where logged commands run and their options. `tests/test_visibility_pilot.py` covers the visibility pilot with synthetic bindings, snapshots and stores. `tests/test_health.py` covers `ducklab-health` against a synthetic `/proc`, `tests/test_maintain.py` covers `ducklab-maintain` with fake `go` and `du` and real Git worktrees, `tests/test_health_mail.py` covers `ducklab-health-mail` with a fake `ssh` and a fake mail relay, `tests/test_guest_maintenance.py`, `test_maintenance_host.py`, `test_maintenance_check.py`, `test_backup_lease.py`, `test_launch_interlock.py`, `test_tools.py` and `test_maintenance_install.py` cover scheduled maintenance against a simulated guest, `tests/test_project_lifecycle.py` the Claude defaults and leftover processes, and `tests/test_agent_output_polling.py` what each live-view poll opens.
+`python3 -m unittest discover -s tests` exercises `bin/ducklab-agent-output` against synthetic transcripts in a throwaway `HOME`; it never reads real transcripts or touches live panes. The same command runs `tests/test_project_log.py`, which covers `ducklab-project log` in throwaway Git checkouts; [`docs/build-and-test.md`](docs/build-and-test.md) describes where logged commands run and their options. `tests/test_visibility_pilot.py` covers the visibility pilot with synthetic bindings, snapshots and stores. `tests/test_health.py` covers `ducklab-health` against a synthetic `/proc`, `tests/test_maintain.py` covers `ducklab-maintain` with fake `go` and `du` and real Git worktrees, `tests/test_health_mail.py` covers `ducklab-health-mail` with a fake `ssh` and a fake mail relay, `tests/test_guest_maintenance.py`, `test_maintenance_host.py`, `test_maintenance_check.py`, `test_backup_lease.py`, `test_launch_interlock.py`, `test_tools.py` and `test_maintenance_install.py` cover scheduled maintenance against a simulated guest, `tests/test_project_lifecycle.py` the Claude defaults and leftover processes, `tests/test_agent_output_polling.py` what each live-view poll opens, `tests/test_role_profiles.py` role profiles and the detached launch with a fake `systemd-run`, `systemctl` and `claude`, and `tests/test_antigravity_stream.py` the Antigravity stream observer by synthetic replay.
 
 ## License
 

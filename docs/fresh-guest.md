@@ -293,7 +293,7 @@ Optional, for the interactive project views:
 
 - **Herdr.** `herdr` in `~/.local/bin`, then `herdr integration install claude` and `herdr integration install codex`.
 - **Glow.** `glow` in `~/.local/bin` renders reports and agent messages; without it, or without the agent-output style `~/.local/share/ducklab/agent-output-glow.json` (not in this repository), output stays plain.
-- **Project viewers.** `install -m 0755 bin/ducklab-project bin/ducklab-agent-output bin/ducklab-health bin/ducklab-maintain ~/.local/bin/`. They need `python3`, `tzdata` and `git`; the launcher views also need Herdr, and each project must be a primary checkout at `~/NAME`.
+- **Project viewers.** `install -m 0755 bin/ducklab-project bin/ducklab-agent-output bin/ducklab-health bin/ducklab-maintain ~/.local/bin/`, then the launcher's [role profile](role-profiles.md) catalog: `install -m 0644 bin/ducklab-role-profiles.json ~/.local/bin/`. They need `python3`, `tzdata` and `git`; the launcher views also need Herdr, and each project must be a primary checkout at `~/NAME`.
 - **Health timer.** An hourly read-only report in the user journal ([Guest housekeeping](operations.md#guest-housekeeping)), after the project viewers:
 
   ```sh
@@ -355,6 +355,8 @@ Record each result on the tracking issue.
 - `cmp ~/ducklab/engineering.md ~/.claude/CLAUDE.md` and `cmp ~/ducklab/engineering.md ~/.codex/AGENTS.md` print nothing; `claude auth status` and `codex login status` report signed in.
 
 **Workflow**, as `ducklab`, on a real assignment. Paths are absolute. Handoffs live in `HANDOFFS=$HOME/handoffs/ISSUE`, outside every worktree; the Writer works in `WRITER_WT` and the Reviewer in `REVIEW_WT`, both worktrees of `~/ducklab`.
+
+Once the [role profiles](role-profiles.md) launcher is installed, `ducklab-project dispatch` replaces the `systemd-run` command in steps 1 and 3 and performs [Live enrollment](#live-enrollment), on the owner's selected profile. At the baseline profile, its Claude command and flags are exactly the ones below.
 
 Both roles run as detached user services with the same Claude command:
 
