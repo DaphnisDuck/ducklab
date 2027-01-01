@@ -41,13 +41,13 @@ This replaces the hand-typed `systemd-run` and enrollment steps of the [Workflow
 3. Starts `ducklab-writer-ISSUE` or `ducklab-reviewer-ISSUE` under the [maintenance guard](scheduled-maintenance.md).
 4. Waits up to 60 seconds for exactly one new native session whose recorded directory is that worktree, while the unit's own process still runs there, and enrolls it. If that fails, or you cancel it, it stops the unit and reports why. The journal and transcript stay.
 
-It stops only a unit whose description carries its own launch ID, never another one with the same name. The launch record says what is known:
+It enrolls or stops only a unit whose description carries its own launch ID, never another one with the same name. The launch record says what is known:
 
 | State | Meaning |
 | --- | --- |
 | `enrolled` | running and enrolled |
 | `stopped` | started, then stopped by this command |
-| `ended` | started, and already gone when checked |
+| `ended` | started, and already gone when checked, even if another launch now has the name |
 | `not started` | `systemd-run` refused it |
 | `stop failed`, `unknown` | it may be running unenrolled: compare `systemctl --user show -p Description UNIT` with the message, and stop it by hand |
 | `starting` | the command is still waiting, or was killed outright: check as for `unknown` |
@@ -70,7 +70,7 @@ A provider becomes dispatchable with a small adapter in `bin/ducklab-project` (`
 - **Refusal.** A malformed, truncated, repeated, conflicting or premature record ends the run as `rejected`, and so do an unexpected model, an unknown event and an exit status that contradicts the result.
 - **Redaction.** Output holds IDs, the requested and observed model, step numbers and states, character counts and fixed reasons. It never holds prompts, paths, text, tool names or error messages. The process's standard error is discarded.
 - **Effort.** The stream reports none, so `observed` is always null.
-- **Guard.** The process inherits the guard's lock. Cancellation, rejection or a lost reader stops its whole process group before the observer exits. A stalled reader delays neither cancellation nor the 60-second limit; the observer waits 5 seconds to write its `ended` line, then exits without it, with a failure status. If the observer itself is killed, the lock lasts as long as the process.
+- **Guard.** The process inherits the guard's lock. Cancellation, rejection or a lost reader stops its whole process group before the observer exits. A stalled reader delays neither cancellation nor the 60-second limit. At any other time, a record that can't be written for 30 seconds ends the run as `rejected`, even if the process had finished. The observer waits 5 more seconds to write its `ended` line, then exits without it, with a failure status. If the observer itself is killed, the lock lasts as long as the process.
 
 ## Installing and rolling back
 
@@ -81,6 +81,7 @@ To undo a choice, use `profiles restore`. To undo the feature, put the earlier l
 ## Limits
 
 - Only the Claude baseline has run on a guest. No live dispatch has been run from this code; its tests use a fake `systemd-run`, `systemctl` and `claude`.
+- A failed unit may keep its name in systemd, so that a retry of the same role and assignment is refused. This hasn't been verified. The refusal is safe: it's recorded as `not started`, and the earlier unit is left alone. Dispatch never resets a failed unit; clearing it is a separate decision.
 - For a model or effort other than the launcher's Claude defaults, subagent settings also go into `--settings`, to outrank the guest's user settings. That precedence hasn't been checked live. Check a subagent's recorded model at the first such launch.
 - Dispatch doesn't compare the model that Claude reports with the one chosen. The transcript records it (`message.model`).
 - The guest's user settings and `ducklab-maintenance-check` still expect the baseline model.

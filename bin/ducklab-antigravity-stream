@@ -18,6 +18,7 @@ import time
 
 BIND_SECONDS = 60  # the most a process may take to show its identity and first activity
 SETTLE_SECONDS = 5  # how long an ending process may keep its output open, and how long it has to stop
+OUTPUT_SECONDS = 30  # how long a stalled reader may hold up one record, and so the guard
 RECORD_LIMIT = 16 * 1024 * 1024
 UUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 STEPS = ("user_input", "agent_response")  # other types are shown as "other": their names are provider text
@@ -105,7 +106,7 @@ class AntigravityStream:
 
 
 def emit(record, wake=None, deadline=None):
-    """Write RECORD once the reader has room, so a stalled reader can block neither WAKE nor DEADLINE.
+    """Write RECORD once the reader has room: by DEADLINE, or else within OUTPUT_SECONDS, unless WAKE comes first.
 
     A pipe or socket reported writable takes a record this short without blocking.
     """
@@ -114,7 +115,8 @@ def emit(record, wake=None, deadline=None):
     poller.register(1, select.POLLOUT)
     if wake is not None:
         poller.register(wake, select.POLLIN)
-    events = dict(poller.poll(None if deadline is None else max(0, deadline - time.monotonic()) * 1000))
+    wait = OUTPUT_SECONDS if deadline is None else max(0, deadline - time.monotonic())
+    events = dict(poller.poll(wait * 1000))
     if wake in events:
         raise Cancelled
     if not events or len(data) > select.PIPE_BUF or os.write(1, data) != len(data):

@@ -48,7 +48,8 @@ child = subprocess.Popen(args, cwd=options["--working-directory"][0], env=env, s
                          stdout=open(units / (unit + ".journal"), "w"), stderr=subprocess.STDOUT, start_new_session=True)
 with (units / "started").open("a") as file:
     file.write(f"{child.pid}\n")
-(units / (unit + ".description")).write_text(options.get("--description", [unit])[0])
+other = units / "replaced-by"  # by the time anyone looks, another launch has the name and the directory
+(units / (unit + ".description")).write_text(other.read_text() if other.exists() else options["--description"][0])
 (units / (unit + ".pid")).write_text(str(child.pid))
 pause()
 '''
@@ -339,6 +340,14 @@ class RoleProfilesTest(unittest.TestCase):
                 self.assertFalse((self.units / "stopped").exists())
                 self.assertIn(state, [item["state"] for item in self.records()])
                 self.assertEqual("may be running" in out, state == "unknown")
+
+    def test_a_replacement_unit_with_the_same_name_and_directory_is_neither_enrolled_nor_stopped(self):
+        (self.units / "replaced-by").write_text("Ducklab Writer #1 launch 0123456789ab")
+        self.assertIn("another launch", self.write(ok=False))
+        self.assertTrue(self.running())
+        self.assertFalse((self.units / "stopped").exists())
+        self.assertEqual(self.run_it("agent-output", "list"), "")
+        self.assertEqual([item["state"] for item in self.records()], ["ended"])
 
     def test_a_unit_that_cannot_be_checked_is_recorded_as_unknown(self):
         (self.units / "no-answer").touch()

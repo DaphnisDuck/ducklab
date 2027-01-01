@@ -1012,8 +1012,8 @@ def stop_own_unit(unit, description, answered):
     return "unknown" if answered is None else "not started" if answered else "ended"
 
 
-def live_session(provider, unit, worktree, known, cancellation):
-    """The one new native session in WORKTREE, while UNIT's own process still runs there."""
+def live_session(provider, unit, description, worktree, known, cancellation):
+    """The one new native session in WORKTREE, while this launch's own UNIT, known by DESCRIPTION, still runs there."""
     deadline = time.monotonic() + ENROLL_SECONDS
     while time.monotonic() < deadline:
         cancellation.check()
@@ -1023,6 +1023,8 @@ def live_session(provider, unit, worktree, known, cancellation):
         state = unit_state(unit)
         if state["ActiveState"] not in ("active", "activating"):
             raise ValueError(f"{unit} ended before its session could be enrolled; see journalctl --user -u {unit}")
+        if state.get("Description") != description:
+            raise ValueError(f"{unit} now belongs to another launch, which was left alone; nothing was enrolled")
         if found:
             with suppress(OSError):  # it is just ending; the next look says so
                 if os.readlink(f"/proc/{int(state['MainPID'])}/cwd") == str(worktree):
@@ -1057,7 +1059,7 @@ def dispatch(issue, role, worktree, brief):
         cancellation.check()
         if answered:
             raise subprocess.CalledProcessError(answered, "systemd-run")
-        session = live_session(provider, unit, worktree, known, cancellation)
+        session = live_session(provider, unit, description, worktree, known, cancellation)
         subprocess.run([str(Path(LAUNCHER).with_name("ducklab-agent-output")), "--project", PROJECT,
                         "enroll", issue, role, session], check=True)
         cancellation.check()

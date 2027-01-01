@@ -220,12 +220,15 @@ class GuardLifetimeTest(unittest.TestCase):
         self.launcher = self.fixture.root / "ducklab-project"
         self.launcher.write_text(LAUNCHER.read_text().replace('"/var/lib/ducklab-maintenance"', f'"{shared}"'))
         self.launcher.chmod(0o755)
+        self.observer = self.fixture.root / "observer"
+        self.observer.write_text(OBSERVER.read_text().replace("OUTPUT_SECONDS = 30", "OUTPUT_SECONDS = 1"))
+        self.observer.chmod(0o755)
 
-    def start(self, body):
+    def start(self, body, observer=OBSERVER):
         script = self.fixture.root / "replay.py"
         script.write_text(PRELUDE + "open(os.environ['PROBE'], 'w').write(str(os.getpid()))\n" + body)
         process = subprocess.Popen(
-            [str(self.launcher), "--project", PROJECT, "guard", "--", str(OBSERVER), "--worktree",
+            [str(self.launcher), "--project", PROJECT, "guard", "--", str(observer), "--worktree",
              str(self.fixture.worktree), "--model", MODEL, "--effort", "medium", "--", sys.executable, "-B", str(script)],
             cwd=self.fixture.repo, env=self.fixture.env, stdout=subprocess.PIPE, text=True)
         self.addCleanup(lambda: (process.poll() is None and process.kill(), process.wait(), process.stdout.close()))
@@ -269,6 +272,29 @@ class GuardLifetimeTest(unittest.TestCase):
         self.assertEqual(process.wait(timeout=12), 128 + signal.SIGTERM)
         self.assertFalse(Path(f"/proc/{workload}").exists())
         self.assertTrue(self.free())
+
+    def test_a_reader_stalled_after_binding_cannot_keep_the_guard(self):
+        steps = "init(); step(0, 'DONE', 'user_input')\nfor _ in range(200): step(1, 'ACTIVE', text_delta='x')\n"
+        for name, body in (("workload ended", "step(1, 'DONE'); result(); time.sleep(0.3)"),
+                           ("workload running", "time.sleep(20)")):
+            for resumed in (False, True):
+                with self.subTest(name, resumed=resumed):
+                    self.fixture.probe.unlink(missing_ok=True)
+                    process = self.start(steps + body, self.observer)
+                    fcntl.fcntl(process.stdout, fcntl.F_SETPIPE_SZ, 8192)  # one page would stall it before binding
+                    if resumed:  # once the stall has been given up, but before the observer stops waiting to say so
+                        time.sleep(3)
+                    else:
+                        self.assertEqual(process.wait(timeout=10), 1)
+                    records = [json.loads(line) for line in process.stdout]
+                    self.assertIn("bound", [record["kind"] for record in records])
+                    if resumed:
+                        ended = records[-1]
+                        self.assertEqual((ended["kind"], ended["outcome"], ended["reason"]),
+                                         ("ended", "rejected", "activity could not be recorded"))
+                    self.assertEqual(process.wait(timeout=10), 1)
+                    self.assertFalse(Path(f"/proc/{self.fixture.probe.read_text()}").exists())
+                    self.assertTrue(self.free())
 
     def test_a_rejected_workload_is_gone_before_the_guard_is_released(self):
         process = self.start("raw(b'SECRET\\n'); time.sleep(30)")
