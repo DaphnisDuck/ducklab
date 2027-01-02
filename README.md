@@ -4,7 +4,7 @@ Ducklab is an experimental setup for owner-directed software work with Claude an
 
 [`engineering.md`](engineering.md) is the authoritative Ducklab engineering policy.
 
-[`docs/public-pr-publication.md`](docs/public-pr-publication.md) describes how public-project PRs are authorized for publication.
+[`docs/public-pr-publication.md`](docs/public-pr-publication.md) covers every push, PR, merge and release: the routes, the publication request that Scotty prepares and G-Dawg runs on the owner's decision, the checks, and what is still to be deployed.
 
 [`docs/attribution-preflight.md`](docs/attribution-preflight.md) lists the identity and privacy checks to run before anything leaves the host.
 

@@ -11,6 +11,7 @@ Keep one record per assignment, `$HANDOFFS/record.md`, maintained by Scotty. It 
 - each review round: Reviewer session ID, exact SHA, verdict, and each material finding with its disposition
 - excluded, failed and superseded runs, each with its reason and replacement
 - accepted limitations and owner decisions
+- each [publication request](public-pr-publication.md#publication-requests) `ID`, with its receipt
 
 The record stays with Scotty. Reviewers get [packets](#review-packet) drawn from it. Point to Reports, Activity and Build & Test by ID. Send progress only for a verified handoff, a changed risk, a blocker or a decision.
 

@@ -1,34 +1,122 @@
-# Public PR publication
+# Publication
 
-This page records the bot publication route for public projects, its credential boundaries and the checks each publication passes. The private owner-workstation runbook is the procedure authority; credential locations, delivery and storage stay in it.
+This page records the two publication routes, the request that carries reviewed work from the guest to either one, the credential boundaries and the checks. [GitHub operations](../engineering.md#github-operations) sets who decides and who acts. The private owner-workstation runbook is the procedure authority; credential locations, delivery and storage stay in it.
+
+Publication requests are adopted and not yet deployed. Until [Deployment](#deployment) is complete, the owner runs the workstation steps and Scotty prepares them and checks their output.
 
 ## Routes
 
-- **Public projects.** The bot account publishes from its verified fork. The fork push and the PR opening are separate steps with separate credentials, described below.
-- **This repository.** Excluded from the bot route and its runbook. Its only route is the owner route on the host, [Publishing a result](fresh-guest.md#publishing-a-result).
-- **Guests, persistent and disposable.** They must hold no publication credential; for the persistent guest, the owner [verifies that](operations.md#migration). A guest hands reviewed work over as a checked bundle ([GitHub path](fresh-guest.md#github-path)).
+- **`bot`, for public projects.** The bot account publishes from its verified fork. The fork push and the PR opening are separate steps with separate credentials, described below.
+- **`owner`, for this repository.** Excluded from the bot route. Its only route uses the owner's own credential, as in [Publishing a result](fresh-guest.md#publishing-a-result).
+- **Guests, persistent and disposable.** They must hold no GitHub credential; for the persistent guest, the owner [verifies that](operations.md#migration).
+
+A route says how a branch and its PR are published. A merge, tag or release always uses the owner's credential, for every project.
+
+## Publication requests
+
+A request is a private directory, `~/publication-requests/ID`, under the guest's transfer account. That is the account the owner's existing SSH route signs in to: `ducklab` today, and `OWNER_ADMIN` after the [migration](operations.md#migration). `ID` is the lowercase SHA-256 of the exact bytes of `request.json`, so a changed request is always a new one.
+
+### Package
+
+| File | Holds |
+| --- | --- |
+| `request.json` | The fields below. |
+| `candidate.bundle` | One ref, `refs/heads/BRANCH`, at the reviewed `SHA`. |
+| `evidence.md` | The Reviewer's session ID, exact head and verdict, the run IDs, the sanitized [preflight receipt](attribution-preflight.md#receipt) and accepted limitations. |
+| `title.txt`, `pr.md`, `release.md`, release assets | The exact proposed copy and files, where an action uses them. |
+
+`request.json`, version 1, has exactly these fields:
+
+| Field | Value |
+| --- | --- |
+| `version` | `1` |
+| `project` | The Ducklab project name. |
+| `route` | `bot` or `owner`. |
+| `upstream`, `upstream_id` | The target repository and its GitHub ID. |
+| `fork`, `fork_id` | The bot's fork and its GitHub ID. Both `null` on the owner route. |
+| `base`, `base_sha` | The target branch, and its current tip, which the review compared against. |
+| `branch`, `head`, `tree` | The branch to publish, the full reviewed commit `SHA`, and that commit's tree. |
+| `review` | The `head` that the Reviewer approved, the `verdict`, and the `evidence` file. |
+| `actions` | The proposed actions in order, each with its own details: `push`; `pr` with `draft`; `merge` with the PR number and method; `release` with the tag, its type and its annotation. |
+| `conditions` | What must hold before an action, such as the required checks for a merge. |
+| `files` | Every other file in the package: its simple name, without a directory, mapped to its SHA-256. |
+
+A merge's PR number is `null` when the same request opens that PR. A release is a request of its own once its commit has landed: `branch` is then the same as `base`, and `head` and `base_sha` are both the commit to tag.
+
+```json
+{
+ "version": 1, "project": "example", "route": "bot",
+ "upstream": "OWNER/example", "upstream_id": 100000001,
+ "fork": "BOT/example", "fork_id": 100000002,
+ "base": "main", "base_sha": "40 hex digits",
+ "branch": "feature", "head": "40 hex digits", "tree": "40 hex digits",
+ "review": {"head": "40 hex digits", "verdict": "approve", "evidence": "evidence.md"},
+ "actions": [
+  {"action": "push"},
+  {"action": "pr", "draft": false},
+  {"action": "merge", "pr": null, "method": "merge"}
+ ],
+ "conditions": ["merge: every required check has passed on head"],
+ "files": {"candidate.bundle": "64 hex digits", "evidence.md": "64 hex digits",
+           "title.txt": "64 hex digits", "pr.md": "64 hex digits"}
+}
+```
+
+### From request to receipt
+
+1. **Stage.** After the exact head has its independent approval, and the commits, copy and every package file have passed the [attribution preflight](attribution-preflight.md), Scotty builds the directory under a temporary name beside its final place. The directory has mode `0700` and its files `0600`. Renaming it to `ID` is the last step, and a staged package is never edited. Scotty then reports `Waiting on owner` with the `ID`, the actions, the conditions and a recommendation.
+2. **Pull.** The owner names the `ID` to G-Dawg. G-Dawg checks that it is 64 lowercase hex digits, then uses the existing checked SSH route to copy `request.json` from that fixed path and match its SHA-256 to the `ID`. Only then does it copy the files that `files` names, as plain files into a new private directory.
+3. **Check.** All of these hold, or G-Dawg stops:
+   - The request has exactly the version 1 fields, every file matches its SHA-256, and nothing is missing.
+   - The bundle verifies and lists only `refs/heads/BRANCH` at `head`. That commit has the stated `tree` and descends from `base_sha`, or equals it for a release.
+   - `base` on GitHub is still at `base_sha`. The repositories' names and IDs match both GitHub and the runbook's approved targets for that project and route.
+   - `review` approves exactly `head`, and `evidence.md` supports it with a Reviewer session separate from the Writer's.
+   - The title, body, release copy and assets pass the preflight and describe this change.
+4. **Bind.** G-Dawg records the owner's decision privately on the workstation with the `ID`, the exact actions and the conditions. The `ID` fixes every input through the digests in `request.json`. The decision may come before or after the check and is given once. It covers a later step only while all of this is unchanged.
+5. **Act.** G-Dawg runs the authorized actions in order through the runbook, makes the [checks](#checks) for each one just before it, and records each result as it happens. An action whose condition isn't met yet waits as `pending` and needs no second decision.
+6. **Return.** G-Dawg writes a receipt, screens it as in the preflight, and sends it over the existing inbound transfer to `~/publication-receipts/ID.json`, also private. It reads the file back and matches its SHA-256. The receipt holds the `ID`, the result of every attempt at each action, the and links read back, and the sanitized preflight receipt for the published identities. Scotty records it in the [candidate record](lean-duck.md#candidate-record). It reports results and authorizes nothing.
+
+**Contents are data.** G-Dawg reads the package and runs nothing from it: no file, hook, build or suggested command. Commands come only from the runbook.
+
+**Failure and retry.** A failed action, or one with an unclear result, stops the actions after it. G-Dawg first reads the actual state on GitHub and records what took effect. It then retries only what did not, under the same decision if the inputs and conditions still match. Anything else needs a new request or decision.
 
 ## Credentials
 
 Publication of a public project uses two distinct credentials, each for one job:
 
-- **Push.** A fine-grained credential scoped to the bot account's verified fork of the target project. Its designated holder, on the owner's side and outside every guest, pushes the authorized head to that fork. It is never handed to the coordinator, including as part of the go/no-go.
-- **Open.** A separate credential, kept only on the owner workstation, with which the owner opens the PR by hand. Neither step has a guest fallback.
+- **Push.** A fine-grained credential scoped to the bot account's verified fork of the target project. It stays on the owner's side, outside every guest, and pushes only the authorized head to that fork. It is never handed to the coordinator, including as part of the go/no-go.
+- **Open.** A separate credential, kept only on the owner workstation, that opens the PR. Neither step has a guest fallback.
 
-Each credential stays with its holder: never in an image, a seed, a guest state directory, an environment file, a copied home directory, a handoff or an agent prompt.
+G-Dawg uses each one only through the runbook and only for its own job. Each credential stays where the runbook keeps it: never in an image, a seed, a guest state directory, an environment file, a copied home directory, a handoff, a request, a receipt or an agent prompt. Its recorded expiry stands. An expired credential stops the step, and renewal is the owner's.
 
 ## Scope
 
-Targets are public projects owned by the Ducklab owner, each with a verified bot fork. The bot account is the PR author.
+Targets of the bot route are public projects owned by the Ducklab owner, each with a verified bot fork. The bot account is the PR author.
 
 Private repositories, other owners' repositories, owner credentials, tags, merges, and new tokens or permissions stay outside the bot route.
 
 ## Checks
 
-Each step follows the runbook and stops on any failure. The owner runs the workstation steps; Scotty, in the guest, prepares them and checks their output:
+Each step follows the runbook and stops on any failure. G-Dawg makes the checks on the workstation; Scotty's own come before staging and after publication.
 
-1. **Before the fork push.** A fresh, independent Reviewer approved the exact head commit `SHA`; the owner authorized publication of that exact `SHA` to this target; `BASE..SHA` passed the [attribution preflight](../engineering.md#owner-attribution); and the runbook's pre-push go/no-go passed on the owner workstation, including the push credential's Workflows permission when the change touches workflow files.
-2. **Before the PR opens.** Revalidate on the owner workstation: the fork branch head still equals `SHA`, the repositories match the approved IDs, and the final PR title and body pass the attribution preflight.
-3. **After publication.** GitHub cannot pin the head commit at creation, so Scotty reads the public PR back without credentials and confirms the bot author, base and head `SHA`, and the published commit identities.
+1. **Before the push.** A fresh, independent Reviewer approved the exact head commit `SHA`; the owner authorized publication of that exact `SHA` to this target; `BASE..SHA` passed the [attribution preflight](../engineering.md#owner-attribution); and the runbook's pre-push go/no-go passed on the owner workstation, including the push credential's Workflows permission when the change touches workflow files. The push is never forced.
+2. **Before the PR opens.** Revalidate on the owner workstation: the published branch head still equals `SHA`, the repositories match the approved IDs, and the final PR title and body pass the attribution preflight.
+3. **After publication.** GitHub cannot pin the head commit at creation, so G-Dawg reads the PR back and confirms the author expected for the route, the base and head `SHA`, and the published commit identities. For a public project, Scotty confirms the same from the guest without credentials.
+4. **Merge.** [Merging](../engineering.md#merging) sets the checks, the expected-head merge and the readback.
+5. **Release.** The tag doesn't exist yet, and the commit, copy and every asset match the request. Afterwards, G-Dawg reads back the tag's target and tagger, the release copy, and each asset's SHA-256.
 
-A failed check stops publication, and Scotty reports to the owner. Merging stays with the owner and follows [`engineering.md`](../engineering.md).
+A failed check stops publication, and G-Dawg reports to the owner in the same conversation and in the receipt. Merging and releasing stay the owner's decision under [`engineering.md`](../engineering.md).
+
+## Deployment
+
+Nothing on this page has been deployed, and landing it activates nothing. These steps are pending, and each change to a live system needs the owner's authorization:
+
+1. **Runbook.** It covers requests, decisions, results and receipts for both routes, with the approved targets and IDs.
+2. **Transfer.** `~/publication-requests` and `~/publication-receipts` exist in the transfer account with mode `0700`, and the existing SSH route copies in both directions with digests that match.
+3. **Credentials.** From the existing conversation, the runbook can use each existing credential without showing it.
+4. **Decision.** Only the owner can put a decision into that conversation. A chat record [can't prove who wrote a message](visibility-pilot.md#established-boundary), so every way for an agent to post there is found first, and the owner decides what happens to each.
+5. **Proof.** An altered file, a wrong `ID`, a moved base and a missing decision each stop before any action. Then one real request on each route goes through to its receipt.
+
+The owner then records the activation in the runbook.
+
+**Rollback.** The owner can withdraw the activation at any time. Publication then returns to the owner-run steps, which stay documented and use the same credentials. Requests, results and receipts are kept as evidence. Something already published is undone only by its own authorized action, never by a forced push.
