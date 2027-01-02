@@ -4,7 +4,7 @@ Work in the account your session started in. Today that is `ducklab` for every r
 
 ## Publication
 
-The guest must hold no GitHub credential. Before you prepare or run a push, PR, merge or release, for any project, read [Publication](docs/public-pr-publication.md).
+Only Scotty performs GitHub operations from the guest, on the owner's decision and once the owner has activated them; until then the owner runs them. Every role account stays free of GitHub credentials. Before you prepare or run a push, PR, merge or release, for any project, or handle a publication credential, read [Publication](docs/public-pr-publication.md).
 
 ## Agent skills
 

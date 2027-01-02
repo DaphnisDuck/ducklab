@@ -16,7 +16,7 @@ Files:
 - **Network.** QEMU user networking with `restrict=on`: the guest reaches neither the host nor the internet. Guest SSH is forwarded from host `127.0.0.1:SSH_PORT` only.
 - **Egress.** The only way out is the `egress` SSH connection, which reverse-forwards guest `127.0.0.1:18080` to the host proxy on `127.0.0.1:HOST_PROXY_PORT`. The proxy's default-deny allowlist is the whole egress policy; there is no bridge, tap or NAT.
 - **Host isolation.** No shared folders (9p/virtiofs), no SSH agent (`IdentityAgent none`, `ForwardAgent no`, and `AllowAgentForwarding no` in the guest), no X11. `ssh -F STATE/ssh_config` replaces the host's own SSH config for these connections.
-- **Credentials.** The owner's GitHub credential stays on the host. Claude and Codex get fresh logins on each guest. A guest holds no GitHub credential. See [GitHub path](#github-path).
+- **Credentials.** The owner's GitHub credential stays on the host. Claude and Codex get fresh logins on each guest. A new or disposable guest holds no GitHub credential. See [GitHub path](#github-path).
 
 ## Inputs
 
@@ -99,7 +99,7 @@ Stop the guest with `ssh -F STATE/ssh_config ducklab-admin sudo poweroff`. To di
 
 ## Source handover
 
-The guest never fetches this repository and holds no credential for it. The owner fetches on the host and hands over one bundle, `STATE/handover.bundle`, carrying refs with these literal names:
+The guest never fetches this repository. That includes the persistent guest after [activation](public-pr-publication.md#deployment): its publication credentials aren't for fetching. The owner fetches on the host and hands over one bundle, `STATE/handover.bundle`, carrying refs with these literal names:
 
 - `refs/ducklab/main`, always: the owner-approved landed `main`, at `COMMIT` with `engineering.md` hashing to `POLICY_SHA256` (both from [Install on a guest](../README.md#install-on-a-guest)).
 - `refs/ducklab/candidate`, only when there is a candidate: the candidate branch `BRANCH`, at `SHA`. A **policy-only** bundle carries `refs/ducklab/main` alone.
@@ -229,7 +229,7 @@ Then run [Install on a guest](../README.md#install-on-a-guest) from its baseline
 
 ### Publishing a result
 
-This owner route is this repository's only publication route; the bot route for public projects does not apply here. Once the owner has [activated](public-pr-publication.md#deployment) publication requests and the guest guidance says so, Scotty stages a request with route `owner` and G-Dawg runs it. The owner-run steps below are the route until then, and the rollback afterwards.
+This owner route is this repository's only publication route; the bot route for public projects does not apply here. The owner runs the steps below for every push and PR here, before and after [activation](public-pr-publication.md#deployment), because no guest credential covers them. A merge or release moves to Scotty only once the upstream credential is activated for this repository. Until then, and after a rollback, the owner runs that too.
 
 Work leaves the same way, and only after the owner explicitly authorizes publishing that exact `SHA` (independently reviewed) and `BASE..SHA`, `TITLE` and `BODY_FILE` pass the [attribution preflight](../engineering.md#owner-attribution). In the guest, `git -C "$WRITER_WT" bundle create ~/result.bundle refs/heads/BRANCH`. Then on the host, in `HOST_REPO`, with the owner's own credential:
 
@@ -247,7 +247,7 @@ test "$(git rev-parse refs/ducklab/result)" = SHA &&
 git update-ref -d refs/ducklab/result; rm -f STATE/result.bundle
 ```
 
-Expected last output: `true  BASE  SHA` (tab-separated). Then read the published commit identities back per the [attribution preflight](../engineering.md#owner-attribution). The push is never forced: a remote `BRANCH` that is not an ancestor of `SHA` rejects it. Any failed check stops before the next command; the last line cleans up either way. Report the PR link and that line to Scotty. Merging stays with [`engineering.md`](../engineering.md), run on the host.
+Expected last output: `true  BASE  SHA` (tab-separated). Then read the published commit identities back per the [attribution preflight](../engineering.md#owner-attribution). The push is never forced: a remote `BRANCH` that is not an ancestor of `SHA` rejects it. Any failed check stops before the next command; the last line cleans up either way. Report the PR link and that line to Scotty. Merging follows [`engineering.md`](../engineering.md).
 
 ## Vendor artifacts
 
@@ -324,7 +324,7 @@ Optional, installed by the owner as root: [scheduled maintenance](scheduled-main
 
 ## GitHub path
 
-- **Review and merge** follow [`engineering.md`](../engineering.md). For this repository, the push, draft PR and owner-authorized merge run on the host ([Publishing a result](#publishing-a-result)), with the same SHA checks. After [activation](public-pr-publication.md#deployment), [publication requests](public-pr-publication.md#publication-requests) replace the bundle copies and owner-run commands in this section for the persistent guest.
+- **Review and merge** follow [`engineering.md`](../engineering.md). For this repository, the push and draft PR run on the host ([Publishing a result](#publishing-a-result)), with the same SHA checks. So does the owner-authorized merge, until the owner [activates](public-pr-publication.md#deployment) it for Scotty.
 - **Public projects, from the disposable spare guest.** The spare guest holds no GitHub credential. After the Reviewer approves the exact head `SHA`, it hands a checked bundle of that commit to the owner workstation, where publication follows [`public-pr-publication.md`](public-pr-publication.md). This repository is excluded from that route.
 
   ```sh
@@ -339,7 +339,7 @@ Optional, installed by the owner as root: [scheduled maintenance](scheduled-main
   ```
 
   The push and PR-opening credentials stay with their holders, as [`public-pr-publication.md`](public-pr-publication.md#credentials) describes. The spare guest then reads the public PR back without credentials and checks its author, base and head `SHA`.
-- **Public projects, from the persistent guest.** The same checked bundle and the same route. The persistent guest must hold no GitHub credential either; the owner [verifies that](operations.md#migration).
+- **Public projects, from the persistent guest.** Until [activation](public-pr-publication.md#deployment), the same checked bundle and the same owner-run steps, with no GitHub credential in the guest; the owner [verifies that](operations.md#migration). After it, Scotty performs the [publication request](public-pr-publication.md#publication-requests) from the `scotty` account, and no bundle goes to the workstation.
 
 ## Clean-guest acceptance
 
