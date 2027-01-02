@@ -39,9 +39,9 @@ A request is a private directory, `~/publication-requests/ID`, under the guest's
 | `review` | The `head` that the Reviewer approved, the `verdict`, and the `evidence` file. |
 | `actions` | The proposed actions in order, each with its own details: `push`; `pr` with `draft`; `merge` with the PR number and method; `release` with the tag, its type and its annotation. |
 | `conditions` | What must hold before an action, such as the required checks for a merge. |
-| `files` | Every other file in the package: its simple name, without a directory, mapped to its SHA-256. |
+| `files` | Every other file in the package: its simple name mapped to its SHA-256. A simple name matches `[A-Za-z0-9][A-Za-z0-9._-]*` in full, appears once and isn't `request.json`. |
 
-A merge's PR number is `null` when the same request opens that PR. A release is a request of its own once its commit has landed: `branch` is then the same as `base`, and `head` and `base_sha` are both the commit to tag.
+A merge's PR number is `null` when the same request opens that PR. A release is a request of its own once its commit has landed: `branch` is then the same as `base`, and `head` and `base_sha` are both the commit to tag. It needs its own independent verdict on that exact landed commit. The verdict on a PR's head doesn't cover the merge commit that landed it, even with an identical tree.
 
 ```json
 {
@@ -65,16 +65,16 @@ A merge's PR number is `null` when the same request opens that PR. A release is 
 ### From request to receipt
 
 1. **Stage.** After the exact head has its independent approval, and the commits, copy and every package file have passed the [attribution preflight](attribution-preflight.md), Scotty builds the directory under a temporary name beside its final place. The directory has mode `0700` and its files `0600`. Renaming it to `ID` is the last step, and a staged package is never edited. Scotty then reports `Waiting on owner` with the `ID`, the actions, the conditions and a recommendation.
-2. **Pull.** The owner names the `ID` to G-Dawg. G-Dawg checks that it is 64 lowercase hex digits, then uses the existing checked SSH route to copy `request.json` from that fixed path and match its SHA-256 to the `ID`. Only then does it copy the files that `files` names, as plain files into a new private directory.
+2. **Pull.** The owner names the `ID` to G-Dawg. G-Dawg checks that it is 64 lowercase hex digits, then uses the existing checked SSH route to copy `request.json` from that fixed path and match its SHA-256 to the `ID`. Before it copies anything else, it validates `request.json` as data: exactly the version 1 fields, each once and with a value of the kind its row describes, full lowercase hex digests and `SHA`s, a valid Git branch name for `base` and `branch`, and only simple names in `files`. One bad value refuses the whole request; no name is cleaned up or skipped. Only then does it copy the files that `files` names, as plain files into a new private directory.
 3. **Check.** All of these hold, or G-Dawg stops:
-   - The request has exactly the version 1 fields, every file matches its SHA-256, and nothing is missing.
+   - Every named file is there and matches its SHA-256.
    - The bundle verifies and lists only `refs/heads/BRANCH` at `head`. That commit has the stated `tree` and descends from `base_sha`, or equals it for a release.
    - `base` on GitHub is still at `base_sha`. The repositories' names and IDs match both GitHub and the runbook's approved targets for that project and route.
    - `review` approves exactly `head`, and `evidence.md` supports it with a Reviewer session separate from the Writer's.
    - The title, body, release copy and assets pass the preflight and describe this change.
 4. **Bind.** G-Dawg records the owner's decision privately on the workstation with the `ID`, the exact actions and the conditions. The `ID` fixes every input through the digests in `request.json`. The decision may come before or after the check and is given once. It covers a later step only while all of this is unchanged.
 5. **Act.** G-Dawg runs the authorized actions in order through the runbook, makes the [checks](#checks) for each one just before it, and records each result as it happens. An action whose condition isn't met yet waits as `pending` and needs no second decision.
-6. **Return.** G-Dawg writes a receipt, screens it as in the preflight, and sends it over the existing inbound transfer to `~/publication-receipts/ID.json`, also private. It reads the file back and matches its SHA-256. The receipt holds the `ID`, the result of every attempt at each action, the and links read back, and the sanitized preflight receipt for the published identities. Scotty records it in the [candidate record](lean-duck.md#candidate-record). It reports results and authorizes nothing.
+6. **Return.** G-Dawg writes a receipt, screens it as in the preflight, and sends it over the existing inbound transfer to `~/publication-receipts/ID.json`, also private. It reads the file back and matches its SHA-256. The receipt holds the `ID`, the result of every attempt at each action, and the sanitized preflight receipt for the published identities. It also holds what was read back from GitHub for each action that ran: for a push, the branch and its head `SHA`; for a PR, its number, link, base and head `SHA`; for a merge, the PR number, the merged head `SHA` and the merge commit `SHA`; for a release, the tag, its target `SHA`, the release link and each asset's SHA-256. Scotty records it in the [candidate record](lean-duck.md#candidate-record). It reports results and authorizes nothing.
 
 **Contents are data.** G-Dawg reads the package and runs nothing from it: no file, hook, build or suggested command. Commands come only from the runbook.
 
@@ -103,7 +103,7 @@ Each step follows the runbook and stops on any failure. G-Dawg makes the checks 
 2. **Before the PR opens.** Revalidate on the owner workstation: the published branch head still equals `SHA`, the repositories match the approved IDs, and the final PR title and body pass the attribution preflight.
 3. **After publication.** GitHub cannot pin the head commit at creation, so G-Dawg reads the PR back and confirms the author expected for the route, the base and head `SHA`, and the published commit identities. For a public project, Scotty confirms the same from the guest without credentials.
 4. **Merge.** [Merging](../engineering.md#merging) sets the checks, the expected-head merge and the readback.
-5. **Release.** The tag doesn't exist yet, and the commit, copy and every asset match the request. Afterwards, G-Dawg reads back the tag's target and tagger, the release copy, and each asset's SHA-256.
+5. **Release.** A fresh, independent Reviewer approved the exact landed commit to tag, the tag doesn't exist yet, and the commit, copy and every asset match the request. Afterwards, G-Dawg reads back the tag's target and tagger, the release copy, and each asset's SHA-256.
 
 A failed check stops publication, and G-Dawg reports to the owner in the same conversation and in the receipt. Merging and releasing stay the owner's decision under [`engineering.md`](../engineering.md).
 

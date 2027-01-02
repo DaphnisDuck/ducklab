@@ -2,7 +2,7 @@
 
 Issues and specs live in GitHub Issues for `DaphnisDuck/ducklab`. Pass `--repo DaphnisDuck/ducklab` on every `gh issue` and `gh pr` command, and use `repos/DaphnisDuck/ducklab/...` paths with `gh api`.
 
-Commands that need a GitHub credential run on the owner's side, where G-Dawg assists with issue management; the guest holds none. In the guest, prepare the exact text and hand it to Scotty. A push, PR, merge or release goes through [Publication](../public-pr-publication.md).
+Commands that need a GitHub credential run on the owner's side, where G-Dawg assists with issue management; the guest must hold none. In the guest, prepare the exact text and hand it to Scotty. A push, PR, merge or release goes through [Publication](../public-pr-publication.md).
 
 The commands below work with the `gh` installed for Ducklab (2.46). Commands marked _gh 2.94+_ need a newer `gh`.
 

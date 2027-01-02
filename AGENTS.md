@@ -4,7 +4,7 @@ Work in the account your session started in. Today that is `ducklab` for every r
 
 ## Publication
 
-The guest holds no GitHub credential. Before you prepare or run a push, PR, merge or release, for any project, read [Publication](docs/public-pr-publication.md).
+The guest must hold no GitHub credential. Before you prepare or run a push, PR, merge or release, for any project, read [Publication](docs/public-pr-publication.md).
 
 ## Agent skills
 
