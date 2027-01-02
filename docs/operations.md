@@ -97,7 +97,7 @@ The guest pushes nothing out. Scotty names each item's path and SHA-256, and the
 
 - **Testers and artifacts:** copied with `scp` and matched against the SHA-256 before use.
 - **Exact reports:** through [exact-report access](visibility-pilot.md#exact-report-access), whose commands the owner runs on the workstation. Its admission requirements and receipts are unchanged: a privacy screen of the exact published bytes, then `admit` with their digest. Publication alone admits nothing.
-- **Commits, PRs, merges and releases:** as a [publication request](public-pr-publication.md#publication-requests), which G-Dawg pulls and runs. Until that is [deployed](public-pr-publication.md#deployment), as a checked bundle, by the [owner route](fresh-guest.md#publishing-a-result) for this repository or the [bot route](public-pr-publication.md#routes) for public projects.
+- **Commits, PRs, merges and releases:** as a [publication request](public-pr-publication.md#publication-requests), which G-Dawg pulls and runs. Until that is [activated](public-pr-publication.md#deployment), as a checked bundle, by the [owner route](fresh-guest.md#publishing-a-result) for this repository or the [bot route](public-pr-publication.md#routes) for public projects.
 
 ### Target network access
 

@@ -229,7 +229,7 @@ Then run [Install on a guest](../README.md#install-on-a-guest) from its baseline
 
 ### Publishing a result
 
-This owner route is this repository's only publication route; the bot route for public projects does not apply here. Once [publication requests](public-pr-publication.md#publication-requests) are deployed, Scotty stages a request with route `owner` and G-Dawg runs it. The owner-run steps below are the route until then, and the rollback afterwards.
+This owner route is this repository's only publication route; the bot route for public projects does not apply here. Once the owner has [activated](public-pr-publication.md#deployment) publication requests and the guest guidance says so, Scotty stages a request with route `owner` and G-Dawg runs it. The owner-run steps below are the route until then, and the rollback afterwards.
 
 Work leaves the same way, and only after the owner explicitly authorizes publishing that exact `SHA` (independently reviewed) and `BASE..SHA`, `TITLE` and `BODY_FILE` pass the [attribution preflight](../engineering.md#owner-attribution). In the guest, `git -C "$WRITER_WT" bundle create ~/result.bundle refs/heads/BRANCH`. Then on the host, in `HOST_REPO`, with the owner's own credential:
 
@@ -324,7 +324,7 @@ Optional, installed by the owner as root: [scheduled maintenance](scheduled-main
 
 ## GitHub path
 
-- **Review and merge** follow [`engineering.md`](../engineering.md). For this repository, the push, draft PR and owner-authorized merge run on the host ([Publishing a result](#publishing-a-result)), with the same SHA checks. Once deployed, [publication requests](public-pr-publication.md#publication-requests) replace the bundle copies and owner-run commands in this section for the persistent guest.
+- **Review and merge** follow [`engineering.md`](../engineering.md). For this repository, the push, draft PR and owner-authorized merge run on the host ([Publishing a result](#publishing-a-result)), with the same SHA checks. After [activation](public-pr-publication.md#deployment), [publication requests](public-pr-publication.md#publication-requests) replace the bundle copies and owner-run commands in this section for the persistent guest.
 - **Public projects, from the disposable spare guest.** The spare guest holds no GitHub credential. After the Reviewer approves the exact head `SHA`, it hands a checked bundle of that commit to the owner workstation, where publication follows [`public-pr-publication.md`](public-pr-publication.md). This repository is excluded from that route.
 
   ```sh
