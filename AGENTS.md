@@ -2,6 +2,10 @@
 
 Work in the account your session started in. Today that is `ducklab` for every role; separate `scotty`, `writer` and `reviewer` accounts are adopted but pending. Before any administrative step, any command run as another account, or any migration work, read [Guest administration](docs/operations.md#guest-administration).
 
+## Publication
+
+The guest must hold no GitHub credential. Before you prepare or run a push, PR, merge or release, for any project, read [Publication](docs/public-pr-publication.md).
+
 ## Agent skills
 
 ### Issue tracker

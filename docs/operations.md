@@ -23,7 +23,7 @@ How the persistent Ducklab guest is administered from inside, within the [admini
 | `writer` | Implementation | Local only. No `sudo`, no administrative credential. Its own Claude login. |
 | `reviewer` | Fresh independent review | As `writer`, separately. |
 
-Each home has mode `0700`. No account gets a copied login, a new SSH key or a GitHub publication credential.
+Each home has mode `0700`. No account gets a copied login, a new SSH key or a GitHub credential.
 
 **The `sudo` exception.** The owner's infrastructure security policy requires password-protected `sudo`. This is its recorded exception:
 
@@ -93,11 +93,11 @@ cd / && sudo -u ROLE env -i HOME=/home/ROLE USER=ROLE LOGNAME=ROLE SHELL=/bin/ba
 
 ### Handing work to the owner
 
-The guest pushes nothing out. Scotty names each item's path and SHA-256, and the owner pulls it over SSH. Today that is the `ducklab` route. After migration, `scotty` places the item in a private staging directory in `OWNER_ADMIN`'s home, and incoming bundles arrive there too.
+The guest pushes nothing out. Scotty names each item's path and SHA-256, and the owner pulls it over SSH. Today that is the `ducklab` route. After migration, `scotty` places the item in a private staging directory in `OWNER_ADMIN`'s home, and incoming bundles and publication receipts arrive there too.
 
 - **Testers and artifacts:** copied with `scp` and matched against the SHA-256 before use.
 - **Exact reports:** through [exact-report access](visibility-pilot.md#exact-report-access), whose commands the owner runs on the workstation. Its admission requirements and receipts are unchanged: a privacy screen of the exact published bytes, then `admit` with their digest. Publication alone admits nothing.
-- **Commits to publish:** as a checked bundle, by the [owner route](fresh-guest.md#publishing-a-result) for this repository or the [bot route](public-pr-publication.md) for public projects.
+- **Commits, PRs, merges and releases:** as a [publication request](public-pr-publication.md#publication-requests), which G-Dawg pulls and runs. Until that is [activated](public-pr-publication.md#deployment), as a checked bundle, by the [owner route](fresh-guest.md#publishing-a-result) for this repository or the [bot route](public-pr-publication.md#routes) for public projects.
 
 ### Target network access
 
@@ -169,7 +169,7 @@ Start new work in the new accounts and let old work finish where it began. Nothi
 
 The owner's approval to deploy this account model covers the migration. Scotty works through the stages without another approval, and stops when a check fails. The network move is not part of it.
 
-1. **Recovery and credentials, with the owner.** Test the independent recovery path, and check what [Backup and recovery](#backup-and-recovery) has actually verified. Assume neither; the owner may accept an exact gap in writing. The owner also checks that no account holds a GitHub publication credential, and decides what happens to one that is found. This guidance hasn't inspected the guest and doesn't claim the result.
+1. **Recovery and credentials, with the owner.** Test the independent recovery path, and check what [Backup and recovery](#backup-and-recovery) has actually verified. Assume neither; the owner may accept an exact gap in writing. The owner also checks that no account holds a GitHub credential, and decides what happens to one that is found. This guidance hasn't inspected the guest and doesn't claim the result.
 2. **Inventory, read-only.** In the private inventory, list:
    - for `ducklab`: each project's primary checkout and linked worktrees, with unmerged, uncommitted, ignored and stashed work; hidden state under `~/.local`, `~/.config`, `~/.claude` and `~/.codex`; Reports, Build & Test, handoffs and review packets; user units and timers; provider logins, by name only; and everything outside the guest that signs in to it
    - every other login account, and what earlier trials left behind, with its purpose and what still uses it. Removing any of it is a later owner decision.
