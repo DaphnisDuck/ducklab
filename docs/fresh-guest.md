@@ -350,9 +350,9 @@ Optional, installed by the owner as root: [scheduled maintenance](scheduled-main
 
   The push and PR-opening credentials for this path stay in owner-side custody, on the owner workstation, as the private runbook sets out. Nothing is copied from the persistent guest for it.
 
-  This path changes once the workstation's publication role is [retired](public-pr-publication.md#deployment). The owner then passes the bundle, its checksum and the review evidence to Scotty on the persistent guest. Scotty checks them as untrusted data and performs the work as a [publication request](public-pr-publication.md#publication-requests), on the owner's decision. An action that isn't activated for that project, or any action after a rollback, stays owner-run.
+  This path lasts until the workstation's publication role is [retired](public-pr-publication.md#deployment). What replaces it is deferred until an actual need arises; work that needs it then waits for the owner's decision.
 
-  Either way, the spare guest then reads the public PR back without credentials and checks its author, base and head `SHA`.
+  After publication, the spare guest reads the public PR back without credentials and checks its author, base and head `SHA`.
 - **Public projects, from the persistent guest.** Until [delivery](public-pr-publication.md#deployment), the guest holds no GitHub credential; the owner [verifies that](operations.md#migration). Delivery alone changes no route: until the owner also activates an action, Scotty leaves the credentials unused, and the same checked bundle goes through the same owner-run steps. For an activated action, Scotty performs the [publication request](public-pr-publication.md#publication-requests) from the `scotty` account, and no bundle goes to the workstation.
 
 ## Clean-guest acceptance

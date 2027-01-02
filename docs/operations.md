@@ -195,7 +195,7 @@ Check only the boundaries that changed, with harmless commands. Earlier evidence
 5. **Evidence.** One logged run and one enrolled session in each role account can be read by `scotty` and not by the other role.
 6. **Transfers.** A file goes to each role and back with the same SHA-256. When the role replaces its file with a symbolic link to a private file of `scotty`'s, the transfer back fails.
 7. **Withholding.** The refusal in [Withholding controls](#withholding-controls) is proved for each project before its first export.
-8. **Publication credentials.** Before delivery, with an empty directory in their place, and again after it: `writer`, `reviewer` and, for as long as that account exists, the legacy `ducklab` can't list or open it, and its owner and mode are as [required](public-pr-publication.md#credentials). Never print what it holds.
+8. **Publication credentials.** Before delivery, with an empty directory in their place, for [gate 3](public-pr-publication.md#deployment), and again after it, for gate 5: `writer`, `reviewer` and, for as long as that account exists, the legacy `ducklab` can't list or open it, and its owner and mode are as [required](public-pr-publication.md#credentials). Never print what it holds.
 
 ## VM lifecycle
 
