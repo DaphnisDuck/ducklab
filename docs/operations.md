@@ -23,7 +23,7 @@ How the persistent Ducklab guest is administered from inside, within the [admini
 | `writer` | Implementation | Local only. No `sudo`, no administrative credential. Its own Claude login. |
 | `reviewer` | Fresh independent review | As `writer`, separately. |
 
-Each home has mode `0700`. No account gets a copied login or a new SSH key. As for a GitHub credential, only `scotty` may hold any: the [publication credentials](public-pr-publication.md#credentials), and only once their [gates](public-pr-publication.md#deployment) have passed.
+Each home has mode `0700`. No account gets a copied login or a new SSH key. As for a GitHub credential, only `scotty` may hold any: the [publication credentials](public-pr-publication.md#credentials), and only once the first four [gates](public-pr-publication.md#deployment) have passed and the owner has delivered them. `writer`, `reviewer` and the legacy `ducklab` never hold one.
 
 **The `sudo` exception.** The owner's infrastructure security policy requires password-protected `sudo`. This is its recorded exception:
 
@@ -195,7 +195,7 @@ Check only the boundaries that changed, with harmless commands. Earlier evidence
 5. **Evidence.** One logged run and one enrolled session in each role account can be read by `scotty` and not by the other role.
 6. **Transfers.** A file goes to each role and back with the same SHA-256. When the role replaces its file with a symbolic link to a private file of `scotty`'s, the transfer back fails.
 7. **Withholding.** The refusal in [Withholding controls](#withholding-controls) is proved for each project before its first export.
-8. **Publication credentials.** Before delivery, with an empty directory in their place, and again after it: `writer` and `reviewer` can't list or open it, and its owner and mode are as [required](public-pr-publication.md#credentials). Never print what it holds.
+8. **Publication credentials.** Before delivery, with an empty directory in their place, and again after it: `writer`, `reviewer` and, for as long as that account exists, the legacy `ducklab` can't list or open it, and its owner and mode are as [required](public-pr-publication.md#credentials). Never print what it holds.
 
 ## VM lifecycle
 

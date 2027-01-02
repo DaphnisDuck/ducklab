@@ -99,7 +99,7 @@ Stop the guest with `ssh -F STATE/ssh_config ducklab-admin sudo poweroff`. To di
 
 ## Source handover
 
-The guest never fetches this repository. That includes the persistent guest after [activation](public-pr-publication.md#deployment): its publication credentials aren't for fetching. The owner fetches on the host and hands over one bundle, `STATE/handover.bundle`, carrying refs with these literal names:
+The guest never fetches this repository. That includes the persistent guest after credential [delivery](public-pr-publication.md#deployment): its publication credentials aren't for fetching. The owner fetches on the host and hands over one bundle, `STATE/handover.bundle`, carrying refs with these literal names:
 
 - `refs/ducklab/main`, always: the owner-approved landed `main`, at `COMMIT` with `engineering.md` hashing to `POLICY_SHA256` (both from [Install on a guest](../README.md#install-on-a-guest)).
 - `refs/ducklab/candidate`, only when there is a candidate: the candidate branch `BRANCH`, at `SHA`. A **policy-only** bundle carries `refs/ducklab/main` alone.
@@ -151,7 +151,7 @@ test ! -e ~/ducklab && git init -q -b main ~/ducklab
 
 ### Existing offline guest
 
-A landed policy update, a new candidate, or both reach an existing credential-free guest over the same transport and the same sequence. The import waits for a safe idle point: `~/ducklab` is clean on `main` and no `ducklab-*` unit is running.
+A landed policy update, a new candidate, or both reach an existing guest over the same transport and the same sequence. The import waits for a safe idle point: `~/ducklab` is clean on `main` and no `ducklab-*` unit is running.
 
 ```sh
 systemctl --user list-units 'ducklab-*'   # no unit running
@@ -247,7 +247,17 @@ test "$(git rev-parse refs/ducklab/result)" = SHA &&
 git update-ref -d refs/ducklab/result; rm -f STATE/result.bundle
 ```
 
-Expected last output: `true  BASE  SHA` (tab-separated). Then read the published commit identities back per the [attribution preflight](../engineering.md#owner-attribution). The push is never forced: a remote `BRANCH` that is not an ancestor of `SHA` rejects it. Any failed check stops before the next command; the last line cleans up either way. Report the PR link and that line to Scotty. Merging follows [`engineering.md`](../engineering.md).
+Expected last output: `true  BASE  SHA` (tab-separated). Then read the published commit identities back per the [attribution preflight](../engineering.md#owner-attribution). The push is never forced: a remote `BRANCH` that is not an ancestor of `SHA` rejects it. Any failed check stops before the next command; the last line cleans up either way. Report the PR link and that line to Scotty.
+
+The PR stays a draft until the owner marks the draft ready, on the host and with the owner's own credential. Scotty can't: no guest credential covers it. Do this only while the PR's head is still the reviewed `SHA`, and before any merge:
+
+```sh
+test "$(gh pr view BRANCH --repo DaphnisDuck/ducklab --json headRefOid --jq .headRefOid)" = SHA &&
+  gh pr ready BRANCH --repo DaphnisDuck/ducklab
+gh pr view BRANCH --repo DaphnisDuck/ducklab --json isDraft,headRefOid --jq '[.isDraft, .headRefOid] | @tsv'
+```
+
+Expected last output: `false  SHA` (tab-separated). Marking it ready authorizes no merge. Merging follows [`engineering.md`](../engineering.md).
 
 ## Vendor artifacts
 
@@ -325,7 +335,7 @@ Optional, installed by the owner as root: [scheduled maintenance](scheduled-main
 ## GitHub path
 
 - **Review and merge** follow [`engineering.md`](../engineering.md). For this repository, the push and draft PR run on the host ([Publishing a result](#publishing-a-result)), with the same SHA checks. So does the owner-authorized merge, until the owner [activates](public-pr-publication.md#deployment) it for Scotty.
-- **Public projects, from the disposable spare guest.** The spare guest holds no GitHub credential. After the Reviewer approves the exact head `SHA`, it hands a checked bundle of that commit to the owner workstation, where publication follows [`public-pr-publication.md`](public-pr-publication.md). This repository is excluded from that route.
+- **Public projects, from the disposable spare guest.** The spare guest never holds a GitHub credential, before or after [activation](public-pr-publication.md#deployment). After the Reviewer approves the exact head `SHA`, it hands a checked bundle of that commit to the owner workstation, where publication follows [`public-pr-publication.md`](public-pr-publication.md). This repository is excluded from that route.
 
   ```sh
   # guest, as ducklab, in the reviewed checkout
@@ -338,8 +348,12 @@ Optional, installed by the owner as root: [scheduled maintenance](scheduled-main
   git update-ref -d refs/ducklab/reviewed
   ```
 
-  The push and PR-opening credentials stay with their holders, as [`public-pr-publication.md`](public-pr-publication.md#credentials) describes. The spare guest then reads the public PR back without credentials and checks its author, base and head `SHA`.
-- **Public projects, from the persistent guest.** Until [activation](public-pr-publication.md#deployment), the same checked bundle and the same owner-run steps, with no GitHub credential in the guest; the owner [verifies that](operations.md#migration). After it, Scotty performs the [publication request](public-pr-publication.md#publication-requests) from the `scotty` account, and no bundle goes to the workstation.
+  The push and PR-opening credentials for this path stay in owner-side custody, on the owner workstation, as the private runbook sets out. Nothing is copied from the persistent guest for it.
+
+  This path changes once the workstation's publication role is [retired](public-pr-publication.md#deployment). The owner then passes the bundle, its checksum and the review evidence to Scotty on the persistent guest. Scotty checks them as untrusted data and performs the work as a [publication request](public-pr-publication.md#publication-requests), on the owner's decision. An action that isn't activated for that project, or any action after a rollback, stays owner-run.
+
+  Either way, the spare guest then reads the public PR back without credentials and checks its author, base and head `SHA`.
+- **Public projects, from the persistent guest.** Until [delivery](public-pr-publication.md#deployment), the guest holds no GitHub credential; the owner [verifies that](operations.md#migration). Delivery alone changes no route: until the owner also activates an action, Scotty leaves the credentials unused, and the same checked bundle goes through the same owner-run steps. For an activated action, Scotty performs the [publication request](public-pr-publication.md#publication-requests) from the `scotty` account, and no bundle goes to the workstation.
 
 ## Clean-guest acceptance
 

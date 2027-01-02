@@ -60,7 +60,7 @@ cmp engineering.md ~/.claude/CLAUDE.md
 
 Once the [separate accounts](docs/operations.md#accounts) exist, do this in each of them in the same sitting, from that account's own `~/ducklab`: the Codex copy for `scotty`, the Claude copy for `writer` and `reviewer`.
 
-When `engineering.md` changes, re-run the baseline check, then both steps, only after the owner approves and the change lands in `~/ducklab`; a credential-free guest takes it in through [Existing offline guest](docs/fresh-guest.md#existing-offline-guest).
+When `engineering.md` changes, re-run the baseline check, then both steps, only after the owner approves and the change lands in `~/ducklab`; the guest takes it in through [Existing offline guest](docs/fresh-guest.md#existing-offline-guest).
 
 ### Updating policy and launcher together
 
