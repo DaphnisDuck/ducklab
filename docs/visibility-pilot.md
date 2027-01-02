@@ -6,7 +6,7 @@ Nothing here starts a turn, sends a message, raises a notification, or dispatche
 
 ## Established boundary
 
-Ducklab Reports `0f4271360f05`, `f21804cecac0`, `5238e85e5e15` and `35a341c35115` establish the following. Anything beyond them needs its own owner-approved proof. The Scotty of those Reports isn't the [guest-local session](operations.md#guest-administration), which has no established G-Dawg route: until one is proven, the owner carries its messages. [Publication requests](public-pr-publication.md#publication-requests) are files that G-Dawg pulls for an owner-authorized GitHub operation, not a message route. Where this page has the coordinator act on the owner workstation, the owner does it.
+Ducklab Reports `0f4271360f05`, `f21804cecac0`, `5238e85e5e15` and `35a341c35115` establish the following. Anything beyond them needs its own owner-approved proof. The Scotty of those Reports isn't the [guest-local session](operations.md#guest-administration), which has no established G-Dawg route: until one is proven, the owner carries its messages. [Publication requests](public-pr-publication.md#publication-requests) are private files that Scotty stages and performs on the owner's direct decision, not a message route. G-Dawg has no part in them. Where this page has the coordinator act on the owner workstation, the owner does it.
 
 | Path | Established |
 | --- | --- |

@@ -4,7 +4,7 @@ Ducklab is an experimental setup for owner-directed software work with Claude an
 
 [`engineering.md`](engineering.md) is the authoritative Ducklab engineering policy.
 
-[`docs/public-pr-publication.md`](docs/public-pr-publication.md) covers every push, PR, merge and release: the routes, the publication request that Scotty prepares and G-Dawg runs on the owner's decision, the checks, and what is still to be deployed.
+[`docs/public-pr-publication.md`](docs/public-pr-publication.md) covers every push, PR, merge and release: the routes, the publication request that Scotty prepares and performs on the owner's decision, the credential boundaries, the checks, and the gates before any of it is active.
 
 [`docs/attribution-preflight.md`](docs/attribution-preflight.md) lists the identity and privacy checks to run before anything leaves the host.
 
@@ -26,7 +26,7 @@ Ducklab is an experimental setup for owner-directed software work with Claude an
 
 Install only from the canonical Ducklab checkout `~/ducklab`, and only once it holds the owner-approved landed policy: the `engineering.md` merged to `main` with the owner's approval. A candidate worktree or unmerged branch is never the source. Before the first installation, and again before every recopy or update, verify that baseline against two approved identities, `COMMIT` (the landed full commit SHA) and `POLICY_SHA256` (the SHA-256 of the landed `engineering.md`), both taken from the owner's approval and the integration evidence:
 
-1. **Hosted `main`.** Through the existing authorized read-only GitHub path, confirm protected `main` on `DaphnisDuck/ducklab` is at `COMMIT`. Where the guest has no GitHub access, the owner runs this on the owner workstation; the guest gets no credentials and receives that landed `main` through [Source handover](docs/fresh-guest.md#source-handover).
+1. **Hosted `main`.** Through the existing authorized read-only GitHub path, confirm protected `main` on `DaphnisDuck/ducklab` is at `COMMIT`. Where the guest has no GitHub access, the owner runs this on the owner workstation; the guest gets no credential for it and receives that landed `main` through [Source handover](docs/fresh-guest.md#source-handover).
 
    ```sh
    gh api repos/DaphnisDuck/ducklab/branches/main --jq '"\(.protected) \(.commit.sha)"'   # true COMMIT
@@ -60,7 +60,7 @@ cmp engineering.md ~/.claude/CLAUDE.md
 
 Once the [separate accounts](docs/operations.md#accounts) exist, do this in each of them in the same sitting, from that account's own `~/ducklab`: the Codex copy for `scotty`, the Claude copy for `writer` and `reviewer`.
 
-When `engineering.md` changes, re-run the baseline check, then both steps, only after the owner approves and the change lands in `~/ducklab`; a credential-free guest takes it in through [Existing offline guest](docs/fresh-guest.md#existing-offline-guest).
+When `engineering.md` changes, re-run the baseline check, then both steps, only after the owner approves and the change lands in `~/ducklab`; the guest takes it in through [Existing offline guest](docs/fresh-guest.md#existing-offline-guest).
 
 ### Updating policy and launcher together
 

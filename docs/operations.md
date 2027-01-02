@@ -23,7 +23,7 @@ How the persistent Ducklab guest is administered from inside, within the [admini
 | `writer` | Implementation | Local only. No `sudo`, no administrative credential. Its own Claude login. |
 | `reviewer` | Fresh independent review | As `writer`, separately. |
 
-Each home has mode `0700`. No account gets a copied login, a new SSH key or a GitHub credential.
+Each home has mode `0700`. No account gets a copied login or a new SSH key. As for a GitHub credential, only `scotty` may hold any: the [publication credentials](public-pr-publication.md#credentials), and only once the first four [gates](public-pr-publication.md#deployment) have passed and the owner has delivered them. `writer`, `reviewer` and the legacy `ducklab` never hold one.
 
 **The `sudo` exception.** The owner's infrastructure security policy requires password-protected `sudo`. This is its recorded exception:
 
@@ -93,11 +93,11 @@ cd / && sudo -u ROLE env -i HOME=/home/ROLE USER=ROLE LOGNAME=ROLE SHELL=/bin/ba
 
 ### Handing work to the owner
 
-The guest pushes nothing out. Scotty names each item's path and SHA-256, and the owner pulls it over SSH. Today that is the `ducklab` route. After migration, `scotty` places the item in a private staging directory in `OWNER_ADMIN`'s home, and incoming bundles and publication receipts arrive there too.
+Apart from an [activated](public-pr-publication.md#deployment) GitHub operation, the guest pushes nothing out. Scotty names each item's path and SHA-256, and the owner pulls it over SSH. Today that is the `ducklab` route. After migration, `scotty` places the item in a private staging directory in `OWNER_ADMIN`'s home, and incoming bundles arrive there too.
 
 - **Testers and artifacts:** copied with `scp` and matched against the SHA-256 before use.
 - **Exact reports:** through [exact-report access](visibility-pilot.md#exact-report-access), whose commands the owner runs on the workstation. Its admission requirements and receipts are unchanged: a privacy screen of the exact published bytes, then `admit` with their digest. Publication alone admits nothing.
-- **Commits, PRs, merges and releases:** as a [publication request](public-pr-publication.md#publication-requests), which G-Dawg pulls and runs. Until that is [activated](public-pr-publication.md#deployment), as a checked bundle, by the [owner route](fresh-guest.md#publishing-a-result) for this repository or the [bot route](public-pr-publication.md#routes) for public projects.
+- **Commits, PRs, merges and releases:** for an action that is activated, nothing is handed over: Scotty performs the authorized [publication request](public-pr-publication.md#publication-requests) and names its receipt. Otherwise, as a checked bundle, by the [owner route](fresh-guest.md#publishing-a-result) for this repository or the [bot route](public-pr-publication.md#routes) for public projects.
 
 ### Target network access
 
@@ -180,7 +180,9 @@ The owner's approval to deploy this account model covers the migration. Scotty w
 7. **Evidence and readers.** Copy Reports and closed records to `scotty`, keeping their IDs, and compare every digest. Switch each outside reader once its prerequisite is met, every project it serves has its withholding controls in both places, and one exact report returns the same digest by both routes.
 8. **Retire `ducklab`.** When nothing in the inventory depends on it: run the parking check, disable its timers and linger, remove its SSH admission and lock it. Keep its home unchanged. Deleting it is a later owner decision, after [Before removing anything](#before-removing-anything).
 
-**Rollback.** Before stage 8, stop new work in the new accounts, return any new commits to `ducklab` by bundle and any new Reports by copy with their digests compared, point a switched reader back, and remove `scotty`'s `sudo` rule. After stage 8, first unlock `ducklab` and restore its SSH admission, linger and timers. Keep the new homes, since they hold original sessions.
+**Publication credentials** aren't part of any stage, and no stage waits for them. They are delivered by the [direct publication gates](public-pr-publication.md#deployment), after stage 4 has passed and on the owner's separate authorization. They never enter `ducklab`.
+
+**Rollback.** First, if publication credentials were delivered, [withdraw direct publication](public-pr-publication.md#deployment): the owner revokes them and Scotty removes them, and the owner-run steps apply again. They are never moved to `ducklab`. Before stage 8, stop new work in the new accounts, return any new commits to `ducklab` by bundle and any new Reports by copy with their digests compared, point a switched reader back, and remove `scotty`'s `sudo` rule. After stage 8, first unlock `ducklab` and restore its SSH admission, linger and timers. Keep the new homes, since they hold original sessions.
 
 ### Boundary checks
 
@@ -193,6 +195,7 @@ Check only the boundaries that changed, with harmless commands. Earlier evidence
 5. **Evidence.** One logged run and one enrolled session in each role account can be read by `scotty` and not by the other role.
 6. **Transfers.** A file goes to each role and back with the same SHA-256. When the role replaces its file with a symbolic link to a private file of `scotty`'s, the transfer back fails.
 7. **Withholding.** The refusal in [Withholding controls](#withholding-controls) is proved for each project before its first export.
+8. **Publication credentials.** Before delivery, with an empty directory in their place, and again after it: `writer`, `reviewer` and, for as long as that account exists, the legacy `ducklab` can't list or open it, and its owner and mode are as [required](public-pr-publication.md#credentials). Never print what it holds.
 
 ## VM lifecycle
 
@@ -221,7 +224,7 @@ A guest's class changes only when the owner decides it should. Promoting a dispo
 These boundaries are required for every persistent guest. The inventory records how each guest meets them.
 
 - **Owner and agent access.** The owner has a separate administrative account for normal owner access. Agents work in a restricted account that has no administrative rights; on the persistent Ducklab guest, Scotty's [own account](#accounts) is the one adopted exception. The owner keeps a separate key-only recovery path.
-- **Credentials.** Each guest gets credentials scoped to the work it does. Never copy owner credentials into a guest or an agent workspace. Keep private keys out of backup archives, and back them up in the owner's private credential backup.
+- **Credentials.** Each guest gets credentials scoped to the work it does. Never copy owner credentials into a guest or an agent workspace. The [upstream credential](public-pr-publication.md#credentials) isn't a copy: the owner makes it for the guest, with only the access it needs there. Keep private keys out of backup archives, and back them up in the owner's private credential backup.
 - **Isolation and egress.** Every guest stays isolated from the owner workstation, and its egress stays restricted. The inventory records each guest's actual networking and security boundaries.
 
 The inventory records each boundary check separately as configured or as verified end to end, with the date of the last end-to-end check. A boundary that is configured but not exercised end to end is reported as configured, not verified. The owner has accepted the current arrangements. To change networking, firewall, access or egress, make a separately authorized proposal that states the actual risk, benefits, costs and alternatives. The owner decides.
@@ -260,7 +263,7 @@ This section supersedes the startup statements in Solid Duck Report `ba65f32cf53
 A backup counts only once it has been verified.
 
 1. Stop the guest gracefully, and confirm that `virsh domstate VM` reports `shut off`.
-2. Copy the disk to a new private staging directory, and run `qemu-img check` on the copy. Copy only what recovery needs: the exported definition, any required seed or firmware variables, and the current host recovery configuration. Leave out private keys.
+2. Copy the disk to a new private staging directory, and run `qemu-img check` on the copy. Copy only what recovery needs: the exported definition, any required seed or firmware variables, and the current host recovery configuration. Leave out private keys. A disk copy of the Ducklab guest would also hold its [publication credentials](public-pr-publication.md#credentials), so follow the method that the owner recorded for leaving them out. After a restore, the owner delivers them again.
 3. Write a checksum manifest. Transfer the staged files to a new incoming directory under the guest's backup root, then verify the manifest by reading back from the destination. Publish the incoming directory as generation `GEN` only after that verification passes.
 4. Restart the guest according to its disposition.
 
